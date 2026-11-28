@@ -99,6 +99,7 @@ public interface ICloudSourceProvider
     bool SupportsProgressiveTree { get; }
     bool SupportsCollectionImport { get; }
     bool IsAvailable { get; }
+    CloudMetadataMode MetadataMode { get; }
     IReadOnlyList<ExtensionQualityOption> AvailableQualities { get; }
     string? DefaultStreamQualityId { get; }
     string? DefaultDownloadQualityId { get; }
@@ -154,6 +155,7 @@ internal sealed class GoogleDriveCloudProvider : ICloudSourceProvider
     public bool SupportsProgressiveTree => true;
     public bool SupportsCollectionImport => true;
     public bool IsAvailable => true;
+    public CloudMetadataMode MetadataMode => CloudMetadataMode.FileEmbedded;
     public IReadOnlyList<ExtensionQualityOption> AvailableQualities => Array.Empty<ExtensionQualityOption>();
     public string? DefaultStreamQualityId => null;
     public string? DefaultDownloadQualityId => null;
@@ -246,7 +248,7 @@ internal sealed class GoogleDriveCloudProvider : ICloudSourceProvider
         CancellationToken ct = default,
         string? quality = null,
         CloudStreamPurpose purpose = CloudStreamPurpose.Stream) =>
-        _client.ResolveAudioStreamAsync(remoteTrackId, cookie, proxyUrl, ct);
+        _client.ResolveAudioStreamAsync(remoteTrackId, cookie, proxyUrl, ct, fallbackExtension: relativePath);
 
     public void ConfigureArtworkRequest(HttpRequestMessage request) { }
 }

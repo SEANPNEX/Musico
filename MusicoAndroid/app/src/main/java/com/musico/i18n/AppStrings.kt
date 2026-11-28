@@ -681,6 +681,10 @@ interface AppStrings {
     val resetAppearanceToDefault: String
     val rescanLibraryAction: String
     val rescanningLibrary: String
+    val cloudAutoParseTagsLabel: String
+    val cloudAutoParseTagsDescription: String
+    val cloudAutoParseWifiOnlyLabel: String
+    val cloudAutoParseWifiOnlyDescription: String
     val appVersionLabel: String
 
     // Wave A: Deletion, Snackbars, Appearance & Lyrics Upgrades
@@ -1448,6 +1452,10 @@ object EnStrings : AppStrings {
     override val resetAppearanceToDefault = "Reset to Default"
     override val rescanLibraryAction = "Rescan Library"
     override val rescanningLibrary = "Scanning library…"
+    override val cloudAutoParseTagsLabel = "Auto-Parse Cloud Audio Tags"
+    override val cloudAutoParseTagsDescription = "Lazily read audio headers over HTTP Range to extract tags, duration, and artwork for cloud files."
+    override val cloudAutoParseWifiOnlyLabel = "Wi-Fi Only"
+    override val cloudAutoParseWifiOnlyDescription = "Only auto-parse cloud audio headers on unmetered Wi-Fi or Ethernet connections."
     override val appVersionLabel = "Version"
 
     override val removeOrDeleteEllipsis = "Remove or Delete…"
@@ -2185,6 +2193,10 @@ object ZhHansStrings : AppStrings {
     override val resetAppearanceToDefault = "恢复默认外观"
     override val rescanLibraryAction = "重新扫描音乐库"
     override val rescanningLibrary = "正在扫描音乐库…"
+    override val cloudAutoParseTagsLabel = "自动解析云端音频标签"
+    override val cloudAutoParseTagsDescription = "按需通过 HTTP Range 懒加载解析云端音频文件的标签、时长与封面。"
+    override val cloudAutoParseWifiOnlyLabel = "仅在 Wi-Fi 下解析"
+    override val cloudAutoParseWifiOnlyDescription = "仅在非计费 Wi-Fi 或以太网环境下自动解析云端音频头。"
     override val appVersionLabel = "版本"
 
     override val removeOrDeleteEllipsis = "移除或删除…"

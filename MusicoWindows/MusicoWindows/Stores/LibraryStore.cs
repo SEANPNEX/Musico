@@ -19,7 +19,7 @@ public sealed record CloudSyncProgress(
 /// <summary>
 /// The music library: folder roots, the track index, albums, artists, playlists, and favourites.
 /// </summary>
-public sealed class LibraryStore : ObservableStore
+public sealed class LibraryStore : ObservableStore, IDisposable
 {
     private sealed class LibraryFile
     {
@@ -50,8 +50,10 @@ public sealed class LibraryStore : ObservableStore
     private readonly bool _appFolderRemovable;
     private readonly GoogleDriveClient _googleDrive;
     private readonly CloudProviderRegistry _providerRegistry;
+    private readonly ExtensionStore? _extensions;
     private readonly HttpMessageHandler? _artworkHandler;
     private readonly CloudAudioCache? _cloudCache;
+    private readonly CloudMetadataProbeSettingsStore _probeSettings;
 
     private sealed class ActiveCloudSync
     {
@@ -98,7 +100,9 @@ public sealed class LibraryStore : ObservableStore
         HttpMessageHandler? artworkHandler = null,
         CloudAudioCache? cloudCache = null,
         GoogleDriveClient? googleDriveClient = null,
-        CloudProviderRegistry? providerRegistry = null)
+        CloudProviderRegistry? providerRegistry = null,
+        ExtensionStore? extensions = null,
+        HttpMessageHandler? probeHandler = null)
     {
         _stateDirectory = stateDirectory;
         _musicDirectory = musicDirectory;
@@ -109,8 +113,22 @@ public sealed class LibraryStore : ObservableStore
         _googleDrive = googleDriveClient ?? providerRegistry?.GoogleDrive ?? new GoogleDriveClient();
         _providerRegistry = providerRegistry ?? new CloudProviderRegistry(_googleDrive);
         _providerRegistry.Changed += OnCloudProvidersChanged;
+        _extensions = extensions;
         _artworkHandler = artworkHandler;
         _cloudCache = cloudCache;
+        _probeSettings = new CloudMetadataProbeSettingsStore(Path.Combine(_stateDirectory, "cloud_probe_settings.json"));
+        MetadataProber = new CloudMetadataProber(
+            providerRegistry: _providerRegistry,
+            extensions: _extensions,
+            cloudCache: _cloudCache,
+            reader: _reader,
+            artwork: Artwork,
+            trackLookup: GetTrack,
+            rootLookup: GetRoot,
+            isEnabled: () => _probeSettings.IsEnabled,
+            applyEnrichment: (trackId, meta, artKey, totalBytes) =>
+                ApplyCloudEnrichment(trackId, meta, artKey, totalBytes),
+            httpHandler: probeHandler);
 
         var file = Persistence.Load<LibraryFile>(LibraryPath);
         _rereadAll = file is not null && file.ReaderVersion != CurrentReaderVersion;
@@ -190,6 +208,19 @@ public sealed class LibraryStore : ObservableStore
     public bool AppFolderRemoved { get => _appFolderRemoved; private set => SetProperty(ref _appFolderRemoved, value); }
     public ArtworkCache Artwork { get; }
     public CloudProviderRegistry CloudProviders => _providerRegistry;
+    public CloudMetadataProber MetadataProber { get; }
+    public bool CloudMetadataProbeEnabled => _probeSettings.IsEnabled;
+
+    public void SetCloudMetadataProbeEnabled(bool enabled)
+    {
+        if (_probeSettings.IsEnabled == enabled) return;
+        _probeSettings.SetEnabled(enabled);
+        OnPropertyChanged(nameof(CloudMetadataProbeEnabled));
+        if (enabled)
+        {
+            EnqueueCloudMetadataProbing(_tracks);
+        }
+    }
     public Action<ISet<string>>? OnBeforeDeletingTracks { get; set; }
     public Action<ISet<string>>? OnTracksRemoved { get; set; }
     public Action<IReadOnlyDictionary<string, string>>? OnTracksMigrated { get; set; }
@@ -1225,6 +1256,8 @@ public sealed class LibraryStore : ObservableStore
             handle = active?.Handle;
         }
         handle?.PrioritizeFolder(path);
+        MetadataProber.SetPrioritizedFolder(rootId, path);
+        EnqueueCloudMetadataProbing(_tracks.Where(t => t.RootId == rootId));
     }
 
     public Task WaitForCloudSyncAsync(Guid rootId)
@@ -1337,6 +1370,7 @@ public sealed class LibraryStore : ObservableStore
                 OnPropertyChanged(nameof(Roots));
                 Publish([.. _tracks, .. initialTracks]);
                 OnFolderAdded?.Invoke(root.Name, initialTracks.Select(t => t.Id).ToList());
+                EnqueueCloudMetadataProbing(initialTracks);
 
                 if (session.HasMoreSubfolders)
                 {
@@ -1387,6 +1421,7 @@ public sealed class LibraryStore : ObservableStore
         OnPropertyChanged(nameof(Roots));
         Publish([.. _tracks, .. newTracks]);
         OnFolderAdded?.Invoke(flatRoot.Name, newTracks.Select(t => t.Id).ToList());
+        EnqueueCloudMetadataProbing(newTracks);
         return flatRoot;
     }
 
@@ -1510,6 +1545,8 @@ public sealed class LibraryStore : ObservableStore
                 if (!session.HasMoreSubfolders)
                 {
                     ApplyReboundCloudTracks(rootId, existingTracks, initialTracks, idMigrations, clearExistingCache: providerChanged || urlChanged);
+                    foreach (var old in existingTracks) MetadataProber.RemoveFromFailedCache(old.Id);
+                    EnqueueCloudMetadataProbing(initialTracks);
                     session.Dispose();
                     return updatedRoot;
                 }
@@ -1536,6 +1573,8 @@ public sealed class LibraryStore : ObservableStore
                 }
 
                 ApplyReboundCloudTracks(rootId, existingTracks, initialTracks, idMigrations, clearExistingCache: providerChanged || urlChanged);
+                foreach (var old in existingTracks) MetadataProber.RemoveFromFailedCache(old.Id);
+                EnqueueCloudMetadataProbing(initialTracks);
 
                 var active = new ActiveCloudSync { Handle = session.TraversalHandle };
                 lock (_cloudSyncLock)
@@ -1588,6 +1627,8 @@ public sealed class LibraryStore : ObservableStore
         OnPropertyChanged(nameof(Roots));
 
         ApplyReboundCloudTracks(rootId, existingTracks, syncedTracks, flatMigrations, clearExistingCache: providerChanged || urlChanged);
+        foreach (var old in existingTracks) MetadataProber.RemoveFromFailedCache(old.Id);
+        EnqueueCloudMetadataProbing(syncedTracks);
         return updatedFlatRoot;
     }
 
@@ -1722,6 +1763,7 @@ public sealed class LibraryStore : ObservableStore
                 if (shouldNotify)
                 {
                     OnPropertyChanged(nameof(CloudSyncProgress));
+                    EnqueueCloudMetadataProbing(_tracks.Where(t => t.RootId == root.Id));
                 }
             }, ct).ConfigureAwait(false);
 
@@ -1741,6 +1783,7 @@ public sealed class LibraryStore : ObservableStore
                 }
             }
             OnPropertyChanged(nameof(CloudSyncProgress));
+            EnqueueCloudMetadataProbing(_tracks.Where(t => t.RootId == root.Id));
         }
         catch (OperationCanceledException)
         {
@@ -2165,6 +2208,7 @@ public sealed class LibraryStore : ObservableStore
         }
 
         IsScanning = true;
+        MetadataProber.ClearFailedCache();
         _activeScanTask = RunScanLoopAsync();
         try
         {
@@ -2413,6 +2457,7 @@ public sealed class LibraryStore : ObservableStore
             finalTracks.Count == _tracks.Count)
         {
             if (reread) SaveLibrary();
+            EnqueueCloudMetadataProbing(finalTracks);
             return;
         }
 
@@ -2425,6 +2470,7 @@ public sealed class LibraryStore : ObservableStore
                 .Concat(_metadataOverrides.Values.Select(o => o.ArtworkKey))
                 .Where(k => k is not null)!);
         await Task.Run(() => Artwork.Prune(keepKeys));
+        EnqueueCloudMetadataProbing(finalTracks);
     }
 
     private bool SyncTrackedSubfoldersFromManifests(
@@ -2726,12 +2772,12 @@ public sealed class LibraryStore : ObservableStore
             dateAddedUtc: dateAddedUtc,
             now: now);
 
-        if (IsGoogleDriveRoot(root) && old is not null)
+        if (IsFileEmbeddedRoot(root) && old is not null)
         {
-            track = MergePreviousGoogleDriveEnrichment(track, old);
+            track = MergePreviousFileEmbeddedEnrichment(track, old);
         }
 
-        if (IsGoogleDriveRoot(root) &&
+        if (IsFileEmbeddedRoot(root) &&
             _cloudCache is not null &&
             NeedsCloudMetadataEnrichment(track) &&
             _cloudCache.TryGetCachedPath(track.Id) is string cachedPath)
@@ -2739,11 +2785,18 @@ public sealed class LibraryStore : ObservableStore
             var enrichment = await ReadCloudEnrichmentAsync(track, cachedPath, ct).ConfigureAwait(false);
             if (enrichment is not null)
             {
-                track = ApplyCloudEnrichmentToTrack(track, enrichment.Value.Meta, enrichment.Value.ArtworkKey);
+                long? cachedSize = TryGetFileLength(cachedPath);
+                track = ApplyCloudEnrichmentToTrack(track, enrichment.Value.Meta, enrichment.Value.ArtworkKey, cachedSize);
             }
         }
 
         return ApplyMetadataOverride(track);
+    }
+
+    private void EnqueueCloudMetadataProbing(IEnumerable<Track> tracks)
+    {
+        if (!_probeSettings.IsEnabled) return;
+        MetadataProber.Enqueue(tracks);
     }
 
     private async Task<(List<Track> Tracks, bool AnyChanged)> EnrichCachedCloudTracksAsync(
@@ -2751,7 +2804,7 @@ public sealed class LibraryStore : ObservableStore
         List<Track> existingTracks,
         CancellationToken ct)
     {
-        if (!IsGoogleDriveRoot(root) || _cloudCache is null || existingTracks.Count == 0)
+        if (!IsFileEmbeddedRoot(root) || _cloudCache is null || existingTracks.Count == 0)
         {
             return (existingTracks, false);
         }
@@ -2765,7 +2818,8 @@ public sealed class LibraryStore : ObservableStore
                 var enrichment = await ReadCloudEnrichmentAsync(t, cachedPath, ct).ConfigureAwait(false);
                 if (enrichment is not null)
                 {
-                    var enriched = ApplyCloudEnrichmentToTrack(t, enrichment.Value.Meta, enrichment.Value.ArtworkKey);
+                    long? cachedSize = TryGetFileLength(cachedPath);
+                    var enriched = ApplyCloudEnrichmentToTrack(t, enrichment.Value.Meta, enrichment.Value.ArtworkKey, cachedSize);
                     if (!Equals(enriched, t)) anyChanged = true;
                     result.Add(enriched);
                     continue;
@@ -2776,6 +2830,16 @@ public sealed class LibraryStore : ObservableStore
         return (result, anyChanged);
     }
 
+    private bool IsFileEmbeddedRoot(LibraryRoot root)
+    {
+        var provider = _providerRegistry.GetProvider(root);
+        if (provider is not null)
+        {
+            return provider.MetadataMode == CloudMetadataMode.FileEmbedded;
+        }
+        return IsGoogleDriveRoot(root);
+    }
+
     private static bool IsGoogleDriveRoot(LibraryRoot root) =>
         root.EffectiveCloudKind == RootKind.CloudGoogleDrive ||
         string.Equals(root.EffectiveProviderId, CloudProviderRegistry.BuiltinGoogleDriveId, StringComparison.OrdinalIgnoreCase);
@@ -2784,16 +2848,57 @@ public sealed class LibraryStore : ObservableStore
         string.Equals(track.CloudSource, CloudSources.GoogleDrive, StringComparison.OrdinalIgnoreCase) ||
         string.Equals(track.CloudSource, CloudProviderRegistry.BuiltinGoogleDriveId, StringComparison.OrdinalIgnoreCase);
 
-    internal static bool NeedsCloudMetadataEnrichment(Track track) =>
-        track.IsCloud &&
-        IsGoogleDriveTrack(track) &&
-        (TagLibMetadataReader.IsPlaceholderArtist(track.Artist) ||
-         TagLibMetadataReader.IsPlaceholderArtist(track.AlbumArtist) ||
-         string.IsNullOrWhiteSpace(track.ArtworkKey) ||
-         track.DurationSeconds <= 0);
-
-    private static Track MergePreviousGoogleDriveEnrichment(Track fresh, Track old)
+    internal bool IsFileEmbeddedTrack(Track track)
     {
+        var root = GetRoot(track.RootId);
+        var provider = CloudStreamResolver.GetProvider(_providerRegistry, track, root);
+        if (provider is not null)
+        {
+            return provider.MetadataMode == CloudMetadataMode.FileEmbedded;
+        }
+        return IsGoogleDriveTrack(track) ||
+               track.MetadataOrigin is TrackMetadataOrigin.FilenameFallback or TrackMetadataOrigin.EmbeddedTags;
+    }
+
+    internal bool NeedsCloudMetadataEnrichment(Track track) =>
+        track.IsCloud &&
+        IsFileEmbeddedTrack(track) &&
+        track.EffectiveMetadataOrigin == TrackMetadataOrigin.FilenameFallback;
+
+    private Track MergePreviousFileEmbeddedEnrichment(Track fresh, Track old)
+    {
+        bool remoteSizeChanged = old.RemoteFileSize is > 0 &&
+                                 fresh.RemoteFileSize is > 0 &&
+                                 old.RemoteFileSize != fresh.RemoteFileSize;
+        if (remoteSizeChanged)
+        {
+            MetadataProber.RemoveFromFailedCache(fresh.Id);
+            return fresh;
+        }
+
+        TrackMetadataOrigin oldOrigin = old.EffectiveMetadataOrigin;
+        TrackMetadataOrigin freshOrigin = fresh.EffectiveMetadataOrigin;
+        long? mergedRemoteSize = fresh.RemoteFileSize ?? old.RemoteFileSize;
+
+        if (oldOrigin > freshOrigin)
+        {
+            return fresh with
+            {
+                Title = !string.IsNullOrWhiteSpace(old.Title) ? old.Title : fresh.Title,
+                Artist = !TagLibMetadataReader.IsPlaceholderArtist(old.Artist) ? old.Artist : fresh.Artist,
+                Album = !TagLibMetadataReader.IsPlaceholderAlbum(old.Album) ? old.Album : fresh.Album,
+                AlbumArtist = !TagLibMetadataReader.IsPlaceholderArtist(old.AlbumArtist) ? old.AlbumArtist : fresh.AlbumArtist,
+                ArtworkKey = string.IsNullOrWhiteSpace(fresh.ArtworkKey) ? old.ArtworkKey : fresh.ArtworkKey,
+                Genre = string.IsNullOrWhiteSpace(old.Genre) ? fresh.Genre : old.Genre,
+                DurationSeconds = old.DurationSeconds > 0 ? old.DurationSeconds : fresh.DurationSeconds,
+                TrackNumber = old.TrackNumber ?? fresh.TrackNumber,
+                DiscNumber = old.DiscNumber ?? fresh.DiscNumber,
+                HasEmbeddedLyrics = fresh.HasEmbeddedLyrics || old.HasEmbeddedLyrics,
+                MetadataOrigin = oldOrigin,
+                RemoteFileSize = mergedRemoteSize
+            };
+        }
+
         string title = !string.IsNullOrWhiteSpace(old.Title) && !string.Equals(old.Title, fresh.Title, StringComparison.Ordinal)
             ? old.Title
             : fresh.Title;
@@ -2824,8 +2929,23 @@ public sealed class LibraryStore : ObservableStore
             DurationSeconds = duration,
             TrackNumber = trackNo,
             DiscNumber = discNo,
-            HasEmbeddedLyrics = fresh.HasEmbeddedLyrics || old.HasEmbeddedLyrics
+            HasEmbeddedLyrics = fresh.HasEmbeddedLyrics || old.HasEmbeddedLyrics,
+            MetadataOrigin = freshOrigin,
+            RemoteFileSize = mergedRemoteSize
         };
+    }
+
+    private static long? TryGetFileLength(string filePath)
+    {
+        try
+        {
+            long len = new FileInfo(filePath).Length;
+            return len > 0 ? len : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     internal async Task<(TrackMetadata Meta, string? ArtworkKey)?> ReadCloudEnrichmentAsync(
@@ -2875,26 +2995,39 @@ public sealed class LibraryStore : ObservableStore
             return null;
         }
 
-        return ApplyCloudEnrichment(trackId, enrichment.Value.Meta, enrichment.Value.ArtworkKey);
+        return ApplyCloudEnrichment(trackId, enrichment.Value.Meta, enrichment.Value.ArtworkKey, TryGetFileLength(filePath));
     }
 
-    internal Track? ApplyCloudEnrichment(string trackId, TrackMetadata meta, string? artKey)
+    internal Track? ApplyCloudEnrichment(string trackId, TrackMetadata meta, string? artKey, long? remoteFileSize = null)
     {
-        var current = GetTrack(trackId);
-        if (current is null || !current.IsCloud) return null;
+        Track? enriched;
+        lock (_cloudSyncLock)
+        {
+            var current = GetTrack(trackId);
+            if (current is null || !current.IsCloud) return null;
 
-        var enriched = ApplyCloudEnrichmentToTrack(current, meta, artKey);
-        if (Equals(enriched, current)) return current;
+            enriched = ApplyCloudEnrichmentToTrack(current, meta, artKey, remoteFileSize);
+            if (Equals(enriched, current)) return current;
 
-        var nextTracks = _tracks.Select(t => t.Id == trackId ? enriched : t).ToList();
-        Publish(nextTracks);
+            var nextTracks = _tracks.Select(t => t.Id == trackId ? enriched : t).ToList();
+            Publish(nextTracks);
+        }
+
         TrackUpdated?.Invoke(enriched);
         return enriched;
     }
 
-    private Track ApplyCloudEnrichmentToTrack(Track track, TrackMetadata meta, string? artKey)
+    private Track ApplyCloudEnrichmentToTrack(Track track, TrackMetadata meta, string? artKey, long? remoteFileSize = null)
     {
         _metadataOverrides.TryGetValue(track.Id, out var ov);
+
+        if (track.EffectiveMetadataOrigin == TrackMetadataOrigin.UserOverride)
+        {
+            return track with
+            {
+                RemoteFileSize = remoteFileSize is > 0 ? remoteFileSize : track.RemoteFileSize
+            };
+        }
 
         string title = (ov is null || string.IsNullOrWhiteSpace(ov.Title)) && !string.IsNullOrWhiteSpace(meta.Title)
             ? meta.Title!
@@ -2906,9 +3039,10 @@ public sealed class LibraryStore : ObservableStore
             ? meta.Artist!
             : track.Artist;
 
+        bool isFileEmbedded = IsFileEmbeddedTrack(track);
         string album = (ov is null || string.IsNullOrWhiteSpace(ov.Album)) &&
                        !TagLibMetadataReader.IsPlaceholderAlbum(meta.Album) &&
-                       (TagLibMetadataReader.IsPlaceholderAlbum(track.Album) || IsGoogleDriveTrack(track))
+                       (TagLibMetadataReader.IsPlaceholderAlbum(track.Album) || isFileEmbedded)
             ? meta.Album!
             : track.Album;
 
@@ -2956,7 +3090,9 @@ public sealed class LibraryStore : ObservableStore
             DurationSeconds = duration,
             TrackNumber = trackNo,
             DiscNumber = discNo,
-            HasEmbeddedLyrics = hasEmbeddedLyrics
+            HasEmbeddedLyrics = hasEmbeddedLyrics,
+            MetadataOrigin = TrackMetadataOrigin.EmbeddedTags,
+            RemoteFileSize = remoteFileSize is > 0 ? remoteFileSize : track.RemoteFileSize
         });
     }
 
@@ -2989,7 +3125,9 @@ public sealed class LibraryStore : ObservableStore
             ArtworkKey: artworkKey,
             CloudSource: cloudSource,
             RemoteTrackId: item.RemoteTrackId,
-            RemoteArtworkUrl: item.ArtworkUrl));
+            RemoteArtworkUrl: item.ArtworkUrl,
+            MetadataOrigin: IsFileEmbeddedRoot(root) ? TrackMetadataOrigin.FilenameFallback : TrackMetadataOrigin.ProviderListing,
+            RemoteFileSize: item.RemoteFileSize));
 
     private HttpClient CreateArtworkHttpClient(LibraryRoot root, ICloudSourceProvider? provider)
     {
@@ -3170,8 +3308,15 @@ public sealed class LibraryStore : ObservableStore
             AlbumArtist = albumArtist,
             Genre = genre,
             ArtworkKey = artKey,
-            ModifiedUtc = modifiedUtc
+            ModifiedUtc = modifiedUtc,
+            MetadataOrigin = TrackMetadataOrigin.UserOverride
         };
+    }
+
+    public void Dispose()
+    {
+        _providerRegistry.Changed -= OnCloudProvidersChanged;
+        MetadataProber.Dispose();
     }
 
     public Task<int> BatchUpdateTrackMetadataAsync(
@@ -3276,7 +3421,8 @@ public sealed class LibraryStore : ObservableStore
                 Album = finalAlbum,
                 AlbumArtist = finalAlbumArtist,
                 FileSize = fileSize,
-                ModifiedUtc = modifiedUtc
+                ModifiedUtc = modifiedUtc,
+                MetadataOrigin = TrackMetadataOrigin.UserOverride
             };
         }
 
@@ -3377,7 +3523,8 @@ public sealed class LibraryStore : ObservableStore
             Genre = finalGenre,
             ArtworkKey = finalArtKey,
             FileSize = fileSize,
-            ModifiedUtc = modifiedUtc
+            ModifiedUtc = modifiedUtc,
+            MetadataOrigin = TrackMetadataOrigin.UserOverride
         };
 
         var nextTracks = _tracks.Select(t => t.Id == trackId ? updated : t).ToList();

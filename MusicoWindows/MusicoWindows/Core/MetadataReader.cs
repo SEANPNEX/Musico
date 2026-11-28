@@ -139,50 +139,75 @@ public sealed class TagLibMetadataReader : IMetadataReader
 
     private static TrackMetadata ReadSync(string filePath)
     {
+        TrackMetadata? parsed = null;
         try
         {
             using var file = TagLib.File.Create(filePath);
-            double duration = file.Properties?.Duration.TotalSeconds ?? 0;
-            if (!double.IsFinite(duration) || duration <= 0) duration = 0;
-
-            var tag = file.Tag;
-            if (tag is null)
-            {
-                return new TrackMetadata(
-                    DurationSeconds: duration,
-                    ArtworkBytes: ImageFormatHelper.ReadSiblingCoverBytes(filePath));
-            }
-
-            byte[]? artwork = null;
-            if (tag.Pictures is { Length: > 0 } pictures)
-            {
-                var front = pictures.FirstOrDefault(p => p.Type == PictureType.FrontCover && p.Data?.Data is { Length: > 0 });
-                var chosen = front ?? pictures.FirstOrDefault(p => p.Data?.Data is { Length: > 0 });
-                if (chosen?.Data?.Data is { Length: > 0 } bytes)
-                {
-                    artwork = bytes;
-                }
-            }
-
-            artwork ??= ImageFormatHelper.ReadSiblingCoverBytes(filePath);
-
-            return new TrackMetadata(
-                Title: Clean(tag.Title),
-                Artist: Clean(tag.FirstPerformer),
-                Album: Clean(tag.Album),
-                AlbumArtist: Clean(tag.FirstAlbumArtist),
-                TrackNumber: tag.Track > 0 ? (int)tag.Track : null,
-                DiscNumber: tag.Disc > 0 ? (int)tag.Disc : null,
-                DurationSeconds: duration,
-                ArtworkBytes: artwork,
-                Lyrics: Clean(tag.Lyrics),
-                Genre: Clean(tag.FirstGenre));
+            parsed = ExtractWithSiblingArtwork(file, filePath);
         }
         catch
         {
-            return new TrackMetadata(
-                ArtworkBytes: ImageFormatHelper.ReadSiblingCoverBytes(filePath));
+            parsed = null;
         }
+
+        if (parsed is not null && HasUsefulMetadata(parsed))
+        {
+            return parsed;
+        }
+
+        // Fall back to magic-byte container MIME when TagLib.File.Create fails on a
+        // mis-extended file or misses tags due to container/extension mismatch.
+        string? detectedMime = AudioHeaderParser.SniffMimeTypeFromFile(filePath);
+        if (!string.IsNullOrWhiteSpace(detectedMime))
+        {
+            try
+            {
+                using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                var abstraction = new RangeStreamFileAbstraction(Path.GetFileName(filePath), fs);
+                using var file = AudioHeaderParser.CreateTagLibFile(abstraction, detectedMime);
+                if (file is not null)
+                {
+                    var sniffedParsed = ExtractWithSiblingArtwork(file, filePath);
+                    if (HasUsefulMetadata(sniffedParsed) || parsed is null)
+                    {
+                        return sniffedParsed;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore fallback failure and return primary or sibling cover result below.
+            }
+        }
+
+        return parsed ?? new TrackMetadata(
+            ArtworkBytes: ImageFormatHelper.ReadSiblingCoverBytes(filePath));
+    }
+
+    private static TrackMetadata ExtractWithSiblingArtwork(TagLib.File file, string filePath)
+    {
+        var extracted = AudioHeaderParser.ExtractTrackMetadata(file);
+        if (extracted.ArtworkBytes is null)
+        {
+            byte[]? sibling = ImageFormatHelper.ReadSiblingCoverBytes(filePath);
+            if (sibling is not null)
+            {
+                return extracted with { ArtworkBytes = sibling };
+            }
+        }
+        return extracted;
+    }
+
+    private static bool HasUsefulMetadata(TrackMetadata meta)
+    {
+        return meta.DurationSeconds > 0 ||
+               !string.IsNullOrWhiteSpace(meta.Title) ||
+               !string.IsNullOrWhiteSpace(meta.Artist) ||
+               !string.IsNullOrWhiteSpace(meta.Album) ||
+               !string.IsNullOrWhiteSpace(meta.AlbumArtist) ||
+               !string.IsNullOrWhiteSpace(meta.Genre) ||
+               !string.IsNullOrWhiteSpace(meta.Lyrics) ||
+               meta.ArtworkBytes is { Length: > 0 };
     }
 
     public static AudioFileDetails ReadAudioDetails(string? filePath)
@@ -204,19 +229,33 @@ public sealed class TagLibMetadataReader : IMetadataReader
         try
         {
             using var file = TagLib.File.Create(filePath);
-            if (file.Properties is { } props)
-            {
-                if (props.BitsPerSample > 0) bitDepth = props.BitsPerSample;
-                if (props.AudioSampleRate > 0) sampleRate = props.AudioSampleRate;
-                if (props.AudioBitrate > 0) bitRate = props.AudioBitrate;
-                if (props.AudioChannels > 0) channels = props.AudioChannels;
-                double d = props.Duration.TotalSeconds;
-                if (double.IsFinite(d) && d > 0) duration = d;
-            }
+            ReadProperties(file.Properties, ref bitDepth, ref sampleRate, ref bitRate, ref channels, ref duration);
         }
         catch
         {
-            // Ignore unreadable headers; return whatever FileInfo gave us.
+            // Fall through to magic-byte MIME fallback below.
+        }
+
+        if (duration <= 0 && sampleRate is null && bitRate is null)
+        {
+            string? detectedMime = AudioHeaderParser.SniffMimeTypeFromFile(filePath);
+            if (!string.IsNullOrWhiteSpace(detectedMime))
+            {
+                try
+                {
+                    using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    var abstraction = new RangeStreamFileAbstraction(Path.GetFileName(filePath), fs);
+                    using var file = AudioHeaderParser.CreateTagLibFile(abstraction, detectedMime);
+                    if (file is not null)
+                    {
+                        ReadProperties(file.Properties, ref bitDepth, ref sampleRate, ref bitRate, ref channels, ref duration);
+                    }
+                }
+                catch
+                {
+                    // Ignore unreadable headers; return whatever FileInfo gave us.
+                }
+            }
         }
 
 #if WINDOWS
@@ -238,6 +277,23 @@ public sealed class TagLibMetadataReader : IMetadataReader
 #endif
 
         return new AudioFileDetails(bitDepth, sampleRate, bitRate, channels, duration, fileSize);
+    }
+
+    private static void ReadProperties(
+        TagLib.Properties? props,
+        ref int? bitDepth,
+        ref int? sampleRate,
+        ref int? bitRate,
+        ref int? channels,
+        ref double duration)
+    {
+        if (props is null) return;
+        if (props.BitsPerSample > 0) bitDepth = props.BitsPerSample;
+        if (props.AudioSampleRate > 0) sampleRate = props.AudioSampleRate;
+        if (props.AudioBitrate > 0) bitRate = props.AudioBitrate;
+        if (props.AudioChannels > 0) channels = props.AudioChannels;
+        double d = props.Duration.TotalSeconds;
+        if (double.IsFinite(d) && d > 0) duration = d;
     }
 
     internal static bool IsPlaceholderArtist(string? value)

@@ -313,6 +313,8 @@
     <sys:String x:Key="Str_Settings_SectionLibrary">音乐库</sys:String>
     <sys:String x:Key="Str_Settings_RescanLibrary">重新扫描音乐库</sys:String>
     <sys:String x:Key="Str_Settings_RescanLibraryDesc">扫描本地文件夹以检测新增、修改或移除的音频文件</sys:String>
+    <sys:String x:Key="Str_Settings_AutoParseCloudTags">自动解析云端音频标签</sys:String>
+    <sys:String x:Key="Str_Settings_AutoParseCloudTagsDesc">在后台使用分段请求为云端文件夹读取内嵌标签和专辑封面</sys:String>
     <sys:String x:Key="Str_Settings_SectionAbout">关于与更新</sys:String>
     <sys:String x:Key="Str_Settings_Version">版本</sys:String>
     <sys:String x:Key="Str_Settings_UpdateAvailableBadge">发现新版本</sys:String>

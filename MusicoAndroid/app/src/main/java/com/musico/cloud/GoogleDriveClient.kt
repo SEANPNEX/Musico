@@ -1,5 +1,6 @@
 package com.musico.cloud
 
+import com.musico.core.FilenameMetadataParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -72,6 +73,7 @@ class GoogleDriveClient(
         val mimeType: String?,
         val resourceKey: String? = null,
         val isFolder: Boolean = false,
+        val size: Long? = null,
     )
 
     internal data class DriveIvdPage(
@@ -101,7 +103,7 @@ class GoogleDriveClient(
             tracks = collected.mapIndexed { idx, track ->
                 track.copy(
                     album = track.album.ifBlank { result.title },
-                    trackNumber = idx + 1,
+                    trackNumber = track.trackNumber ?: (idx + 1),
                 )
             },
         )
@@ -176,6 +178,7 @@ class GoogleDriveClient(
                     resourceKey = meta.resourceKey ?: resourceKey,
                     fileName = meta.name,
                     detectedMime = meta.mimeType,
+                    fileSize = meta.size,
                 )
                 onBatch(
                     DriveCrawlBatch(
@@ -317,7 +320,9 @@ class GoogleDriveClient(
             if (!isAudioEntry(entry.name, entry.mimeType)) continue
             val ext = resolveExtension(entry.name, entry.mimeType)
             val remoteTrackId = encodeRemoteTrackId(entry.id, ext, entry.resourceKey ?: resourceKey)
-            val cleanTitle = stripAudioExtension(entry.name).ifBlank { entry.id }
+            val parsedName = com.musico.core.FilenameMetadataParser.parse(entry.name)
+            val cleanTitle = parsedName.title.ifBlank { entry.id }
+            val resolvedArtist = parsedName.artist ?: FALLBACK_ARTIST
             val fileName = disambiguateFileName(
                 usedLower = usedFileNamesLower,
                 rawName = entry.name,
@@ -329,11 +334,12 @@ class GoogleDriveClient(
                 CloudTrackMetadata(
                     remoteTrackId = remoteTrackId,
                     title = cleanTitle,
-                    artist = DEFAULT_ARTIST,
+                    artist = resolvedArtist,
                     album = albumName,
                     durationSec = 0.0,
-                    trackNumber = tracks.size + 1,
+                    trackNumber = parsedName.trackNumber,
                     relativePath = relPath,
+                    remoteFileSize = entry.size,
                 )
             )
         }
@@ -406,7 +412,7 @@ class GoogleDriveClient(
                 tracks = collectedTracks.mapIndexed { idx, track ->
                     track.copy(
                         album = track.album.ifBlank { rootTitle },
-                        trackNumber = idx + 1,
+                        trackNumber = track.trackNumber ?: (idx + 1),
                     )
                 },
             )
@@ -535,7 +541,7 @@ class GoogleDriveClient(
             tracks = collectedTracks.mapIndexed { idx, track ->
                 track.copy(
                     album = track.album.ifBlank { rootTitle },
-                    trackNumber = idx + 1,
+                    trackNumber = track.trackNumber ?: (idx + 1),
                 )
             },
         )
@@ -814,7 +820,7 @@ class GoogleDriveClient(
         append("https://clients6.google.com/drive/v2beta/files?openDrive=true&reason=102")
         append("&supportsAllDrives=true&includeItemsFromAllDrives=true")
         append("&maxResults=1000")
-        append("&fields=").append(encodeQuery("nextPageToken,items(id,title,mimeType,resourceKey,labels(trashed))"))
+        append("&fields=").append(encodeQuery("nextPageToken,items(id,title,mimeType,resourceKey,fileSize,labels(trashed))"))
         append("&q=").append(encodeQuery(query))
         if (!pageToken.isNullOrBlank()) {
             append("&pageToken=").append(encodeQuery(pageToken))
@@ -832,7 +838,7 @@ class GoogleDriveClient(
         val query = "'${folderId.replace("'", "\\'")}' in parents and trashed = false"
         append("https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&includeItemsFromAllDrives=true")
         append("&pageSize=1000")
-        append("&fields=").append(encodeQuery("nextPageToken,files(id,name,mimeType,resourceKey)"))
+        append("&fields=").append(encodeQuery("nextPageToken,files(id,name,mimeType,resourceKey,size)"))
         append("&q=").append(encodeQuery(query))
         if (!pageToken.isNullOrBlank()) {
             append("&pageToken=").append(encodeQuery(pageToken))
@@ -855,6 +861,7 @@ class GoogleDriveClient(
                     resourceKey = meta.resourceKey ?: resourceKey,
                     fileName = meta.name,
                     detectedMime = meta.mimeType,
+                    fileSize = meta.size,
                 )
             }
         }
@@ -867,6 +874,7 @@ class GoogleDriveClient(
         var fileName = extractPageTitle(viewResp.bodyText)
         var ext = fileName?.let { audioExtensionFromName(it) }
         var detectedMime: String? = null
+        var resolvedSize: Long? = null
 
         if (fileName.isNullOrBlank() || ext == null) {
             val probeHeaders = headers + ("Range" to "bytes=0-0")
@@ -893,6 +901,12 @@ class GoogleDriveClient(
                             ext = extensionForMimeType(respContentType)
                         }
                     }
+                    resolvedSize = parseContentRangeTotalLength(headerValue(probeResp.headers, "Content-Range"))
+                        ?: if (probeResp.statusCode == 200) {
+                            headerValue(probeResp.headers, "Content-Length")?.trim()?.toLongOrNull()?.takeIf { it > 0L }
+                        } else {
+                            null
+                        }
                 }
             }
         }
@@ -905,7 +919,8 @@ class GoogleDriveClient(
             }
         }
 
-        val cleanTitle = stripAudioExtension(resolvedName).ifBlank { resolvedName }
+        val parsed = FilenameMetadataParser.parse(resolvedName)
+        val cleanTitle = parsed.title.ifBlank { stripAudioExtension(resolvedName).ifBlank { resolvedName } }
         val remoteTrackId = encodeRemoteTrackId(fileId, ext, resourceKey)
         val relFileName = disambiguateFileName(HashSet(), resolvedName, ext, fileId)
 
@@ -917,11 +932,12 @@ class GoogleDriveClient(
                 CloudTrackMetadata(
                     remoteTrackId = remoteTrackId,
                     title = cleanTitle,
-                    artist = DEFAULT_ARTIST,
+                    artist = parsed.artist ?: FALLBACK_ARTIST,
                     album = cleanTitle,
                     durationSec = 0.0,
-                    trackNumber = 1,
+                    trackNumber = parsed.trackNumber ?: 1,
                     relativePath = relFileName,
+                    remoteFileSize = resolvedSize,
                 )
             ),
         )
@@ -932,6 +948,7 @@ class GoogleDriveClient(
         resourceKey: String?,
         fileName: String?,
         detectedMime: String?,
+        fileSize: Long? = null,
     ): CloudPlaylistResult {
         val resolvedName = fileName?.takeIf { it.isNotBlank() } ?: "Google Drive ($fileId)"
         val ext = audioExtensionFromName(resolvedName) ?: extensionForMimeType(detectedMime)
@@ -941,7 +958,8 @@ class GoogleDriveClient(
                 throw IOException("The selected Google Drive file ($resolvedName) is not a supported audio file.")
             }
         }
-        val cleanTitle = stripAudioExtension(resolvedName).ifBlank { resolvedName }
+        val parsed = FilenameMetadataParser.parse(resolvedName)
+        val cleanTitle = parsed.title.ifBlank { stripAudioExtension(resolvedName).ifBlank { resolvedName } }
         val remoteTrackId = encodeRemoteTrackId(fileId, ext, resourceKey)
         val relFileName = disambiguateFileName(HashSet(), resolvedName, ext, fileId)
         return CloudPlaylistResult(
@@ -952,11 +970,12 @@ class GoogleDriveClient(
                 CloudTrackMetadata(
                     remoteTrackId = remoteTrackId,
                     title = cleanTitle,
-                    artist = DEFAULT_ARTIST,
+                    artist = parsed.artist ?: FALLBACK_ARTIST,
                     album = cleanTitle,
                     durationSec = 0.0,
-                    trackNumber = 1,
+                    trackNumber = parsed.trackNumber ?: 1,
                     relativePath = relFileName,
+                    remoteFileSize = fileSize,
                 )
             ),
         )
@@ -1013,10 +1032,17 @@ class GoogleDriveClient(
                     resolvedExt != null -> mimeTypeForExtension(resolvedExt)
                     else -> contentType?.substringBefore(';')?.trim()
                 }
+                val resolvedLength = parseContentRangeTotalLength(headerValue(resp.headers, "Content-Range"))
+                    ?: if (resp.statusCode == 200) {
+                        headerValue(resp.headers, "Content-Length")?.trim()?.toLongOrNull()?.takeIf { it > 0L }
+                    } else {
+                        null
+                    }
                 return ResolvedStream(
                     url = resp.finalUrl.ifBlank { candidateUrl },
                     headers = headers,
                     mimeType = resolvedMime,
+                    contentLength = resolvedLength,
                     expiresAtEpochMs = System.currentTimeMillis() + DEFAULT_STREAM_TTL_MS,
                 )
             }
@@ -1087,12 +1113,16 @@ class GoogleDriveClient(
                 ?: id
             val mime = item.str("mimeType")
             val rk = (item.str("resourceKey") ?: item.str("resourcekey"))?.takeIf { it.isNotBlank() }
+            val size = (item["size"] ?: item["fileSize"])
+                ?.let { el -> (el as? JsonPrimitive)?.contentOrNull?.toLongOrNull() }
+                ?.takeIf { it > 0L }
             return DriveEntry(
                 id = id,
                 name = name,
                 mimeType = mime,
                 resourceKey = rk,
                 isFolder = mime.equals(FOLDER_MIME_TYPE, ignoreCase = true),
+                size = size,
             )
         }
         val arr = item as? JsonArray ?: return null
@@ -1376,12 +1406,14 @@ class GoogleDriveClient(
         val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: return null
         val mimeType = obj["mimeType"]?.jsonPrimitive?.contentOrNull ?: return null
         val rk = obj["resourceKey"]?.jsonPrimitive?.contentOrNull ?: resourceKey
+        val size = obj["size"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()?.takeIf { it > 0L }
         return DriveEntry(
             id = id,
             name = name,
             mimeType = mimeType,
             resourceKey = rk,
             isFolder = mimeType.equals(FOLDER_MIME_TYPE, ignoreCase = true),
+            size = size,
         )
     }
 
@@ -1454,6 +1486,12 @@ class GoogleDriveClient(
             resolvedExt != null -> mimeTypeForExtension(resolvedExt)
             else -> contentType?.substringBefore(';')?.trim()
         }
+        val resolvedLength = parseContentRangeTotalLength(headerValue(resp.headers, "Content-Range"))
+            ?: if (resp.statusCode == 200) {
+                headerValue(resp.headers, "Content-Length")?.trim()?.toLongOrNull()?.takeIf { it > 0L }
+            } else {
+                null
+            }
         return ResolvedStream(
             url = resp.finalUrl.ifBlank { mediaUrl },
             headers = mapOf(
@@ -1461,6 +1499,7 @@ class GoogleDriveClient(
                 "Authorization" to "Bearer $token",
             ),
             mimeType = resolvedMime,
+            contentLength = resolvedLength,
             expiresAtEpochMs = System.currentTimeMillis() + DEFAULT_STREAM_TTL_MS,
         )
     }
@@ -1472,7 +1511,7 @@ class GoogleDriveClient(
         private const val IVD_TRUNCATION_THRESHOLD = 50
         private const val MAX_CONCURRENT_WORKERS = 4
         private const val MAX_HTTP_RETRIES = 3
-        internal const val DEFAULT_ARTIST = "Google Drive"
+        internal const val FALLBACK_ARTIST = "Unknown Artist"
         private const val DEFAULT_STREAM_TTL_MS = 60L * 60L * 1000L
         private const val FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
         private const val USER_AGENT =
@@ -1968,6 +2007,16 @@ class GoogleDriveClient(
 
         private fun headerValue(headers: Map<String, List<String>>, name: String): String? =
             headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value?.firstOrNull()
+
+        internal fun parseContentRangeTotalLength(header: String?): Long? {
+            if (header.isNullOrBlank()) return null
+            val trimmed = header.trim()
+            val slashIdx = trimmed.lastIndexOf('/')
+            if (slashIdx < 0) return null
+            val totalPart = trimmed.substring(slashIdx + 1).trim()
+            if (totalPart == "*") return null
+            return totalPart.toLongOrNull()?.takeIf { it > 0L }
+        }
 
         private fun isHtmlContentType(contentType: String?): Boolean {
             val clean = contentType?.substringBefore(';')?.trim()?.lowercase() ?: return false

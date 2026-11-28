@@ -402,7 +402,8 @@ class PlayerController(
 
             val stream: ResolvedStream? = resolved.getOrNull()
             if (stream != null) {
-                val cachedAudioFile = if (track.cloudSource == CloudSource.GOOGLE_DRIVE) {
+                val isFileEmbedded = library.isFileEmbeddedTrack(track, root)
+                val cachedAudioFile = if (isFileEmbedded) {
                     runCatching {
                         val fileUri = stream.url.takeIf { it.startsWith("file://") }?.let { java.io.File(java.net.URI(it)) }
                         fileUri?.takeIf { it.isFile } ?: cloudResolver.audioCache?.latestCachedFile(track.id)
@@ -414,6 +415,15 @@ class PlayerController(
                     library.enrichCloudTrackFromFile(track.id, cachedAudioFile) ?: track
                 } else {
                     track
+                }
+                if (cachedAudioFile == null &&
+                    isFileEmbedded &&
+                    stream.url.startsWith("http", ignoreCase = true) &&
+                    effectiveTrack.effectiveMetadataOrigin() == com.musico.model.TrackMetadataOrigin.FILENAME_FALLBACK
+                ) {
+                    scope.launch(Dispatchers.IO) {
+                        library.probeCloudTrackImmediately(track.id, ignoreWifiGate = true)
+                    }
                 }
                 try {
                     engine.loadStream(stream.url, stream.headers, buildMediaMetadata(effectiveTrack))

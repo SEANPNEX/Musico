@@ -10,6 +10,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using MusicoWindows.Core;
 using MusicoWindows.Models;
 
 namespace MusicoWindows.Cloud;
@@ -31,7 +32,8 @@ public sealed record GoogleDriveEntry(
     string Name,
     string MimeType,
     bool IsFolder,
-    string? ResourceKey = null);
+    string? ResourceKey = null,
+    long? Size = null);
 
 public sealed record GoogleDriveSingleFolderResult(
     string FolderId,
@@ -518,7 +520,8 @@ public sealed class GoogleDriveClient
         int Depth,
         long FolderSequence,
         int ItemOrder,
-        CloudPlaylistItem Item);
+        CloudPlaylistItem Item,
+        bool HasParsedTrackNumber);
 
     private async Task<GoogleDriveInitialSession> StartFolderTreeSessionAsync(
         HttpClient http,
@@ -737,7 +740,7 @@ public sealed class GoogleDriveClient
                     .OrderBy(c => c.Depth)
                     .ThenBy(c => c.FolderSequence)
                     .ThenBy(c => c.ItemOrder)
-                    .Select((c, idx) => c.Item with { TrackNumber = idx + 1 })
+                    .Select((c, idx) => c.HasParsedTrackNumber ? c.Item : c.Item with { TrackNumber = idx + 1 })
                     .ToList();
                 finalVisited = foldersVisited;
                 finalTotal = knownFoldersTotal;
@@ -888,24 +891,29 @@ public sealed class GoogleDriveClient
 
             string? ext = ExtractAudioExtension(entry.Name, entry.MimeType);
             string effectiveExt = ext ?? ".m4a";
-            string title = StripAudioExtension(entry.Name);
-            string safeStem = SanitizePathSegment(title, entry.Id);
+            var parsed = FilenameMetadataParser.Parse(entry.Name);
+            string strippedName = StripAudioExtension(entry.Name);
+            string title = string.IsNullOrWhiteSpace(parsed.Title) ? strippedName : parsed.Title;
+            string artist = string.IsNullOrWhiteSpace(parsed.Artist) ? "Unknown Artist" : parsed.Artist;
+            int trackNumber = parsed.TrackNumber ?? (collected.Count + 1);
+            string safeStem = SanitizePathSegment(strippedName, entry.Id);
             string relPath = MakeUniqueFileRelativePath(parentFolderRelPath, safeStem, effectiveExt, entry.Id, usedFilePaths);
             string remoteTrackId = EncodeRemoteTrackId(entry.Id, entry.ResourceKey);
 
             var item = new CloudPlaylistItem(
                 RemoteTrackId: remoteTrackId,
                 Title: title,
-                Artist: "Google Drive",
+                Artist: artist,
                 Album: albumName,
                 DurationSeconds: 0,
                 ArtworkUrl: null,
-                TrackNumber: collected.Count + 1,
+                TrackNumber: trackNumber,
                 FileExtension: ext,
-                RelativePath: relPath);
+                RelativePath: relPath,
+                RemoteFileSize: entry.Size);
 
             outFolderItems.Add(item);
-            collected.Add(new CollectedFolderTrack(depth, folderSequence, localItemOrder++, item));
+            collected.Add(new CollectedFolderTrack(depth, folderSequence, localItemOrder++, item, parsed.TrackNumber.HasValue));
         }
     }
 
@@ -1247,8 +1255,8 @@ public sealed class GoogleDriveClient
             ? string.Empty
             : $"&pageToken={Uri.EscapeDataString(pageToken)}";
         string url = useV3
-            ? $"https://www.googleapis.com/drive/v3/files?q={query}&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&fields={Uri.EscapeDataString("nextPageToken,files(id,name,mimeType,resourceKey)")}{pageParam}&key={escapedKey}"
-            : $"https://clients6.google.com/drive/v2beta/files?openDrive=true&reason=102&q={query}&maxResults=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&fields={Uri.EscapeDataString("nextPageToken,items(id,title,mimeType,resourceKey,labels(trashed))")}{pageParam}&key={escapedKey}";
+            ? $"https://www.googleapis.com/drive/v3/files?q={query}&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&fields={Uri.EscapeDataString("nextPageToken,files(id,name,mimeType,resourceKey,size)")}{pageParam}&key={escapedKey}"
+            : $"https://clients6.google.com/drive/v2beta/files?openDrive=true&reason=102&q={query}&maxResults=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&fields={Uri.EscapeDataString("nextPageToken,items(id,title,mimeType,resourceKey,fileSize,labels(trashed))")}{pageParam}&key={escapedKey}";
 
         try
         {
@@ -1379,12 +1387,13 @@ public sealed class GoogleDriveClient
         var meta = await FetchAuthorizedFileMetadataAsync(http, target.Id, target.ResourceKey, ct).ConfigureAwait(false);
         if (meta is not null)
         {
-            return BuildSingleFileResult(meta.Id, meta.ResourceKey ?? target.ResourceKey, meta.Name, meta.MimeType);
+            return BuildSingleFileResult(meta.Id, meta.ResourceKey ?? target.ResourceKey, meta.Name, meta.MimeType, meta.Size);
         }
 
         string canonicalUrl = BuildFileViewUrl(target.Id, target.ResourceKey);
         string? rawFileName = null;
         string? contentType = null;
+        long? remoteFileSize = null;
 
         // Try file view page first for title/filename metadata.
         try
@@ -1456,6 +1465,7 @@ public sealed class GoogleDriveClient
                     if (!IsHtmlResponse(probeResp))
                     {
                         contentType = probeResp.Content.Headers.ContentType?.MediaType;
+                        remoteFileSize = ExtractRemoteFileSize(probeResp);
                         string? dispName = ExtractContentDispositionFileName(probeResp.Content.Headers);
                         if (!string.IsNullOrWhiteSpace(dispName))
                         {
@@ -1487,14 +1497,15 @@ public sealed class GoogleDriveClient
         }
 
         string effectiveName = string.IsNullOrWhiteSpace(rawFileName) ? target.Id : rawFileName.Trim();
-        return BuildSingleFileResult(target.Id, target.ResourceKey, effectiveName, contentType);
+        return BuildSingleFileResult(target.Id, target.ResourceKey, effectiveName, contentType, remoteFileSize);
     }
 
     private static CloudPlaylistResult BuildSingleFileResult(
         string fileId,
         string? resourceKey,
         string effectiveName,
-        string? contentType)
+        string? contentType,
+        long? remoteFileSize = null)
     {
         string canonicalUrl = BuildFileViewUrl(fileId, resourceKey);
         string? ext = ExtractAudioExtension(effectiveName, contentType);
@@ -1513,18 +1524,23 @@ public sealed class GoogleDriveClient
             }
         }
 
-        string title = StripAudioExtension(effectiveName);
+        var parsed = FilenameMetadataParser.Parse(effectiveName);
+        string stripped = StripAudioExtension(effectiveName);
+        string title = string.IsNullOrWhiteSpace(parsed.Title) ? stripped : parsed.Title;
+        string artist = string.IsNullOrWhiteSpace(parsed.Artist) ? "Unknown Artist" : parsed.Artist;
+        int trackNumber = parsed.TrackNumber ?? 1;
         string remoteTrackId = EncodeRemoteTrackId(fileId, resourceKey);
 
         var item = new CloudPlaylistItem(
             RemoteTrackId: remoteTrackId,
             Title: title,
-            Artist: "Google Drive",
+            Artist: artist,
             Album: title,
             DurationSeconds: 0,
             ArtworkUrl: null,
-            TrackNumber: 1,
-            FileExtension: ext);
+            TrackNumber: trackNumber,
+            FileExtension: ext,
+            RemoteFileSize: remoteFileSize);
 
         return new CloudPlaylistResult(
             Kind: RootKind.CloudGoogleDrive,
@@ -1538,17 +1554,19 @@ public sealed class GoogleDriveClient
         string remoteTrackId,
         string? cookie = null,
         string? proxyUrl = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? fallbackExtension = null)
     {
         var (fileId, resourceKey) = DecodeRemoteTrackId(remoteTrackId);
         using var http = CloudHttpHelper.CreateClient(proxyUrl, _handler);
 
-        var oauthStream = await ResolveAuthorizedAudioStreamAsync(http, fileId, resourceKey, ct).ConfigureAwait(false);
+        var oauthStream = await ResolveAuthorizedAudioStreamAsync(http, fileId, resourceKey, ct, fallbackExtension).ConfigureAwait(false);
         if (oauthStream is not null)
         {
             return oauthStream;
         }
 
+        string? fallbackHint = NormalizeFallbackFileNameHint(fallbackExtension);
         string[] candidates =
         [
             BuildDownloadUrl("https://drive.usercontent.google.com/download", fileId, resourceKey, "t"),
@@ -1592,8 +1610,9 @@ public sealed class GoogleDriveClient
                 if (!isHtml)
                 {
                     string resolvedUrl = resp.RequestMessage?.RequestUri?.AbsoluteUri ?? candidateUrl;
-                    string ext = ResolveStreamExtension(resp, null, null);
-                    return new CloudAudioStream(resolvedUrl, ext, BuildStreamHeaders(cookie));
+                    string ext = ResolveStreamExtension(resp, null, fallbackHint);
+                    long? totalLength = ExtractRemoteFileSize(resp);
+                    return new CloudAudioStream(resolvedUrl, ext, BuildStreamHeaders(cookie), ContentLength: totalLength);
                 }
 
                 if (!string.IsNullOrEmpty(html))
@@ -1602,7 +1621,7 @@ public sealed class GoogleDriveClient
                     if (!string.IsNullOrWhiteSpace(confirmUrl))
                     {
                         string? hintFileName = ExtractVirusScanFileName(html);
-                        return await FinalizeConfirmedDownloadUrlAsync(http, confirmUrl, hintFileName, cookie, ct)
+                        return await FinalizeConfirmedDownloadUrlAsync(http, confirmUrl, hintFileName, fallbackHint, cookie, ct)
                             .ConfigureAwait(false);
                     }
                 }
@@ -1632,6 +1651,7 @@ public sealed class GoogleDriveClient
         HttpClient http,
         string confirmUrl,
         string? hintFileName,
+        string? fallbackHint,
         string? cookie,
         CancellationToken ct)
     {
@@ -1661,8 +1681,9 @@ public sealed class GoogleDriveClient
             if (confirmResp.IsSuccessStatusCode && !confirmIsHtml)
             {
                 string resolvedUrl = confirmResp.RequestMessage?.RequestUri?.AbsoluteUri ?? confirmUrl;
-                string ext = ResolveStreamExtension(confirmResp, hintFileName, null);
-                return new CloudAudioStream(resolvedUrl, ext, BuildStreamHeaders(cookie));
+                string ext = ResolveStreamExtension(confirmResp, hintFileName, fallbackHint);
+                long? totalLength = ExtractRemoteFileSize(confirmResp);
+                return new CloudAudioStream(resolvedUrl, ext, BuildStreamHeaders(cookie), ContentLength: totalLength);
             }
         }
         catch (OperationCanceledException)
@@ -1678,7 +1699,9 @@ public sealed class GoogleDriveClient
             // Fall back to the parsed confirmation URL with extension from the warning page.
         }
 
-        string fallbackExt = ExtractAudioExtension(hintFileName, null) ?? ".m4a";
+        string fallbackExt = ExtractAudioExtension(hintFileName, null)
+                             ?? ExtractAudioExtension(fallbackHint, null)
+                             ?? ".m4a";
         return new CloudAudioStream(confirmUrl, fallbackExt, BuildStreamHeaders(cookie));
     }
 
@@ -1985,8 +2008,9 @@ public sealed class GoogleDriveClient
         }
 
         string? rk = ReadStringProp(obj, "resourceKey") ?? ReadStringProp(obj, "resourcekey");
+        long? size = ReadLongProp(obj, "size") ?? ReadLongProp(obj, "fileSize");
         bool isFolder = string.Equals(mimeType, FolderMimeType, StringComparison.OrdinalIgnoreCase);
-        entry = new GoogleDriveEntry(id.Trim(), name.Trim(), mimeType.Trim(), isFolder, string.IsNullOrWhiteSpace(rk) ? null : rk.Trim());
+        entry = new GoogleDriveEntry(id.Trim(), name.Trim(), mimeType.Trim(), isFolder, string.IsNullOrWhiteSpace(rk) ? null : rk.Trim(), size);
         return true;
     }
 
@@ -2550,8 +2574,9 @@ public sealed class GoogleDriveClient
                 return null;
             }
             string? rk = ReadStringProp(root, "resourceKey") ?? resourceKey;
+            long? size = ReadLongProp(root, "size");
             bool isFolder = string.Equals(mime, FolderMimeType, StringComparison.OrdinalIgnoreCase);
-            return new GoogleDriveEntry(id, name, mime, isFolder, rk);
+            return new GoogleDriveEntry(id, name, mime, isFolder, rk, size);
         }
     }
 
@@ -2612,7 +2637,8 @@ public sealed class GoogleDriveClient
         HttpClient http,
         string fileId,
         string? resourceKey,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? fallbackExtension = null)
     {
         string mediaUrl = $"https://www.googleapis.com/drive/v3/files/{Uri.EscapeDataString(fileId)}?alt=media&supportsAllDrives=true";
         var (resp, token) = await SendAuthorizedDriveGetAsync(http, mediaUrl, resourceKey, fileId, rangeProbe: true, ct).ConfigureAwait(false);
@@ -2625,13 +2651,14 @@ public sealed class GoogleDriveClient
                 throw new InvalidOperationException($"Google Drive OAuth download failed (HTTP {(int)resp.StatusCode}).");
             }
             string resolvedUrl = resp.RequestMessage?.RequestUri?.AbsoluteUri ?? mediaUrl;
-            string ext = ResolveStreamExtension(resp, null, null);
+            string ext = ResolveStreamExtension(resp, null, NormalizeFallbackFileNameHint(fallbackExtension));
+            long? totalLength = ExtractRemoteFileSize(resp);
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 ["User-Agent"] = DefaultUserAgent,
                 ["Authorization"] = $"Bearer {token}"
             };
-            return new CloudAudioStream(resolvedUrl, ext, headers);
+            return new CloudAudioStream(resolvedUrl, ext, headers, ContentLength: totalLength);
         }
     }
 
@@ -2703,6 +2730,44 @@ public sealed class GoogleDriveClient
         obj.TryGetProperty(propName, out var el) && el.ValueKind == JsonValueKind.String
             ? el.GetString()
             : null;
+
+    private static long? ReadLongProp(JsonElement obj, string propName)
+    {
+        if (!obj.TryGetProperty(propName, out var el)) return null;
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out long numeric) && numeric > 0)
+        {
+            return numeric;
+        }
+        if (el.ValueKind == JsonValueKind.String &&
+            long.TryParse(el.GetString(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long parsed) &&
+            parsed > 0)
+        {
+            return parsed;
+        }
+        return null;
+    }
+
+    private static long? ExtractRemoteFileSize(HttpResponseMessage resp)
+    {
+        long? rangeTotal = HttpRangeStream.ParseContentRangeTotalLength(resp);
+        if (rangeTotal is > 0) return rangeTotal;
+        if (resp.StatusCode != HttpStatusCode.PartialContent &&
+            resp.Content.Headers.ContentLength is long contentLen &&
+            contentLen > 0)
+        {
+            return contentLen;
+        }
+        return null;
+    }
+
+    private static string? NormalizeFallbackFileNameHint(string? fallbackExtension)
+    {
+        if (string.IsNullOrWhiteSpace(fallbackExtension)) return null;
+        string trimmed = fallbackExtension.Trim();
+        if (trimmed.StartsWith('.')) return "track" + trimmed;
+        if (!trimmed.Contains('.')) return "track." + trimmed;
+        return trimmed;
+    }
 
     private static bool TryParseHexByte(char c1, char c2, out byte value)
     {

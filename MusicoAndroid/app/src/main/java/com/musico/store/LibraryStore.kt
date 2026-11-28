@@ -5,14 +5,20 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
+import com.musico.cloud.AndroidCloudProbeNetworkMonitor
 import com.musico.cloud.CloudAudioCache
 import com.musico.cloud.CloudErrorCode
 import com.musico.cloud.CloudExporter
 import com.musico.cloud.CloudFolderManifest
 import com.musico.cloud.CloudHttpClient
+import com.musico.cloud.CloudMetadataProbePrefs
+import com.musico.cloud.CloudMetadataProbeSettings
+import com.musico.cloud.CloudMetadataProber
 import com.musico.cloud.CloudPlaylistResult
+import com.musico.cloud.CloudProbeNetworkMonitor
 import com.musico.cloud.CloudSource
 import com.musico.cloud.CloudSourceException
+import com.musico.cloud.CloudStreamResolver
 import com.musico.cloud.CloudTrackMetadata
 import com.musico.cloud.GoogleDriveClient
 import com.musico.cloud.UrlConnectionCloudHttpClient
@@ -27,9 +33,11 @@ import com.musico.core.LocalCloudDiscovery
 import com.musico.core.LrcParser
 import com.musico.core.LyricsNameMatcher
 import com.musico.core.MetadataReading
+import com.musico.core.ParsedAudioHeaderResult
 import com.musico.core.Persistence
 import com.musico.core.ScannedFile
 import com.musico.core.TrackMetadata
+import com.musico.extensions.CloudMetadataMode
 import com.musico.extensions.CloudProviderAvailability
 import com.musico.extensions.CloudProviderIds
 import com.musico.extensions.CloudProviderRegistry
@@ -41,6 +49,7 @@ import com.musico.model.Playlist
 import com.musico.model.RootKind
 import com.musico.model.SearchField
 import com.musico.model.Track
+import com.musico.model.TrackMetadataOrigin
 import com.musico.model.TrackMetadataOverride
 import com.musico.model.TrackSortOrder
 import com.musico.model.sortTracks
@@ -116,6 +125,10 @@ class LibraryStore(
         googleDriveClient = googleDriveClient,
     ),
     private val cloudAudioCache: CloudAudioCache? = null,
+    private val cloudStreamResolver: CloudStreamResolver? = null,
+    private val cloudMetadataProbePrefs: CloudMetadataProbePrefs = CloudMetadataProbePrefs(context),
+    private val cloudProbeNetworkMonitor: CloudProbeNetworkMonitor? = null,
+    private val enableCloudMetadataProbing: Boolean = context != null,
 ) {
     @Serializable
     private data class LibraryFile(
@@ -167,6 +180,26 @@ class LibraryStore(
 
     private val _state = MutableStateFlow(LibraryUiState())
     val state: StateFlow<LibraryUiState> = _state.asStateFlow()
+
+    val cloudMetadataProbeSettings: StateFlow<CloudMetadataProbeSettings> = cloudMetadataProbePrefs.settings
+    private val effectiveStreamResolver: CloudStreamResolver by lazy {
+        cloudStreamResolver ?: CloudStreamResolver(providerRegistry, cloudAudioCache)
+    }
+    internal val cloudMetadataProber: CloudMetadataProber? = if (enableCloudMetadataProbing) {
+        CloudMetadataProber(
+            httpClient = cloudHttpClient,
+            providerRegistry = providerRegistry,
+            audioCache = cloudAudioCache,
+            prefs = cloudMetadataProbePrefs,
+            networkMonitor = cloudProbeNetworkMonitor,
+            resolveStream = { track, root -> effectiveStreamResolver.resolve(track, root) },
+            lookupTrackAndRoot = { trackId -> lookupTrackAndRootForProber(trackId) },
+            listCandidateTrackIds = { listCloudProbeCandidates() },
+            onProbeSucceeded = { trackId, parsed -> applyProbedMetadata(trackId, parsed) },
+        )
+    } else {
+        null
+    }
 
     private val _lastCloudMerge = MutableStateFlow<CloudRootMergeEvent?>(null)
     val lastCloudMerge: StateFlow<CloudRootMergeEvent?> = _lastCloudMerge.asStateFlow()
@@ -233,6 +266,7 @@ class LibraryStore(
             folderSortOrders = folderSortOrders.toMap(),
             folderTrackOrders = folderTrackOrders.toMap(),
         )
+        cloudMetadataProber?.scheduleCandidatesFromStore()
     }
 
     private fun computeAvailableRootIds(roots: List<LibraryRoot>): Set<String> {
@@ -986,8 +1020,9 @@ class LibraryStore(
             val oldCloudById = oldCloudTracks.associateBy { it.id }
             for ((oldId, newId) in trackIdMap) {
                 metadataOverrides.remove(oldId)?.let { ov ->
-                    val wasGoogleDrive = oldCloudById[oldId]?.cloudSource == CloudSource.GOOGLE_DRIVE
-                    val sanitized = if (wasGoogleDrive || isPlaceholderGoogleDriveArtist(ov.artist)) {
+                    val oldTrack = oldCloudById[oldId]
+                    val wasFileEmbedded = oldTrack != null && isFileEmbeddedTrack(oldTrack, null)
+                    val sanitized = if (wasFileEmbedded || isPlaceholderGoogleDriveArtist(ov.artist)) {
                         ov.copy(
                             artist = ov.artist?.takeUnless { isPlaceholderGoogleDriveArtist(it) },
                             albumArtist = ov.albumArtist?.takeUnless { isPlaceholderGoogleDriveArtist(it) },
@@ -1537,6 +1572,7 @@ class LibraryStore(
             forget(removedIds)
         }
         saveLibrary()
+        enqueueCloudProbeCandidates(syncedTracks)
     }
 
     private fun rewriteManifestOnDisk(
@@ -1697,11 +1733,17 @@ class LibraryStore(
 
     fun prioritizeCloudFolder(rootId: String, path: String) {
         val norm = LibraryRoot.normalizeFolderPath(path)
-        if (norm.isEmpty()) {
-            cloudPriorityPaths.remove(rootId)
+        if (rootId.isBlank() || norm.isEmpty()) {
+            if (rootId.isNotBlank()) {
+                cloudPriorityPaths.remove(rootId)
+            }
         } else {
             cloudPriorityPaths[rootId] = norm
         }
+        cloudMetadataProber?.prioritizeFolder(
+            rootId = rootId.takeIf { it.isNotBlank() },
+            folderPath = norm.takeIf { it.isNotEmpty() },
+        )
     }
 
     suspend fun awaitCloudSync(rootId: String? = null) {
@@ -1804,6 +1846,7 @@ class LibraryStore(
             )
         }
         publish(_state.value.tracks + newTracks)
+        enqueueCloudProbeCandidates(newTracks)
         onFolderAdded?.invoke(root.name, newTracks.map { it.id })
         return Result.success(Unit)
     }
@@ -2303,6 +2346,7 @@ class LibraryStore(
             return
         }
 
+        cloudMetadataProber?.clearFailures()
         _state.value = _state.value.copy(isScanning = true)
         try {
             coroutineScope {
@@ -2317,6 +2361,7 @@ class LibraryStore(
             }
         } finally {
             _state.value = _state.value.copy(isScanning = false)
+            cloudMetadataProber?.scheduleCandidatesFromStore()
         }
     }
 
@@ -2506,6 +2551,9 @@ class LibraryStore(
                     if (isFirstBatch || batchTracks.isNotEmpty() || batch.isComplete) {
                         saveLibrary()
                     }
+                    if (batchTracks.isNotEmpty()) {
+                        enqueueCloudProbeCandidates(batchTracks)
+                    }
                     if (removedOnComplete.isNotEmpty()) {
                         for (id in removedOnComplete) {
                             trackUris.remove(id)
@@ -2636,6 +2684,7 @@ class LibraryStore(
                     cloudTracksChanged = true
                 }
                 kept.addAll(syncedTracks)
+                enqueueCloudProbeCandidates(syncedTracks)
                 updatedRoots[rootIndex] = root.copy(
                     name = playlist.title.ifBlank { root.name },
                     providerId = provider.providerId,
@@ -2958,54 +3007,105 @@ class LibraryStore(
             }
 
             val trackId = Track.makeId(root.id, relPath)
-            val isGoogleDrive = cloudSource == CloudSource.GOOGLE_DRIVE || root.kind == RootKind.CLOUD_GOOGLE_DRIVE
-            val metaArtistIsPlaceholder = isGoogleDrive && isPlaceholderGoogleDriveArtist(meta.artist)
+            val isFileEmbedded = provider?.metadataMode == CloudMetadataMode.FILE_EMBEDDED ||
+                cloudSource == CloudSource.GOOGLE_DRIVE ||
+                root.kind == RootKind.CLOUD_GOOGLE_DRIVE
+            val incomingOrigin = if (isFileEmbedded) {
+                TrackMetadataOrigin.FILENAME_FALLBACK
+            } else {
+                TrackMetadataOrigin.PROVIDER_LISTING
+            }
+            val sizeChanged = old != null &&
+                meta.remoteFileSize != null &&
+                old.remoteFileSize != null &&
+                meta.remoteFileSize != old.remoteFileSize
+            val rawOldOrigin = old?.effectiveMetadataOrigin()
+            val effectiveOldOrigin = when {
+                old == null -> null
+                sizeChanged && rawOldOrigin != TrackMetadataOrigin.USER_OVERRIDE -> TrackMetadataOrigin.FILENAME_FALLBACK
+                else -> rawOldOrigin
+            }
+            val retainOldEmbedded = old != null &&
+                !sizeChanged &&
+                effectiveOldOrigin != null &&
+                effectiveOldOrigin >= TrackMetadataOrigin.EMBEDDED_TAGS
+
+            val metaArtistIsPlaceholder = isFileEmbedded && isPlaceholderGoogleDriveArtist(meta.artist)
+            val fallbackArtist = if (isFileEmbedded) GoogleDriveClient.FALLBACK_ARTIST else root.name
             val resolvedArtist = when {
+                retainOldEmbedded && old!!.artist.isNotBlank() && !isPlaceholderGoogleDriveArtist(old.artist) -> old.artist
                 !metaArtistIsPlaceholder && meta.artist.isNotBlank() -> meta.artist
-                old != null && old.artist.isNotBlank() && !isPlaceholderGoogleDriveArtist(old.artist) && old.artist != root.name -> old.artist
-                else -> meta.artist.ifBlank { root.name }
+                old != null && !sizeChanged && old.artist.isNotBlank() && !isPlaceholderGoogleDriveArtist(old.artist) && old.artist != root.name -> old.artist
+                else -> fallbackArtist
             }
             val resolvedAlbumArtist = when {
+                retainOldEmbedded && old!!.albumArtist.isNotBlank() && !isPlaceholderGoogleDriveArtist(old.albumArtist) -> old.albumArtist
                 !metaArtistIsPlaceholder && meta.artist.isNotBlank() -> meta.artist
-                old != null && old.albumArtist.isNotBlank() && !isPlaceholderGoogleDriveArtist(old.albumArtist) && old.albumArtist != root.name -> old.albumArtist
+                old != null && !sizeChanged && old.albumArtist.isNotBlank() && !isPlaceholderGoogleDriveArtist(old.albumArtist) && old.albumArtist != root.name -> old.albumArtist
                 else -> resolvedArtist
             }
             val resolvedAlbum = when {
+                retainOldEmbedded && old!!.album.isNotBlank() && old.album != root.name -> old.album
                 meta.album.isNotBlank() -> meta.album
-                isGoogleDrive && old != null && old.album.isNotBlank() && old.album != root.name -> old.album
+                isFileEmbedded && old != null && !sizeChanged && old.album.isNotBlank() && old.album != root.name -> old.album
                 else -> root.name
             }
-            val resolvedGenre = old?.genre?.takeIf { it.isNotBlank() }.orEmpty()
-            val resolvedDuration = if (meta.durationSec > 0.0) meta.durationSec else (old?.durationSec ?: 0.0)
+            val resolvedGenre = if (!sizeChanged) {
+                old?.genre?.takeIf { it.isNotBlank() }.orEmpty()
+            } else {
+                ""
+            }
+            val resolvedDuration = when {
+                retainOldEmbedded && old!!.durationSec > 0.0 -> old.durationSec
+                meta.durationSec > 0.0 -> meta.durationSec
+                !sizeChanged && old != null && old.durationSec > 0.0 -> old.durationSec
+                else -> 0.0
+            }
+            val resolvedTitle = meta.title.ifBlank { meta.remoteTrackId }.let { fallbackTitle ->
+                if (retainOldEmbedded && old!!.title.isNotBlank() && !isPlaceholderGoogleDriveArtist(old.title)) {
+                    old.title
+                } else {
+                    fallbackTitle
+                }
+            }
+            val resolvedTrackNumber = when {
+                retainOldEmbedded && old!!.trackNumber != null -> old.trackNumber
+                meta.trackNumber != null -> meta.trackNumber
+                !sizeChanged && old?.trackNumber != null -> old.trackNumber
+                else -> index + 1
+            }
+            val resolvedDiscNumber = if (!sizeChanged) old?.discNumber else null
+            val resolvedHasLyrics = if (!sizeChanged) (old?.hasEmbeddedLyrics ?: false) else false
+            val resolvedOrigin = when {
+                effectiveOldOrigin != null && effectiveOldOrigin >= incomingOrigin -> effectiveOldOrigin
+                else -> incomingOrigin
+            }
+            val resolvedRemoteFileSize = meta.remoteFileSize ?: old?.remoteFileSize
 
             val baseTrack = Track(
                 id = trackId,
                 rootId = root.id,
                 relativePath = relPath,
-                title = meta.title.ifBlank { meta.remoteTrackId }.let { fallbackTitle ->
-                    if (isGoogleDrive && old != null && old.title.isNotBlank() && old.title != fallbackTitle && !isPlaceholderGoogleDriveArtist(old.title)) {
-                        old.title
-                    } else {
-                        fallbackTitle
-                    }
-                },
+                title = resolvedTitle,
                 artist = resolvedArtist,
                 album = resolvedAlbum,
                 albumArtist = resolvedAlbumArtist,
                 genre = resolvedGenre,
-                trackNumber = meta.trackNumber ?: old?.trackNumber ?: (index + 1),
-                discNumber = null,
+                trackNumber = resolvedTrackNumber,
+                discNumber = resolvedDiscNumber,
                 durationSec = resolvedDuration,
                 fileSize = 0L,
                 modifiedEpochMs = 0L,
-                hasEmbeddedLyrics = old?.hasEmbeddedLyrics ?: false,
+                hasEmbeddedLyrics = resolvedHasLyrics,
                 dateAddedEpochMs = old?.dateAddedEpochMs ?: nowMs,
                 artworkKey = artworkKey,
                 cloudSource = cloudSource,
                 remoteTrackId = meta.remoteTrackId,
                 remoteArtworkUrl = artUrl,
+                metadataOrigin = resolvedOrigin,
+                remoteFileSize = resolvedRemoteFileSize,
             )
-            val cachedAudio = if (isGoogleDrive) cloudAudioCache?.latestCachedFile(trackId) else null
+            val cachedAudio = if (isFileEmbedded) cloudAudioCache?.latestCachedFile(trackId) else null
             val maybeEnriched = if (cachedAudio != null) {
                 val enrichment = readCloudFileEnrichmentData(cachedAudio, needArtwork = baseTrack.artworkKey == null || artwork.file(baseTrack.artworkKey) == null)
                 applyCloudFileEnrichmentLocked(baseTrack, root, enrichment) ?: baseTrack
@@ -3116,6 +3216,7 @@ class LibraryStore(
             hasEmbeddedLyrics = metadata.lyrics != null,
             dateAddedEpochMs = dateAddedEpochMs,
             artworkKey = artworkKey,
+            metadataOrigin = TrackMetadataOrigin.EMBEDDED_TAGS,
         )
     }
 
@@ -3125,7 +3226,7 @@ class LibraryStore(
 
     private fun isPlaceholderGoogleDriveArtist(value: String?): Boolean {
         val trimmed = value?.trim().orEmpty()
-        return trimmed.equals(GoogleDriveClient.DEFAULT_ARTIST, ignoreCase = true)
+        return trimmed.equals("Google Drive", ignoreCase = true)
     }
 
     private fun TrackMetadataOverride.isEmpty(): Boolean =
@@ -3138,6 +3239,7 @@ class LibraryStore(
 
     private fun applyMetadataOverride(track: Track): Track {
         val ov = metadataOverrides[track.id] ?: return track
+        if (ov.isEmpty()) return track
         val nextArtist = ov.artist ?: track.artist
         val nextAlbumArtist = when {
             ov.albumArtist != null -> ov.albumArtist
@@ -3152,6 +3254,7 @@ class LibraryStore(
             albumArtist = nextAlbumArtist,
             genre = ov.genre ?: track.genre,
             artworkKey = ov.artworkKey ?: track.artworkKey,
+            metadataOrigin = TrackMetadataOrigin.USER_OVERRIDE,
         )
     }
 
@@ -3210,6 +3313,9 @@ class LibraryStore(
 
     private fun needsCloudFileEnrichment(track: Track, root: LibraryRoot?): Boolean {
         if (!track.isCloud) return false
+        if (track.effectiveMetadataOrigin() == TrackMetadataOrigin.FILENAME_FALLBACK && isFileEmbeddedTrack(track, root)) {
+            return true
+        }
         val rootDisplayName = root?.name
         val needArtist = track.artist.isBlank() ||
             isPlaceholderGoogleDriveArtist(track.artist) ||
@@ -3235,20 +3341,24 @@ class LibraryStore(
         data: CloudFileEnrichmentData,
     ): Track? {
         if (!track.isCloud) return null
+        val canUpgradeFallback = track.effectiveMetadataOrigin() == TrackMetadataOrigin.FILENAME_FALLBACK
         val rootDisplayName = root?.name
-        val needArtist = track.artist.isBlank() ||
+        val needArtist = canUpgradeFallback ||
+            track.artist.isBlank() ||
             isPlaceholderGoogleDriveArtist(track.artist) ||
             track.artist.equals("Unknown Artist", ignoreCase = true) ||
             (rootDisplayName != null && track.artist == rootDisplayName)
-        val needAlbumArtist = track.albumArtist.isBlank() ||
+        val needAlbumArtist = canUpgradeFallback ||
+            track.albumArtist.isBlank() ||
             isPlaceholderGoogleDriveArtist(track.albumArtist) ||
             track.albumArtist.equals("Unknown Artist", ignoreCase = true) ||
             (rootDisplayName != null && track.albumArtist == rootDisplayName)
-        val needAlbum = track.album.isBlank() ||
+        val needAlbum = canUpgradeFallback ||
+            track.album.isBlank() ||
             track.album.equals("Unknown Album", ignoreCase = true) ||
             (rootDisplayName != null && track.album == rootDisplayName)
-        val needGenre = track.genre.isBlank()
-        val needTrackNumber = track.trackNumber == null
+        val needGenre = canUpgradeFallback || track.genre.isBlank()
+        val needTrackNumber = canUpgradeFallback || track.trackNumber == null
         val needDuration = track.durationSec <= 0.0
         val needArtwork = track.artworkKey == null || artwork.file(track.artworkKey) == null
 
@@ -3265,6 +3375,13 @@ class LibraryStore(
         val nextTrackNumber = if (needTrackNumber && data.trackNumber != null) data.trackNumber else track.trackNumber
         val nextDuration = if (needDuration && data.durationSec > 0.0) data.durationSec else track.durationSec
         val nextArtworkKey = ov?.artworkKey ?: if (needArtwork && data.storedArtKey != null) data.storedArtKey else track.artworkKey
+        val nextOrigin = when {
+            ov != null && !ov.isEmpty() -> TrackMetadataOrigin.USER_OVERRIDE
+            track.effectiveMetadataOrigin() <= TrackMetadataOrigin.EMBEDDED_TAGS &&
+                (data.title != null || data.artist != null || data.album != null || data.durationSec > 0.0 || data.storedArtKey != null) ->
+                TrackMetadataOrigin.EMBEDDED_TAGS
+            else -> track.effectiveMetadataOrigin()
+        }
 
         val enriched = track.copy(
             title = nextTitle,
@@ -3275,8 +3392,208 @@ class LibraryStore(
             trackNumber = nextTrackNumber,
             durationSec = nextDuration,
             artworkKey = nextArtworkKey,
+            metadataOrigin = nextOrigin,
         )
         return if (enriched != track) enriched else null
+    }
+
+    fun isFileEmbeddedRoot(root: LibraryRoot?): Boolean {
+        if (root == null || !root.kind.isCloud) return false
+        val provider = providerRegistry.providerForRoot(root)
+        if (provider != null) {
+            return provider.metadataMode == CloudMetadataMode.FILE_EMBEDDED
+        }
+        return root.kind == RootKind.CLOUD_GOOGLE_DRIVE
+    }
+
+    fun isFileEmbeddedTrack(track: Track, root: LibraryRoot? = rootFor(track)): Boolean {
+        if (!track.isCloud) return false
+        val provider = providerRegistry.providerForTrack(track, root)
+        if (provider != null) {
+            return provider.metadataMode == CloudMetadataMode.FILE_EMBEDDED
+        }
+        return track.cloudSource == CloudSource.GOOGLE_DRIVE ||
+            root?.kind == RootKind.CLOUD_GOOGLE_DRIVE
+    }
+
+    fun setCloudMetadataProbeEnabled(enabled: Boolean) {
+        cloudMetadataProbePrefs.setEnabled(enabled)
+        if (enabled) {
+            cloudMetadataProber?.scheduleCandidatesFromStore()
+        }
+    }
+
+    fun setCloudMetadataProbeWifiOnly(wifiOnly: Boolean) {
+        cloudMetadataProbePrefs.setWifiOnly(wifiOnly)
+        if (!wifiOnly && cloudMetadataProbePrefs.isEnabled) {
+            cloudMetadataProber?.scheduleCandidatesFromStore()
+        }
+    }
+
+    suspend fun probeCloudTrackImmediately(
+        trackId: String,
+        ignoreWifiGate: Boolean = true,
+    ): Boolean = cloudMetadataProber?.probeTrackNow(trackId, ignoreWifiGate = ignoreWifiGate) ?: false
+
+    private fun lookupTrackAndRootForProber(trackId: String): Pair<Track, LibraryRoot?>? =
+        synchronized(stateLock) {
+            val cur = _state.value
+            val tr = cur.tracks.firstOrNull { it.id == trackId } ?: return@synchronized null
+            val rt = cur.roots.firstOrNull { it.id == tr.rootId }
+            tr to rt
+        }
+
+    private fun listCloudProbeCandidates(): List<CloudMetadataProber.CloudProbeCandidate> =
+        synchronized(stateLock) {
+            val cur = _state.value
+            val rootsById = cur.roots.associateBy { it.id }
+            cur.tracks.mapNotNull { track ->
+                val root = rootsById[track.rootId]
+                if (isFileEmbeddedTrack(track, root) &&
+                    track.effectiveMetadataOrigin() == TrackMetadataOrigin.FILENAME_FALLBACK
+                ) {
+                    CloudMetadataProber.CloudProbeCandidate(
+                        trackId = track.id,
+                        rootId = track.rootId,
+                        folderPath = track.folderPath.takeIf { it.isNotEmpty() },
+                    )
+                } else {
+                    null
+                }
+            }
+        }
+
+    private fun enqueueCloudProbeCandidates(tracks: List<Track>) {
+        val prober = cloudMetadataProber ?: return
+        if (tracks.isEmpty()) return
+        val rootsById = synchronized(stateLock) { _state.value.roots.associateBy { it.id } }
+        val candidates = tracks.mapNotNull { track ->
+            val root = rootsById[track.rootId]
+            if (isFileEmbeddedTrack(track, root) &&
+                track.effectiveMetadataOrigin() == TrackMetadataOrigin.FILENAME_FALLBACK
+            ) {
+                CloudMetadataProber.CloudProbeCandidate(
+                    trackId = track.id,
+                    rootId = track.rootId,
+                    folderPath = track.folderPath.takeIf { it.isNotEmpty() },
+                )
+            } else {
+                null
+            }
+        }
+        if (candidates.isNotEmpty()) {
+            prober.enqueueCandidates(candidates)
+        }
+    }
+
+    private suspend fun applyProbedMetadata(
+        trackId: String,
+        result: ParsedAudioHeaderResult,
+    ) {
+        val meta = result.metadata
+        val storedArtKey = meta.artwork?.takeIf { it.isNotEmpty() }?.let { bytes ->
+            withContext(Dispatchers.IO) {
+                runCatching { artwork.store(bytes) }.getOrNull()
+            }
+        }
+        var updated: Track? = null
+        synchronized(stateLock) {
+            val current = _state.value
+            val existing = current.tracks.firstOrNull { it.id == trackId } ?: return@synchronized
+            val root = current.roots.firstOrNull { it.id == existing.rootId }
+            val ov = metadataOverrides[trackId]
+            val canUpgradeFallback = existing.effectiveMetadataOrigin() == TrackMetadataOrigin.FILENAME_FALLBACK
+            val parsedTitle = meta.title?.trim()?.takeIf { it.isNotEmpty() }
+            val parsedArtist = meta.artist?.trim()?.takeIf { it.isNotEmpty() }
+            val parsedAlbumArtist = meta.albumArtist?.trim()?.takeIf { it.isNotEmpty() } ?: parsedArtist
+            val parsedAlbum = meta.album?.trim()?.takeIf { it.isNotEmpty() }
+            val parsedGenre = meta.genre?.trim()?.takeIf { it.isNotEmpty() }
+            val parsedDuration = meta.durationSec.takeIf { it > 0.0 }
+            val needArt = existing.artworkKey == null || artwork.file(existing.artworkKey) == null
+
+            val rootName = root?.name
+            val nextTitle = if (ov?.title == null && parsedTitle != null) parsedTitle else existing.title
+            val nextArtist = if (ov?.artist == null && parsedArtist != null &&
+                (canUpgradeFallback || existing.artist.isBlank() || isPlaceholderGoogleDriveArtist(existing.artist) ||
+                    existing.artist.equals("Unknown Artist", ignoreCase = true) || existing.artist == rootName)
+            ) {
+                parsedArtist
+            } else {
+                existing.artist
+            }
+            val nextAlbumArtist = if (ov?.albumArtist == null && parsedAlbumArtist != null &&
+                (canUpgradeFallback || existing.albumArtist.isBlank() || isPlaceholderGoogleDriveArtist(existing.albumArtist) ||
+                    existing.albumArtist.equals("Unknown Artist", ignoreCase = true) || existing.albumArtist == rootName)
+            ) {
+                parsedAlbumArtist
+            } else {
+                existing.albumArtist
+            }
+            val nextAlbum = if (ov?.album == null && parsedAlbum != null &&
+                (canUpgradeFallback || existing.album.isBlank() ||
+                    existing.album.equals("Unknown Album", ignoreCase = true) || existing.album == rootName)
+            ) {
+                parsedAlbum
+            } else {
+                existing.album
+            }
+            val nextGenre = if (ov?.genre == null && parsedGenre != null && (canUpgradeFallback || existing.genre.isBlank())) {
+                parsedGenre
+            } else {
+                existing.genre
+            }
+            val nextTrackNum = if ((canUpgradeFallback || existing.trackNumber == null) && meta.trackNumber != null) {
+                meta.trackNumber
+            } else {
+                existing.trackNumber
+            }
+            val nextDiscNum = if ((canUpgradeFallback || existing.discNumber == null) && meta.discNumber != null) {
+                meta.discNumber
+            } else {
+                existing.discNumber
+            }
+            val nextDuration = if (parsedDuration != null && (canUpgradeFallback || existing.durationSec <= 0.0)) {
+                parsedDuration
+            } else {
+                existing.durationSec
+            }
+            val nextArtKey = ov?.artworkKey ?: if (needArt && storedArtKey != null) storedArtKey else existing.artworkKey
+            val nextOrigin = when {
+                ov != null && !ov.isEmpty() -> TrackMetadataOrigin.USER_OVERRIDE
+                else -> TrackMetadataOrigin.EMBEDDED_TAGS
+            }
+            val nextTrack = applyMetadataOverride(
+                existing.copy(
+                    title = nextTitle,
+                    artist = nextArtist,
+                    albumArtist = nextAlbumArtist,
+                    album = nextAlbum,
+                    genre = nextGenre,
+                    trackNumber = nextTrackNum,
+                    discNumber = nextDiscNum,
+                    durationSec = nextDuration,
+                    hasEmbeddedLyrics = existing.hasEmbeddedLyrics || meta.lyrics != null,
+                    artworkKey = nextArtKey,
+                    metadataOrigin = nextOrigin,
+                    remoteFileSize = result.discoveredSize ?: existing.remoteFileSize,
+                )
+            )
+            if (nextTrack != existing) {
+                val nextTracks = current.tracks.map { if (it.id == trackId) nextTrack else it }
+                val (albums, artists, idMap) = buildIndices(nextTracks)
+                byId = idMap
+                _state.value = current.copy(
+                    tracks = nextTracks,
+                    albums = albums,
+                    artists = artists,
+                )
+                updated = nextTrack
+            }
+        }
+        updated?.let { tr ->
+            saveLibrary()
+            onTrackUpdated?.invoke(tr)
+        }
     }
 
     suspend fun enrichCloudTrackFromFile(trackId: String, file: File): Track? =
@@ -3478,16 +3795,17 @@ class LibraryStore(
             } ?: return
 
         val sourceCloudRootName = sourceTrack.takeIf { it.isCloud }?.let { rootFor(it)?.name }
+        val sourceFileEmbedded = isFileEmbeddedTrack(sourceTrack, sourceTrack.takeIf { it.isCloud }?.let { rootFor(it) })
         val cleanSourceArtist = sourceTrack.artist.trim().takeUnless {
             it.isEmpty() ||
                 it == "Unknown Artist" ||
                 isPlaceholderGoogleDriveArtist(it) ||
-                (sourceTrack.cloudSource == CloudSource.GOOGLE_DRIVE && sourceCloudRootName != null && it == sourceCloudRootName)
+                (sourceFileEmbedded && sourceCloudRootName != null && it == sourceCloudRootName)
         }
         val cleanSourceAlbum = sourceTrack.album.trim().takeUnless {
             it.isEmpty() ||
                 it == "Unknown Album" ||
-                (sourceTrack.cloudSource == CloudSource.GOOGLE_DRIVE && sourceCloudRootName != null && it == sourceCloudRootName)
+                (sourceFileEmbedded && sourceCloudRootName != null && it == sourceCloudRootName)
         }
 
         val needTitle = sourceTrack.title.isNotBlank() &&

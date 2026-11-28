@@ -4,9 +4,11 @@ import android.content.Context
 import android.os.Environment
 import com.musico.audio.AudioEngine
 import com.musico.audio.PlayerController
+import com.musico.cloud.AndroidCloudProbeNetworkMonitor
 import com.musico.cloud.CloudAudioCache
 import com.musico.cloud.CloudExporter
 import com.musico.cloud.CloudHttpClient
+import com.musico.cloud.CloudMetadataProbePrefs
 import com.musico.cloud.CloudStreamResolver
 import com.musico.cloud.GoogleDriveClient
 import com.musico.cloud.GoogleDriveOAuthManager
@@ -55,6 +57,8 @@ class AppContainer(context: Context) {
     )
     val cloudAudioCache: CloudAudioCache = CloudAudioCache(File(appContext.cacheDir, "cloud_audio"))
     val cloudStreamResolver: CloudStreamResolver = CloudStreamResolver(cloudProviderRegistry, cloudAudioCache)
+    val cloudMetadataProbePrefs: CloudMetadataProbePrefs = CloudMetadataProbePrefs(appContext)
+    val cloudProbeNetworkMonitor: AndroidCloudProbeNetworkMonitor = AndroidCloudProbeNetworkMonitor(appContext)
     lateinit var libraryStore: LibraryStore
     val cloudExporter: CloudExporter = CloudExporter(
         context = appContext,
@@ -76,6 +80,10 @@ class AppContainer(context: Context) {
             googleDriveClient = googleDriveClient,
             providerRegistry = cloudProviderRegistry,
             cloudAudioCache = cloudAudioCache,
+            cloudStreamResolver = cloudStreamResolver,
+            cloudMetadataProbePrefs = cloudMetadataProbePrefs,
+            cloudProbeNetworkMonitor = cloudProbeNetworkMonitor,
+            enableCloudMetadataProbing = true,
         ).also { store ->
             extensionStore.onAvailabilityChanged = {
                 store.refreshAvailability()

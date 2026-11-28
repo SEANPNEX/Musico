@@ -499,16 +499,21 @@ public sealed class CloudClientsTests
         Assert.Equal("root_folder", result.RemoteId);
         Assert.Equal(4, result.Items.Count);
 
-        Assert.Equal("01 - Opening", result.Items[0].Title);
+        Assert.Equal("Opening", result.Items[0].Title);
+        Assert.Equal(1, result.Items[0].TrackNumber);
+        Assert.Equal("Unknown Artist", result.Items[0].Artist);
         Assert.Equal("OST Collection", result.Items[0].Album);
         Assert.Equal(".mp3", result.Items[0].FileExtension);
         Assert.Contains("0-rk1", result.Items[0].RemoteTrackId);
 
         Assert.Equal("Lossless Bonus", result.Items[1].Title);
+        Assert.Equal("Unknown Artist", result.Items[1].Artist);
         Assert.Equal("OST Collection", result.Items[1].Album);
         Assert.Equal(".flac", result.Items[1].FileExtension);
 
-        Assert.Equal("02 - Acoustic", result.Items[2].Title);
+        Assert.Equal("Acoustic", result.Items[2].Title);
+        Assert.Equal(2, result.Items[2].TrackNumber);
+        Assert.Equal("Unknown Artist", result.Items[2].Artist);
         Assert.Equal("Disc 2", result.Items[2].Album);
         Assert.Equal(".opus", result.Items[2].FileExtension);
 

@@ -9,7 +9,11 @@ public static class Persistence
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         PropertyNameCaseInsensitive = true,
-        Converters = { new JsonStringEnumConverter() }
+        Converters =
+        {
+            new MusicoWindows.Models.TrackMetadataOriginJsonConverter(),
+            new JsonStringEnumConverter()
+        }
     };
 
     public static bool IsPortableMode => File.Exists(Path.Combine(AppContext.BaseDirectory, "portable.txt"));

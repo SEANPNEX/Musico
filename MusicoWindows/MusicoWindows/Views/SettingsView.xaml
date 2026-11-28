@@ -943,41 +943,73 @@
                         BorderThickness="1"
                         Padding="20,16"
                         Margin="0,0,0,22">
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,16,0">
-                            <TextBlock Text="{DynamicResource Str_Settings_RescanLibrary}"
-                                       FontFamily="{StaticResource Win10Font}"
-                                       FontSize="14"
-                                       FontWeight="SemiBold"
-                                       Foreground="{DynamicResource TextPrimaryBrush}" />
-                            <TextBlock Text="{DynamicResource Str_Settings_RescanLibraryDesc}"
-                                       FontFamily="{StaticResource Win10Font}"
-                                       FontSize="12"
-                                       Foreground="{DynamicResource TextSecondaryBrush}"
-                                       TextWrapping="Wrap"
-                                       Margin="0,2,0,0" />
-                        </StackPanel>
-                        <Button x:Name="RescanLibraryButton"
-                                Grid.Column="1"
-                                Style="{StaticResource Win10ButtonStyle}"
-                                VerticalAlignment="Center"
-                                Click="RescanLibrary_Click">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="&#xE72C;"
-                                           FontFamily="{StaticResource Win10GlyphFont}"
-                                           FontSize="13"
-                                           VerticalAlignment="Center"
-                                           Margin="0,0,8,0" />
-                                <TextBlock x:Name="RescanButtonLabel"
-                                           Text="{DynamicResource Str_Nav_Rescan}"
-                                           VerticalAlignment="Center" />
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Text="{DynamicResource Str_Settings_RescanLibrary}"
+                                           FontFamily="{StaticResource Win10Font}"
+                                           FontSize="14"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextPrimaryBrush}" />
+                                <TextBlock Text="{DynamicResource Str_Settings_RescanLibraryDesc}"
+                                           FontFamily="{StaticResource Win10Font}"
+                                           FontSize="12"
+                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                           TextWrapping="Wrap"
+                                           Margin="0,2,0,0" />
                             </StackPanel>
-                        </Button>
-                    </Grid>
+                            <Button x:Name="RescanLibraryButton"
+                                    Grid.Column="1"
+                                    Style="{StaticResource Win10ButtonStyle}"
+                                    VerticalAlignment="Center"
+                                    Click="RescanLibrary_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE72C;"
+                                               FontFamily="{StaticResource Win10GlyphFont}"
+                                               FontSize="13"
+                                               VerticalAlignment="Center"
+                                               Margin="0,0,8,0" />
+                                    <TextBlock x:Name="RescanButtonLabel"
+                                               Text="{DynamicResource Str_Nav_Rescan}"
+                                               VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+
+                        <Border Height="1"
+                                Background="{DynamicResource DividerBrush}"
+                                Margin="0,14,0,14" />
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Text="{DynamicResource Str_Settings_AutoParseCloudTags}"
+                                           FontFamily="{StaticResource Win10Font}"
+                                           FontSize="14"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextPrimaryBrush}" />
+                                <TextBlock Text="{DynamicResource Str_Settings_AutoParseCloudTagsDesc}"
+                                           FontFamily="{StaticResource Win10Font}"
+                                           FontSize="12"
+                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                           TextWrapping="Wrap"
+                                           Margin="0,2,0,0" />
+                            </StackPanel>
+                            <CheckBox x:Name="AutoParseCloudTagsToggle"
+                                      Grid.Column="1"
+                                      Style="{StaticResource Win10ToggleSwitchStyle}"
+                                      VerticalAlignment="Center"
+                                      Checked="AutoParseCloudTagsToggle_Changed"
+                                      Unchecked="AutoParseCloudTagsToggle_Changed" />
+                        </Grid>
+                    </StackPanel>
                 </Border>
 
                 <!-- 4. ABOUT & UPDATES CARD -->

@@ -1,6 +1,13 @@
 package com.musico.model
 
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import java.security.MessageDigest
 import java.text.Normalizer
 
@@ -184,6 +191,46 @@ data class TrackMetadataOverride(
     val artworkKey: String? = null,
 )
 
+@Serializable(with = TrackMetadataOriginSerializer::class)
+enum class TrackMetadataOrigin(
+    val wireName: String,
+    val precedence: Int,
+) {
+    @SerialName("filename_fallback")
+    FILENAME_FALLBACK("filename_fallback", 0),
+
+    @SerialName("provider_listing")
+    PROVIDER_LISTING("provider_listing", 1),
+
+    @SerialName("embedded_tags")
+    EMBEDDED_TAGS("embedded_tags", 2),
+
+    @SerialName("user_override")
+    USER_OVERRIDE("user_override", 3),
+    ;
+
+    companion object {
+        fun fromWire(raw: String?): TrackMetadataOrigin? {
+            val clean = raw?.trim()?.lowercase() ?: return null
+            return entries.firstOrNull { it.wireName == clean }
+        }
+    }
+}
+
+object TrackMetadataOriginSerializer : KSerializer<TrackMetadataOrigin> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("TrackMetadataOrigin", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): TrackMetadataOrigin {
+        val raw = runCatching { decoder.decodeString() }.getOrNull()
+        return TrackMetadataOrigin.fromWire(raw) ?: TrackMetadataOrigin.FILENAME_FALLBACK
+    }
+
+    override fun serialize(encoder: Encoder, value: TrackMetadataOrigin) {
+        encoder.encodeString(value.wireName)
+    }
+}
+
 @Serializable
 data class Track(
     val id: String,
@@ -206,9 +253,28 @@ data class Track(
     val remoteTrackId: String? = null,
     val remoteArtworkUrl: String? = null,
     val isEphemeral: Boolean = false,
+    val metadataOrigin: TrackMetadataOrigin? = null,
+    val remoteFileSize: Long? = null,
 ) {
     val isCloud: Boolean
         get() = cloudSource != null || isEphemeral
+
+    fun effectiveMetadataOrigin(): TrackMetadataOrigin {
+        metadataOrigin?.let { return it }
+        return when {
+            cloudSource == "gdrive" -> {
+                if (artist == "Google Drive" ||
+                    (durationSec <= 0.0 && artworkKey == null && genre.isBlank() && !hasEmbeddedLyrics)
+                ) {
+                    TrackMetadataOrigin.FILENAME_FALLBACK
+                } else {
+                    TrackMetadataOrigin.EMBEDDED_TAGS
+                }
+            }
+            isCloud -> TrackMetadataOrigin.PROVIDER_LISTING
+            else -> TrackMetadataOrigin.EMBEDDED_TAGS
+        }
+    }
     /** Folder part of [relativePath] (empty string for files directly in the root). */
     val folderPath: String
         get() {

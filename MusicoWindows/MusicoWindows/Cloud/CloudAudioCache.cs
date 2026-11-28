@@ -556,6 +556,16 @@ public sealed class CloudAudioCache
                 throw new InvalidOperationException("Downloaded cloud audio stream was empty.");
             }
 
+            // Reconcile the cached file extension with the actual magic-byte container signature
+            // so mis-typed or generic remote downloads save with their true container extension.
+            string? sniffedExt = AudioHeaderParser.SniffExtensionFromFile(tempPath);
+            if (!string.IsNullOrEmpty(sniffedExt) &&
+                !string.Equals(sniffedExt, ext, StringComparison.OrdinalIgnoreCase))
+            {
+                ext = sniffedExt;
+                targetPath = Path.Combine(DirectoryPath, $"{BuildCacheFileStem(trackId, quality)}{ext}");
+            }
+
             File.Move(tempPath, targetPath, overwrite: true);
             File.SetLastAccessTimeUtc(targetPath, DateTime.UtcNow);
             EvictStaleQualityVariants(trackId, keepPath: targetPath);

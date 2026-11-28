@@ -336,9 +336,12 @@ public sealed class V127FeaturesTests : IDisposable
             }
             if (uri.StartsWith("https://cdn.example.test/", StringComparison.Ordinal))
             {
+                byte[] payload = uri.EndsWith(".flac", StringComparison.OrdinalIgnoreCase)
+                    ? [ (byte)'f', (byte)'L', (byte)'a', (byte)'C', 0x80, 0x00, 0x00, 0x22 ]
+                    : [ 0x00, 0x00, 0x00, 0x18, (byte)'f', (byte)'t', (byte)'y', (byte)'p', (byte)'M', (byte)'4', (byte)'A', (byte)' ', 0x00, 0x00, 0x00, 0x00, (byte)'M', (byte)'4', (byte)'A', (byte)' ', (byte)'i', (byte)'s', (byte)'o', (byte)'m' ];
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    Content = new ByteArrayContent(MakeMinimalMp3Bytes())
+                    Content = new ByteArrayContent(payload)
                 });
             }
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));

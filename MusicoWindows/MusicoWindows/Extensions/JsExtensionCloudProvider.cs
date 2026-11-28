@@ -8,6 +8,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using MusicoWindows.Cloud;
+using MusicoWindows.Core;
 using MusicoWindows.Models;
 
 namespace MusicoWindows.Extensions;
@@ -66,6 +67,7 @@ public sealed class JsExtensionCloudProvider : ICloudSourceProvider
         _extension.Manifest.HasCapability(ExtensionCapability.Tree);
     public bool UsesFlatCloudListing => !_extension.Manifest.HasCapability(ExtensionCapability.Tree);
     public bool SupportsProgressiveTree => _extension.Manifest.HasCapability(ExtensionCapability.Tree);
+    public CloudMetadataMode MetadataMode => _extension.Manifest.EffectiveMetadataMode;
     public bool IsAvailable => _store.GetById(_extension.Id)?.IsEnabled == true;
     public IReadOnlyList<ExtensionQualityOption> AvailableQualities => _extension.Manifest.EffectiveQualities;
     public string? DefaultStreamQualityId => _extension.Manifest.EffectiveDefaultStreamQualityId;
@@ -642,11 +644,37 @@ public sealed class JsExtensionCloudProvider : ICloudSourceProvider
     {
         if (string.IsNullOrWhiteSpace(dto.RemoteTrackId)) return null;
         string remoteTrackId = dto.RemoteTrackId.Trim();
-        string title = string.IsNullOrWhiteSpace(dto.Title) ? remoteTrackId : dto.Title.Trim();
-        string artist = string.IsNullOrWhiteSpace(dto.Artist) ? Manifest.Name : dto.Artist.Trim();
-        string album = string.IsNullOrWhiteSpace(dto.Album) ? fallbackAlbum : dto.Album.Trim();
+        string rawTitle = string.IsNullOrWhiteSpace(dto.Title) ? remoteTrackId : dto.Title.Trim();
+        string title = rawTitle;
+        string artist;
         int trackNo = dto.TrackNumber is double tn && tn > 0 ? (int)Math.Round(tn) : fallbackTrackNumber;
+
+        if (MetadataMode == CloudMetadataMode.FileEmbedded && string.IsNullOrWhiteSpace(dto.Artist))
+        {
+            var parsed = FilenameMetadataParser.Parse(rawTitle);
+            if (!string.IsNullOrWhiteSpace(parsed.Title))
+            {
+                title = parsed.Title;
+            }
+            artist = string.IsNullOrWhiteSpace(parsed.Artist) ? "Unknown Artist" : parsed.Artist;
+            if (dto.TrackNumber is not double explicitTrackNo || explicitTrackNo <= 0)
+            {
+                if (parsed.TrackNumber is int parsedTrackNo)
+                {
+                    trackNo = parsedTrackNo;
+                }
+            }
+        }
+        else
+        {
+            artist = string.IsNullOrWhiteSpace(dto.Artist) ? Manifest.Name : dto.Artist.Trim();
+        }
+
+        string album = string.IsNullOrWhiteSpace(dto.Album) ? fallbackAlbum : dto.Album.Trim();
         double duration = dto.DurationSec is double d && d >= 0 && !double.IsNaN(d) ? d : 0;
+        long? remoteFileSize = (dto.FileSize ?? dto.Size) is long fs && fs > 0
+            ? fs
+            : null;
 
         string? rawRel = dto.RelativePath?.Replace('\\', '/').Trim().TrimStart('/');
         string? resolvedRelPath;
@@ -677,7 +705,8 @@ public sealed class JsExtensionCloudProvider : ICloudSourceProvider
             ArtworkUrl: CloudHttpHelper.NormalizeImageUrl(dto.ArtworkUrl),
             TrackNumber: trackNo,
             FileExtension: ext,
-            RelativePath: resolvedRelPath);
+            RelativePath: resolvedRelPath,
+            RemoteFileSize: remoteFileSize);
     }
 
     private static void EnqueueSubfoldersLocked(

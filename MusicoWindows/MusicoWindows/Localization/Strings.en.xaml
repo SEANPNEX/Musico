@@ -313,6 +313,8 @@
     <sys:String x:Key="Str_Settings_SectionLibrary">Library</sys:String>
     <sys:String x:Key="Str_Settings_RescanLibrary">Rescan Music Library</sys:String>
     <sys:String x:Key="Str_Settings_RescanLibraryDesc">Scan local folders for new, edited, or removed audio files</sys:String>
+    <sys:String x:Key="Str_Settings_AutoParseCloudTags">Auto-parse cloud audio tags</sys:String>
+    <sys:String x:Key="Str_Settings_AutoParseCloudTagsDesc">Fetch embedded tags and artwork in the background for cloud folders using range reads</sys:String>
     <sys:String x:Key="Str_Settings_SectionAbout">About &amp; Updates</sys:String>
     <sys:String x:Key="Str_Settings_Version">Version</sys:String>
     <sys:String x:Key="Str_Settings_UpdateAvailableBadge">Update Available</sys:String>

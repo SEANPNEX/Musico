@@ -693,6 +693,8 @@ public static class L
         ["Settings_VersionFormat"] = "Musico {0}",
         ["Settings_UpdateReady"] = "v{0} available",
         ["Settings_UpToDate"] = "Up to date",
+        ["Settings_AutoParseCloudTags"] = "Auto-parse cloud audio tags",
+        ["Settings_AutoParseCloudTagsDesc"] = "Fetch embedded tags and artwork in the background for cloud folders using range reads",
         ["Settings_BgModeOverrideHint"] = "Overridden by active background color preset",
 
         // Wave A: Deletion, Toasts, Appearance, Lyrics
@@ -1320,6 +1322,8 @@ public static class L
         ["Settings_VersionFormat"] = "Musico {0}",
         ["Settings_UpdateReady"] = "有新版本 v{0}",
         ["Settings_UpToDate"] = "已是最新版本",
+        ["Settings_AutoParseCloudTags"] = "自动解析云端音频标签",
+        ["Settings_AutoParseCloudTagsDesc"] = "在后台使用分段请求为云端文件夹读取内嵌标签和专辑封面",
         ["Settings_BgModeOverrideHint"] = "当前由所选背景配色自动适配",
 
         // Wave A: Deletion, Toasts, Appearance, Lyrics

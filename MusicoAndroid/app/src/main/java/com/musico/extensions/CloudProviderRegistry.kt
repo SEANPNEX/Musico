@@ -90,6 +90,8 @@ interface CloudSourceProvider {
     val supportsTree: Boolean
     val supportsCookie: Boolean
     val usesFlatCloudListing: Boolean
+    val metadataMode: CloudMetadataMode
+        get() = CloudMetadataMode.API_PROVIDED
     val supportsCollections: Boolean
         get() = true
     val supportsStream: Boolean
@@ -155,6 +157,7 @@ class GoogleDriveSourceProvider(
     override val supportsTree: Boolean = true
     override val supportsCookie: Boolean = true
     override val usesFlatCloudListing: Boolean = false
+    override val metadataMode: CloudMetadataMode = CloudMetadataMode.FILE_EMBEDDED
 
     override fun canHandle(rawInput: String): CloudUrlMatch? {
         val clean = extractCloudSourceInput(rawInput)

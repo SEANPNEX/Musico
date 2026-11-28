@@ -61,6 +61,7 @@ data class CloudTrackMetadata(
     val artworkUrl: String? = null,
     val trackNumber: Int? = null,
     val relativePath: String? = null,
+    val remoteFileSize: Long? = null,
 )
 
 data class CloudPlaylistResult(
@@ -145,6 +146,12 @@ interface CloudHttpClient {
         url: String,
         headers: Map<String, String> = emptyMap(),
     ): Int
+
+    suspend fun getRange(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        maxBytes: Int = 4 * 1024 * 1024,
+    ): CloudHttpResponse = get(url, headers, followRedirects = true)
 
     /**
      * Executes a generic HTTP request with manual redirect handling, optional per-hop
@@ -291,6 +298,21 @@ class UrlConnectionCloudHttpClient(
             headers = headers,
             body = null,
             followRedirects = followRedirects,
+        )
+    }
+
+    override suspend fun getRange(
+        url: String,
+        headers: Map<String, String>,
+        maxBytes: Int,
+    ): CloudHttpResponse = withContext(Dispatchers.IO) {
+        executeWithRedirects(
+            initialUrl = url,
+            method = "GET",
+            headers = headers,
+            body = null,
+            followRedirects = true,
+            maxBodyBytes = maxBytes.coerceAtLeast(1),
         )
     }
 

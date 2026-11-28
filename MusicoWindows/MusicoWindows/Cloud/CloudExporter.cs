@@ -230,13 +230,14 @@ public sealed class CloudExporter
 
             try
             {
-                string destPath = await ExportTrackAsync(track, root, destinationFolder, trackProgress, ct).ConfigureAwait(false);
+                string targetDir = ResolveTargetSubdirectory(destinationFolder, track.FolderPath, isRelativeFilePath: false);
+                string destPath = await ExportTrackAsync(track, root, targetDir, trackProgress, ct).ConfigureAwait(false);
                 string trackKey = !string.IsNullOrWhiteSpace(track.RemoteTrackId)
                     ? track.RemoteTrackId!
                     : track.RelativePath;
                 if (!string.IsNullOrWhiteSpace(trackKey))
                 {
-                    trackedMap[trackKey] = Path.GetFileName(destPath);
+                    trackedMap[trackKey] = Path.GetRelativePath(destinationFolder, destPath).Replace('\\', '/');
                 }
                 savedCount++;
             }
@@ -413,26 +414,31 @@ public sealed class CloudExporter
             progress?.Report(new CloudExportProgress(i, playlist.Items.Count, item.Title, failedCount));
 
             if (trackedMap.TryGetValue(item.RemoteTrackId, out string? recordedFile) &&
-                !string.IsNullOrWhiteSpace(recordedFile) &&
-                File.Exists(Path.Combine(folderPath, recordedFile)))
+                !string.IsNullOrWhiteSpace(recordedFile))
             {
-                skippedCount++;
-                continue;
+                string candidatePath = Path.Combine(folderPath, recordedFile.Replace('/', Path.DirectorySeparatorChar));
+                if (File.Exists(candidatePath))
+                {
+                    skippedCount++;
+                    continue;
+                }
             }
 
-            string relPath = $"cloud/{item.RemoteTrackId}";
+            string relPath = !string.IsNullOrWhiteSpace(item.RelativePath)
+                ? item.RelativePath
+                : $"cloud/{item.RemoteTrackId}";
             var tempTrack = new Track(
                 Id: Track.MakeId(root.Id, relPath),
                 RootId: root.Id,
                 RelativePath: relPath,
                 Title: string.IsNullOrWhiteSpace(item.Title) ? item.RemoteTrackId : item.Title,
-                Artist: string.IsNullOrWhiteSpace(item.Artist) ? root.Name : item.Artist,
+                Artist: string.IsNullOrWhiteSpace(item.Artist) ? "Unknown Artist" : item.Artist,
                 Album: string.IsNullOrWhiteSpace(item.Album) ? (string.IsNullOrWhiteSpace(playlist.Title) ? root.Name : playlist.Title) : item.Album,
                 AlbumArtist: albumArtist,
                 TrackNumber: item.TrackNumber > 0 ? item.TrackNumber : i + 1,
                 DiscNumber: 1,
                 DurationSeconds: item.DurationSeconds,
-                FileSize: 0,
+                FileSize: item.RemoteFileSize ?? 0,
                 ModifiedUtc: now,
                 HasEmbeddedLyrics: false,
                 DateAddedUtc: now,
@@ -450,8 +456,9 @@ public sealed class CloudExporter
 
             try
             {
-                string destPath = await ExportTrackAsync(tempTrack, lookupRoot, folderPath, trackProgress, ct).ConfigureAwait(false);
-                trackedMap[item.RemoteTrackId] = Path.GetFileName(destPath);
+                string targetDir = ResolveTargetSubdirectory(folderPath, item.RelativePath, isRelativeFilePath: true);
+                string destPath = await ExportTrackAsync(tempTrack, lookupRoot, targetDir, trackProgress, ct).ConfigureAwait(false);
+                trackedMap[item.RemoteTrackId] = Path.GetRelativePath(folderPath, destPath).Replace('\\', '/');
                 addedCount++;
             }
             catch (OperationCanceledException)
@@ -627,17 +634,17 @@ public sealed class CloudExporter
         }
 
         byte[]? resolvedArtBytes = await ResolveCoverBytesAsync(track, root, suppliedArtworkBytes, ct).ConfigureAwait(false);
-        bool isGoogleDrive = IsGoogleDriveTrack(track, root);
+        bool isFileEmbedded = IsFileEmbeddedTrack(track, root);
         TrackMetadataOverride? customOverride = MetadataOverrideLookup?.Invoke(track.Id);
         bool hasCustomOverride = HasCustomUserOverride(customOverride);
 
-        if (isGoogleDrive && !hasCustomOverride && resolvedArtBytes is null && HasEmbeddedTagsOrPictures(destPath))
+        if (isFileEmbedded && !hasCustomOverride && resolvedArtBytes is null && HasEmbeddedTagsOrPictures(destPath))
         {
-            // Keep real embedded tags and artwork intact on downloaded Google Drive audio files.
+            // Keep real embedded tags and artwork intact on downloaded file-embedded cloud audio files.
         }
         else
         {
-            TryWriteTagsAndSidecar(destPath, track, resolvedArtBytes, isGoogleDrive, customOverride);
+            TryWriteTagsAndSidecar(destPath, track, resolvedArtBytes, isFileEmbedded, customOverride);
         }
 
         if (progress is not null)
@@ -766,10 +773,56 @@ public sealed class CloudExporter
                string.Equals(ext, ".weba", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsGoogleDriveTrack(Track track, LibraryRoot? root) =>
-        string.Equals(track.CloudSource, CloudSources.GoogleDrive, StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(track.CloudSource, CloudProviderRegistry.BuiltinGoogleDriveId, StringComparison.OrdinalIgnoreCase) ||
-        root?.EffectiveCloudKind == RootKind.CloudGoogleDrive;
+    private static string ResolveTargetSubdirectory(
+        string rootDestinationFolder,
+        string? relativeOrFolderPath,
+        bool isRelativeFilePath)
+    {
+        if (string.IsNullOrWhiteSpace(relativeOrFolderPath))
+        {
+            return rootDestinationFolder;
+        }
+
+        string normalized = relativeOrFolderPath.Replace('\\', '/').Trim().TrimStart('/');
+        if (isRelativeFilePath)
+        {
+            int lastSlash = normalized.LastIndexOf('/');
+            if (lastSlash <= 0)
+            {
+                return rootDestinationFolder;
+            }
+            normalized = normalized[..lastSlash];
+        }
+
+        string current = Path.GetFullPath(rootDestinationFolder);
+        string rootFull = current.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        foreach (string rawSegment in normalized.Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (rawSegment is "." or "..") continue;
+            string safeSeg = SanitizeFileName(rawSegment, "Folder");
+            if (safeSeg is "." or "..") continue;
+            string candidate = Path.GetFullPath(Path.Combine(current, safeSeg));
+            if (candidate.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase))
+            {
+                current = candidate;
+            }
+        }
+        return current;
+    }
+
+    private bool IsFileEmbeddedTrack(Track track, LibraryRoot? root)
+    {
+        ICloudSourceProvider? provider = CloudStreamResolver.GetProvider(_providerRegistry, track, root);
+        if (provider is not null)
+        {
+            return provider.MetadataMode == CloudMetadataMode.FileEmbedded;
+        }
+
+        return string.Equals(track.CloudSource, CloudSources.GoogleDrive, StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(track.CloudSource, CloudProviderRegistry.BuiltinGoogleDriveId, StringComparison.OrdinalIgnoreCase) ||
+               root?.EffectiveCloudKind == RootKind.CloudGoogleDrive ||
+               track.MetadataOrigin is TrackMetadataOrigin.FilenameFallback or TrackMetadataOrigin.EmbeddedTags;
+    }
 
     private static bool HasCustomUserOverride(TrackMetadataOverride? ov)
     {
@@ -809,7 +862,7 @@ public sealed class CloudExporter
         string destPath,
         Track track,
         byte[]? artBytes,
-        bool isGoogleDrive = false,
+        bool isFileEmbedded = false,
         TrackMetadataOverride? customOverride = null)
     {
         if (IsNonEmbeddableContainer(destPath))
@@ -833,25 +886,25 @@ public sealed class CloudExporter
             bool hasAlbumOverride = !string.IsNullOrWhiteSpace(customOverride?.Album);
 
             if (!string.IsNullOrWhiteSpace(track.Title) &&
-                (hasTitleOverride || !isGoogleDrive || string.IsNullOrWhiteSpace(tag.Title)))
+                (hasTitleOverride || !isFileEmbedded || string.IsNullOrWhiteSpace(tag.Title)))
             {
                 tag.Title = track.Title;
             }
 
             if (!TagLibMetadataReader.IsPlaceholderArtist(track.Artist) &&
-                (hasArtistOverride || !isGoogleDrive || !TagLibMetadataReader.HasNonEmptyStrings(tag.Performers)))
+                (hasArtistOverride || !isFileEmbedded || !TagLibMetadataReader.HasNonEmptyStrings(tag.Performers)))
             {
                 tag.Performers = [track.Artist];
             }
 
             if (!TagLibMetadataReader.IsPlaceholderAlbum(track.Album) &&
-                (hasAlbumOverride || !isGoogleDrive || string.IsNullOrWhiteSpace(tag.Album)))
+                (hasAlbumOverride || !isFileEmbedded || string.IsNullOrWhiteSpace(tag.Album)))
             {
                 tag.Album = track.Album;
             }
 
             if (!TagLibMetadataReader.IsPlaceholderArtist(track.AlbumArtist) &&
-                (hasArtistOverride || !isGoogleDrive || !TagLibMetadataReader.HasNonEmptyStrings(tag.AlbumArtists)))
+                (hasArtistOverride || !isFileEmbedded || !TagLibMetadataReader.HasNonEmptyStrings(tag.AlbumArtists)))
             {
                 tag.AlbumArtists = [track.AlbumArtist];
             }

@@ -650,7 +650,8 @@ public sealed class LibraryStoreTests
 
         var cloudRoot = await store.AddCloudRootAsync("https://drive.google.com/drive/folders/gdEnrich1");
         var initial = Assert.Single(store.Tracks);
-        Assert.Equal("Google Drive", initial.Artist);
+        Assert.Equal("Unknown Artist", initial.Artist);
+        Assert.Equal(TrackMetadataOrigin.FilenameFallback, initial.MetadataOrigin);
         Assert.Null(initial.ArtworkKey);
 
         // Seed cached audio file with real embedded ID3 tags and album art.
