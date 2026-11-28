@@ -201,6 +201,14 @@ cd MusicoWindows
 ./scripts/build-release.sh
 ```
 
+### 本地 + 云端协同 CI
+与发布流程一致，Apple CI（Mac Catalyst `Release` 构建 + iOS 模拟器单元测试）默认在本地 macOS 运行，避免云端 `macos-26` Runner 排队耗时：
+```bash
+./scripts/local-ci.sh --apple   # 仅在本地运行 Apple Mac Catalyst Release 构建与 iOS 模拟器测试
+./scripts/local-ci.sh --cloud   # 本地运行 Apple CI 的同时并行触发 GitHub Actions 的 Android + Windows CI
+./scripts/local-ci.sh           # 在本地运行全部可用检查（Windows xUnit、Android、Apple）
+```
+
 ### 扩展一致性测试工具（`docs/extensions/`）
 需要 Node.js 18+：
 ```bash
@@ -214,9 +222,12 @@ node docs/extensions/tools/mock-runner.mjs --self-test
 ```text
 .
 ├── .github/workflows/
-│   ├── ci.yml              # 持续集成（Android、Windows、Apple）
-│   └── release.yml         # Tag 触发构建与 GitHub Release 发布
+│   ├── ci.yml              # 持续集成（默认运行 Android 与 Windows；Apple 默认本地执行，或通过 include_apple=true 手动触发）
+│   └── release.yml         # 手动触发发布构建与 GitHub Release 发布（Android 与 Windows；Apple 通过 scripts/local-release.sh 本地构建）
 ├── docs/extensions/        # 扩展开发指南、起步模板、一致性测试样例与本地 Node 调试器
+├── scripts/
+│   ├── local-ci.sh         # 本地 CI（Apple/Android/Windows）与并行 --cloud 云端 CI 协同脚本
+│   └── local-release.sh    # 本地 Apple 打包 + 并行云端 Android/Windows 发布脚本
 ├── Musico/                 # 原生 SwiftUI 应用（iOS / iPadOS / macOS Catalyst）
 ├── MusicoAndroid/          # 原生 Kotlin + Compose Material 3 + Media3 应用
 ├── MusicoWindows/          # 原生 C# + WPF Windows 10 Fluent Design 应用 + NSIS 安装程序

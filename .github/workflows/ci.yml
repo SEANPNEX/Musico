@@ -2,6 +2,22 @@ name: CI
 
 on:
   workflow_dispatch:
+    inputs:
+      run_android:
+        description: 'Run Android unit tests & Debug APK build on CI'
+        required: false
+        default: true
+        type: boolean
+      run_windows:
+        description: 'Run Windows xUnit tests, WPF Release build & portable smoke test on CI'
+        required: false
+        default: true
+        type: boolean
+      include_apple:
+        description: 'Run Apple Catalyst build & iOS Simulator tests on hosted macos-26 runner (slow; off by default — run ./scripts/local-ci.sh --apple locally)'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -10,6 +26,7 @@ concurrency:
 jobs:
   android:
     name: Android (Unit Tests & Debug APK)
+    if: ${{ inputs.run_android }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -32,6 +49,7 @@ jobs:
 
   windows:
     name: Windows (xUnit Tests & WPF Release Build)
+    if: ${{ inputs.run_windows }}
     runs-on: windows-latest
     timeout-minutes: 20
     defaults:
@@ -97,6 +115,7 @@ jobs:
 
   apple-ios-tests:
     name: Apple (iOS Simulator Tests)
+    if: ${{ inputs.include_apple }}
     runs-on: macos-26
     timeout-minutes: 30
     defaults:
@@ -166,6 +185,7 @@ jobs:
 
   apple-catalyst-build:
     name: Apple (Mac Catalyst Build)
+    if: ${{ inputs.include_apple }}
     runs-on: macos-26
     timeout-minutes: 25
     defaults:

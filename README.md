@@ -201,6 +201,14 @@ cd MusicoWindows
 ./scripts/build-release.sh
 ```
 
+### Unified Local + Cloud CI
+Apple CI (Mac Catalyst `Release` build + iOS Simulator unit tests) runs locally on macOS by default instead of slow hosted `macos-26` runners, mirroring the release workflow:
+```bash
+./scripts/local-ci.sh --apple   # Run Mac Catalyst Release build + iOS Simulator tests locally
+./scripts/local-ci.sh --cloud   # Run Apple locally in parallel with GitHub Actions Android + Windows CI
+./scripts/local-ci.sh           # Run all local checks (Windows xUnit, Android, Apple)
+```
+
 ### Extension Conformance Runner (`docs/extensions/`)
 Requires Node.js 18+:
 ```bash
@@ -214,9 +222,12 @@ node docs/extensions/tools/mock-runner.mjs --self-test
 ```text
 .
 ├── .github/workflows/
-│   ├── ci.yml              # Continuous integration (Android, Windows, Apple)
-│   └── release.yml         # Tag-triggered builds + GitHub Release publishing
+│   ├── ci.yml              # Continuous integration (Android & Windows by default; Apple runs locally or via include_apple=true)
+│   └── release.yml         # Manual-dispatch release builds + GitHub Release publishing (Android & Windows; Apple via scripts/local-release.sh)
 ├── docs/extensions/        # Extension developer guides, starter templates, fixtures & mock runner
+├── scripts/
+│   ├── local-ci.sh         # Local CI (Apple/Android/Windows) + parallel --cloud CI orchestration
+│   └── local-release.sh    # Unified local Apple release + parallel Android/Windows release orchestrator
 ├── Musico/                 # Native SwiftUI app (iOS / iPadOS / macOS Catalyst)
 ├── MusicoAndroid/          # Native Kotlin + Compose Material 3 + Media3 app
 ├── MusicoWindows/          # Native C# + WPF Windows 10 Fluent Design app + NSIS installer
