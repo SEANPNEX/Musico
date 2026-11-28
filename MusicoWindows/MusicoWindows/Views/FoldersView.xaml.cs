@@ -572,8 +572,7 @@ public partial class FoldersView : UserControl
         var root = lib.GetRoot(rootId);
         if (root is null) return;
 
-        bool isSyncing = root.IsCloud && lib.GetCloudSyncProgress(rootId) is { IsCompleted: false };
-        if (isSyncing)
+        if (root.IsCloud)
         {
             lib.PrioritizeCloudFolder(rootId, _currentPath);
         }

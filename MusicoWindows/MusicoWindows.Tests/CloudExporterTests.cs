@@ -56,6 +56,16 @@ public sealed class CloudExporterTests
         return data;
     }
 
+    private static byte[] MakeMinimalM4aHeaderBytes() =>
+    [
+        0x00, 0x00, 0x00, 0x18,
+        (byte)'f', (byte)'t', (byte)'y', (byte)'p',
+        (byte)'M', (byte)'4', (byte)'A', (byte)' ',
+        0x00, 0x00, 0x00, 0x00,
+        (byte)'M', (byte)'4', (byte)'A', (byte)' ',
+        (byte)'i', (byte)'s', (byte)'o', (byte)'m'
+    ];
+
     private sealed class StubExtensionProvider : ICloudSourceProvider
     {
         private readonly Func<string, string?, Task<CloudAudioStream>> _resolve;
@@ -82,6 +92,7 @@ public sealed class CloudExporterTests
         public bool SupportsProxy => true;
         public bool UsesFlatCloudListing => true;
         public bool SupportsProgressiveTree => false;
+        public CloudMetadataMode MetadataMode => CloudMetadataMode.ApiProvided;
         public bool SupportsCollectionImport => true;
         public bool IsAvailable => true;
         public IReadOnlyList<ExtensionQualityOption> AvailableQualities { get; }
@@ -294,7 +305,7 @@ public sealed class CloudExporterTests
         var t2Broken = MakeCloudTrack(rootId, "vid00000011", "Broken Track", trackNumber: 2);
         var t3Duplicate = MakeCloudTrack(rootId, "vid00000012", "Same Title", trackNumber: 3);
 
-        byte[] mp3Bytes = MakeMinimalMp3Bytes();
+        byte[] m4aBytes = MakeMinimalM4aHeaderBytes();
         var handler = new StubHttpHandler(req =>
         {
             string uri = req.RequestUri!.AbsoluteUri;
@@ -302,7 +313,7 @@ public sealed class CloudExporterTests
             {
                 return new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    Content = new ByteArrayContent(mp3Bytes)
+                    Content = new ByteArrayContent(m4aBytes)
                 };
             }
 
@@ -433,7 +444,7 @@ public sealed class CloudExporterTests
 
         var t1 = MakeCloudTrack(cloudId, "vid_1", "Song One", trackNumber: 1);
         var t2 = MakeCloudTrack(cloudId, "vid_2", "Song Two", trackNumber: 2);
-        byte[] mp3Bytes = MakeMinimalMp3Bytes();
+        byte[] m4aBytes = MakeMinimalM4aHeaderBytes();
 
         var requestedIds = new List<string>();
         var handler = new StubHttpHandler(req =>
@@ -443,7 +454,7 @@ public sealed class CloudExporterTests
             {
                 return new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    Content = new ByteArrayContent(mp3Bytes)
+                    Content = new ByteArrayContent(m4aBytes)
                 };
             }
 
@@ -698,7 +709,7 @@ public sealed class CloudExporterTests
         string subDir = Path.Combine(parentDir, "SubAlbum");
         Directory.CreateDirectory(subDir);
 
-        byte[] mp3Bytes = MakeMinimalMp3Bytes();
+        byte[] m4aBytes = MakeMinimalM4aHeaderBytes();
         CloudExporter.SaveManifest(subDir, new CloudFolderManifest(
             SourceUrl: "https://stub.example/playlist/PL_STALE_OLD",
             RemoteId: "PL_STALE_OLD",
@@ -717,7 +728,7 @@ public sealed class CloudExporterTests
             {
                 return new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    Content = new ByteArrayContent(mp3Bytes)
+                    Content = new ByteArrayContent(m4aBytes)
                 };
             }
 

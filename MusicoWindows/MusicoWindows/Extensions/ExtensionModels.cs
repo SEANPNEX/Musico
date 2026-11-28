@@ -38,6 +38,40 @@ public enum ExtensionSettingType
     ServerUrl
 }
 
+[JsonConverter(typeof(CloudMetadataModeJsonConverter))]
+public enum CloudMetadataMode
+{
+    ApiProvided,
+    FileEmbedded
+}
+
+public sealed class CloudMetadataModeJsonConverter : JsonConverter<CloudMetadataMode>
+{
+    public override CloudMetadataMode Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            string? raw = reader.GetString();
+            return raw?.Trim().ToLowerInvariant() switch
+            {
+                "file_embedded" => CloudMetadataMode.FileEmbedded,
+                _ => CloudMetadataMode.ApiProvided
+            };
+        }
+
+        if (reader.TokenType != JsonTokenType.Null)
+        {
+            reader.Skip();
+        }
+        return CloudMetadataMode.ApiProvided;
+    }
+
+    public override void Write(Utf8JsonWriter writer, CloudMetadataMode value, JsonSerializerOptions options)
+    {
+        writer.WriteStringValue(value == CloudMetadataMode.FileEmbedded ? "file_embedded" : "api_provided");
+    }
+}
+
 public sealed class ExtensionCapabilityJsonConverter : JsonConverter<ExtensionCapability>
 {
     public override ExtensionCapability Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
@@ -291,7 +325,11 @@ public sealed class ExtensionManifest
     public List<ExtensionQualityOption>? Qualities { get; set; }
     public string? DefaultStreamQuality { get; set; }
     public string? DefaultDownloadQuality { get; set; }
+    public CloudMetadataMode? MetadataMode { get; set; }
     public ExtensionWebLoginConfig? WebLogin { get; set; }
+
+    [JsonIgnore]
+    public CloudMetadataMode EffectiveMetadataMode => MetadataMode ?? CloudMetadataMode.ApiProvided;
 
     [JsonIgnore]
     public IReadOnlyList<ExtensionQualityOption> EffectiveQualities =>
@@ -1221,6 +1259,8 @@ public sealed class ExtTrackDto
     public double? TrackNumber { get; set; }
     public double? DurationSec { get; set; }
     public string? ArtworkUrl { get; set; }
+    public long? FileSize { get; set; }
+    public long? Size { get; set; }
 }
 
 public sealed class ExtSubfolderDto

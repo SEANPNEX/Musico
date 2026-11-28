@@ -403,6 +403,7 @@ public sealed class V126FeaturesTests : IDisposable
         public bool SupportsProxy => false;
         public bool UsesFlatCloudListing => true;
         public bool SupportsProgressiveTree => false;
+        public MusicoWindows.Extensions.CloudMetadataMode MetadataMode => MusicoWindows.Extensions.CloudMetadataMode.ApiProvided;
         public bool SupportsCollectionImport => true;
         public bool IsAvailable => true;
         public IReadOnlyList<MusicoWindows.Extensions.ExtensionQualityOption> AvailableQualities => Array.Empty<MusicoWindows.Extensions.ExtensionQualityOption>();

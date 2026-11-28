@@ -87,7 +87,8 @@ public sealed record CloudPlaylistItem(
     string? ArtworkUrl,
     int TrackNumber,
     string? FileExtension = null,
-    string? RelativePath = null);
+    string? RelativePath = null,
+    long? RemoteFileSize = null);
 
 public sealed record CloudPlaylistResult(
     RootKind Kind,

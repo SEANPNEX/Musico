@@ -42,7 +42,8 @@ public sealed class AppServices : IDisposable
             appFolderRemovable: true,
             cloudCache: CloudCache,
             googleDriveClient: GoogleDrive,
-            providerRegistry: CloudProviders);
+            providerRegistry: CloudProviders,
+            extensions: Extensions);
 
         CloudExporter.MetadataOverrideLookup = Library.GetMetadataOverride;
         Downloads = new DownloadManager(CloudExporter, Library);
@@ -124,6 +125,7 @@ public sealed class AppServices : IDisposable
         Downloads.CancelAll();
         Player.PersistPosition(flush: true);
         Player.Shutdown();
+        Library.Dispose();
         Smtc?.Dispose();
         AudioEngine.Dispose();
         Update.Dispose();

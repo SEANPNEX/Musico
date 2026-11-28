@@ -69,7 +69,7 @@ public partial class SettingsView : UserControl
 
     private void OnLibraryChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(LibraryStore.IsScanning))
+        if (e.PropertyName is nameof(LibraryStore.IsScanning) or nameof(LibraryStore.CloudMetadataProbeEnabled))
         {
             Dispatcher.BeginInvoke(RefreshLibrarySection);
         }
@@ -443,6 +443,23 @@ public partial class SettingsView : UserControl
         bool scanning = _ctx?.Services.Library.IsScanning ?? false;
         RescanLibraryButton.IsEnabled = !scanning;
         RescanButtonLabel.Text = scanning ? L.Get("Settings_Scanning") : L.Get("Nav_Rescan");
+
+        _isUpdatingUi = true;
+        try
+        {
+            AutoParseCloudTagsToggle.IsChecked = _ctx?.Services.Library.CloudMetadataProbeEnabled ?? true;
+        }
+        finally
+        {
+            _isUpdatingUi = false;
+        }
+    }
+
+    private void AutoParseCloudTagsToggle_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_isUpdatingUi || _ctx is null) return;
+        bool enabled = AutoParseCloudTagsToggle.IsChecked == true;
+        _ctx.Services.Library.SetCloudMetadataProbeEnabled(enabled);
     }
 
     private void RefreshAboutSection()

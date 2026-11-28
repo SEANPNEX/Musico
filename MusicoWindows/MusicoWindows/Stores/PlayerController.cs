@@ -416,11 +416,22 @@ public sealed class PlayerController : ObservableStore, IDisposable
 
             if (ct.IsCancellationRequested || gen != _loadGeneration || _disposed) return;
 
-            (TrackMetadata Meta, string? ArtworkKey)? pendingEnrichment = null;
-            if (!string.IsNullOrEmpty(filePath) && track.IsCloud && LibraryStore.NeedsCloudMetadataEnrichment(track))
+            (TrackMetadata Meta, string? ArtworkKey, long? FileSize)? pendingEnrichment = null;
+            if (!string.IsNullOrEmpty(filePath) && track.IsCloud && Library.NeedsCloudMetadataEnrichment(track))
             {
-                pendingEnrichment = await Library.ReadCloudEnrichmentAsync(track, filePath, ct).ConfigureAwait(false);
+                var readResult = await Library.ReadCloudEnrichmentAsync(track, filePath, ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested || gen != _loadGeneration || _disposed) return;
+                if (readResult is { } r)
+                {
+                    long? fileLen = null;
+                    try
+                    {
+                        long len = new FileInfo(filePath).Length;
+                        if (len > 0) fileLen = len;
+                    }
+                    catch { /* ignore */ }
+                    pendingEnrichment = (r.Meta, r.ArtworkKey, fileLen);
+                }
             }
 
             bool loaded = false;
@@ -431,7 +442,7 @@ public sealed class PlayerController : ObservableStore, IDisposable
                     if (ct.IsCancellationRequested || gen != _loadGeneration || _disposed) return true;
                     if (pendingEnrichment is { } enrichment)
                     {
-                        track = Library.ApplyCloudEnrichment(track.Id, enrichment.Meta, enrichment.ArtworkKey) ?? track;
+                        track = Library.ApplyCloudEnrichment(track.Id, enrichment.Meta, enrichment.ArtworkKey, enrichment.FileSize) ?? track;
                     }
                     else
                     {

@@ -157,6 +157,52 @@ public sealed record LibraryRoot(
     }
 }
 
+[JsonConverter(typeof(TrackMetadataOriginJsonConverter))]
+public enum TrackMetadataOrigin
+{
+    FilenameFallback = 0,
+    ProviderListing = 1,
+    EmbeddedTags = 2,
+    UserOverride = 3
+}
+
+public sealed class TrackMetadataOriginJsonConverter : JsonConverter<TrackMetadataOrigin>
+{
+    public override TrackMetadataOrigin Read(ref System.Text.Json.Utf8JsonReader reader, Type typeToConvert, System.Text.Json.JsonSerializerOptions options)
+    {
+        if (reader.TokenType == System.Text.Json.JsonTokenType.String)
+        {
+            string? raw = reader.GetString()?.Trim().ToLowerInvariant();
+            return raw switch
+            {
+                "filename_fallback" or "filenamefallback" => TrackMetadataOrigin.FilenameFallback,
+                "provider_listing" or "providerlisting" => TrackMetadataOrigin.ProviderListing,
+                "embedded_tags" or "embeddedtags" => TrackMetadataOrigin.EmbeddedTags,
+                "user_override" or "useroverride" => TrackMetadataOrigin.UserOverride,
+                _ => TrackMetadataOrigin.FilenameFallback
+            };
+        }
+
+        if (reader.TokenType != System.Text.Json.JsonTokenType.Null)
+        {
+            reader.Skip();
+        }
+        return TrackMetadataOrigin.FilenameFallback;
+    }
+
+    public override void Write(System.Text.Json.Utf8JsonWriter writer, TrackMetadataOrigin value, System.Text.Json.JsonSerializerOptions options)
+    {
+        writer.WriteStringValue(value switch
+        {
+            TrackMetadataOrigin.FilenameFallback => "filename_fallback",
+            TrackMetadataOrigin.ProviderListing => "provider_listing",
+            TrackMetadataOrigin.EmbeddedTags => "embedded_tags",
+            TrackMetadataOrigin.UserOverride => "user_override",
+            _ => "filename_fallback"
+        });
+    }
+}
+
 public sealed record Track(
     string Id,
     Guid RootId,
@@ -177,7 +223,9 @@ public sealed record Track(
     string? RemoteTrackId = null,
     string? RemoteArtworkUrl = null,
     string? Genre = null,
-    bool IsEphemeral = false)
+    bool IsEphemeral = false,
+    TrackMetadataOrigin? MetadataOrigin = null,
+    long? RemoteFileSize = null)
 {
     public const string EphemeralIdPrefix = "extsearch:";
 
@@ -185,6 +233,35 @@ public sealed record Track(
 
     [JsonIgnore]
     public bool IsCloud => CloudSource is not null;
+
+    [JsonIgnore]
+    public TrackMetadataOrigin EffectiveMetadataOrigin =>
+        MetadataOrigin ?? InferLegacyMetadataOrigin(this);
+
+    public static TrackMetadataOrigin InferLegacyMetadataOrigin(Track track)
+    {
+        ArgumentNullException.ThrowIfNull(track);
+        if (!track.IsCloud)
+        {
+            return TrackMetadataOrigin.EmbeddedTags;
+        }
+
+        if (string.Equals(track.CloudSource, "gdrive", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(track.CloudSource, "builtin.gdrive", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.Equals(track.Artist, "Google Drive", StringComparison.OrdinalIgnoreCase) ||
+                (track.DurationSeconds <= 0 &&
+                 track.ArtworkKey is null &&
+                 track.Genre is null &&
+                 !track.HasEmbeddedLyrics))
+            {
+                return TrackMetadataOrigin.FilenameFallback;
+            }
+            return TrackMetadataOrigin.EmbeddedTags;
+        }
+
+        return TrackMetadataOrigin.ProviderListing;
+    }
 
     public static string MakeEphemeralId(string extensionId, string remoteTrackId)
     {
