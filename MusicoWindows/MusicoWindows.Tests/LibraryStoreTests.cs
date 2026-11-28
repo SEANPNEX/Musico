@@ -649,6 +649,7 @@ public sealed class LibraryStoreTests
             artworkHandler: handler);
 
         var cloudRoot = await store.AddCloudRootAsync("https://drive.google.com/drive/folders/gdEnrich1");
+        await store.MetadataProber.WaitForIdleAsync();
         var initial = Assert.Single(store.Tracks);
         Assert.Equal("Unknown Artist", initial.Artist);
         Assert.Equal(TrackMetadataOrigin.FilenameFallback, initial.MetadataOrigin);
@@ -796,21 +797,34 @@ public sealed class LibraryStoreTests
             data[offset + 2] = 0x90;
             data[offset + 3] = 0x00;
         }
-        File.WriteAllBytes(path, data);
-        using var tagFile = TagLib.File.Create(path);
-        tagFile.Tag.Title = title;
-        tagFile.Tag.Performers = [artist];
-        tagFile.Tag.AlbumArtists = [artist];
-        tagFile.Tag.Album = album;
-        tagFile.Tag.Genres = [genre];
-        tagFile.Tag.Pictures =
-        [
-            new TagLib.Picture(new TagLib.ByteVector(pictureBytes))
+        string? dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+        string stagingPath = Path.Combine(Path.GetTempPath(), $"musico_test_{Guid.NewGuid():N}.mp3");
+        try
+        {
+            File.WriteAllBytes(stagingPath, data);
+            using (var tagFile = TagLib.File.Create(stagingPath))
             {
-                Type = TagLib.PictureType.FrontCover,
-                MimeType = "image/png"
+                tagFile.Tag.Title = title;
+                tagFile.Tag.Performers = [artist];
+                tagFile.Tag.AlbumArtists = [artist];
+                tagFile.Tag.Album = album;
+                tagFile.Tag.Genres = [genre];
+                tagFile.Tag.Pictures =
+                [
+                    new TagLib.Picture(new TagLib.ByteVector(pictureBytes))
+                    {
+                        Type = TagLib.PictureType.FrontCover,
+                        MimeType = "image/png"
+                    }
+                ];
+                tagFile.Save();
             }
-        ];
-        tagFile.Save();
+            File.Move(stagingPath, path, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(stagingPath)) File.Delete(stagingPath);
+        }
     }
 }

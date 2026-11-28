@@ -359,6 +359,10 @@ public sealed class CloudMetadataProber : IDisposable
         if (_cloudCache?.TryGetCachedPath(track.Id) is string cachedPath && File.Exists(cachedPath))
         {
             var localMeta = await _reader.ReadAsync(cachedPath, ct).ConfigureAwait(false);
+            if (!HasUsefulMetadata(localMeta))
+            {
+                return;
+            }
             long? localSize = null;
             try { localSize = new FileInfo(cachedPath).Length; } catch { /* ignore */ }
             string? localArtKey = string.IsNullOrWhiteSpace(track.ArtworkKey) && localMeta.ArtworkBytes is { Length: > 0 }
@@ -389,7 +393,7 @@ public sealed class CloudMetadataProber : IDisposable
             knownFileSize: streamInfo.ContentLength ?? track.RemoteFileSize,
             ct: ct).ConfigureAwait(false);
 
-        if (probeResult is null)
+        if (probeResult is null || !HasUsefulMetadata(probeResult.Metadata))
         {
             lock (_lock)
             {
@@ -404,6 +408,16 @@ public sealed class CloudMetadataProber : IDisposable
 
         _applyEnrichment(track.Id, probeResult.Metadata, artKey, probeResult.TotalBytes);
     }
+
+    private static bool HasUsefulMetadata(TrackMetadata meta) =>
+        !string.IsNullOrWhiteSpace(meta.Title) ||
+        !TagLibMetadataReader.IsPlaceholderArtist(meta.Artist) ||
+        !TagLibMetadataReader.IsPlaceholderArtist(meta.AlbumArtist) ||
+        !TagLibMetadataReader.IsPlaceholderAlbum(meta.Album) ||
+        !string.IsNullOrWhiteSpace(meta.Genre) ||
+        meta.DurationSeconds > 0 ||
+        meta.ArtworkBytes is { Length: > 0 } ||
+        meta.Lyrics is not null;
 
     private static string NormalizeFolderPath(string? path)
     {

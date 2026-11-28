@@ -3078,6 +3078,18 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         int? trackNo = meta.TrackNumber is > 0 ? meta.TrackNumber : track.TrackNumber;
         int? discNo = meta.DiscNumber is > 0 ? meta.DiscNumber : track.DiscNumber;
         bool hasEmbeddedLyrics = track.HasEmbeddedLyrics || meta.Lyrics is not null;
+        bool hasUsefulMetadata = !string.IsNullOrWhiteSpace(meta.Title) ||
+                                 !TagLibMetadataReader.IsPlaceholderArtist(meta.Artist) ||
+                                 !TagLibMetadataReader.IsPlaceholderArtist(meta.AlbumArtist) ||
+                                 !TagLibMetadataReader.IsPlaceholderAlbum(meta.Album) ||
+                                 !string.IsNullOrWhiteSpace(meta.Genre) ||
+                                 meta.DurationSeconds > 0 ||
+                                 !string.IsNullOrWhiteSpace(artKey) ||
+                                 meta.ArtworkBytes is { Length: > 0 } ||
+                                 meta.Lyrics is not null;
+        TrackMetadataOrigin nextOrigin = hasUsefulMetadata
+            ? TrackMetadataOrigin.EmbeddedTags
+            : track.EffectiveMetadataOrigin;
 
         return ApplyMetadataOverride(track with
         {
@@ -3091,7 +3103,7 @@ public sealed class LibraryStore : ObservableStore, IDisposable
             TrackNumber = trackNo,
             DiscNumber = discNo,
             HasEmbeddedLyrics = hasEmbeddedLyrics,
-            MetadataOrigin = TrackMetadataOrigin.EmbeddedTags,
+            MetadataOrigin = nextOrigin,
             RemoteFileSize = remoteFileSize is > 0 ? remoteFileSize : track.RemoteFileSize
         });
     }
