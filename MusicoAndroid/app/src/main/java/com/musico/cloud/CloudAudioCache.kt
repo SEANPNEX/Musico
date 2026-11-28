@@ -1,5 +1,6 @@
 package com.musico.cloud
 
+import com.musico.core.AudioHeaderParser
 import java.io.File
 import java.io.FileOutputStream
 
@@ -61,13 +62,15 @@ class CloudAudioCache(
         val safeTrack = sanitizeTrackId(trackId)
         val safeQuality = sanitizeQualityId(qualityId)
         val cleanExt = fileExtension?.trim()?.trimStart('.')?.lowercase()?.takeIf { it.isNotEmpty() } ?: "m4a"
-        val targetFile = File(directory, "${safeTrack}__${safeQuality}.$cleanExt")
         val partFile = File(directory, ".${safeTrack}__${safeQuality}.${System.nanoTime()}.part")
         try {
             writeContent(partFile)
             if (!partFile.exists() || partFile.length() == 0L) {
                 throw IllegalStateException("Cached audio write produced an empty file")
             }
+            val detectedExt = AudioHeaderParser.sniffFormat(partFile)?.extension
+            val finalExt = detectedExt ?: cleanExt
+            val targetFile = File(directory, "${safeTrack}__${safeQuality}.$finalExt")
             if (targetFile.exists()) {
                 targetFile.delete()
             }

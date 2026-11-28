@@ -5,12 +5,14 @@ import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import com.musico.core.AndroidMetadataReader
 import com.musico.core.ArtworkCache
+import com.musico.core.AudioHeaderParser
 import com.musico.core.AudioTagPayload
 import com.musico.core.AudioTagWriter
 import com.musico.core.CloudThumbnailCache
 import com.musico.core.DetectedImageInfo
 import com.musico.core.EmbeddedArtworkExtractor
 import com.musico.core.MetadataReading
+import com.musico.extensions.CloudMetadataMode
 import com.musico.extensions.CloudProviderIds
 import com.musico.extensions.CloudProviderRegistry
 import com.musico.model.LibraryRoot
@@ -417,13 +419,14 @@ class CloudExporter(
     private val metadataReader: MetadataReading? = context?.let { AndroidMetadataReader(it) },
 ) {
     private interface ExportSink {
-        val existingNames: MutableSet<String>
-        fun exists(fileName: String): Boolean
+        fun existingNamesForSubfolder(subPath: String): MutableSet<String>
+        fun exists(fileName: String, subPath: String = ""): Boolean
         fun loadManifest(): CloudFolderManifest?
         fun saveManifest(manifest: CloudFolderManifest)
         suspend fun downloadTrack(
             track: Track,
             root: LibraryRoot?,
+            subPath: String = "",
             suppliedArtworkBytes: ByteArray? = null,
             coverCacheByUrl: MutableMap<String, DetectedImageInfo?>? = null,
             onBytesProgress: ((ByteTransferProgress) -> Unit)?,
@@ -433,40 +436,71 @@ class CloudExporter(
     private inner class FileExportSink(
         private val dir: File,
     ) : ExportSink {
-        override val existingNames: MutableSet<String> = dir.list()?.toMutableSet() ?: mutableSetOf()
-        override fun exists(fileName: String): Boolean = File(dir, fileName).exists()
+        private val existingBySubPath = HashMap<String, MutableSet<String>>()
+
+        override fun existingNamesForSubfolder(subPath: String): MutableSet<String> =
+            existingBySubPath.getOrPut(subPath) {
+                val target = resolveSubfolderFile(dir, subPath)
+                target.list()?.toMutableSet() ?: mutableSetOf()
+            }
+
+        override fun exists(fileName: String, subPath: String): Boolean {
+            val target = resolveSubfolderFile(dir, subPath)
+            return File(target, fileName).exists()
+        }
+
         override fun loadManifest(): CloudFolderManifest? = Companion.loadManifest(dir)
         override fun saveManifest(manifest: CloudFolderManifest) = Companion.saveManifest(dir, manifest)
         override suspend fun downloadTrack(
             track: Track,
             root: LibraryRoot?,
+            subPath: String,
             suppliedArtworkBytes: ByteArray?,
             coverCacheByUrl: MutableMap<String, DetectedImageInfo?>?,
             onBytesProgress: ((ByteTransferProgress) -> Unit)?,
-        ): String = downloadToFileDir(
-            track = track,
-            root = root,
-            targetDir = dir,
-            existingNames = existingNames,
-            suppliedArtworkBytes = suppliedArtworkBytes,
-            coverCacheByUrl = coverCacheByUrl,
-            onBytesProgress = onBytesProgress,
-        )
+        ): String {
+            val targetDir = resolveSubfolderFile(dir, subPath).apply {
+                if (!exists() && !mkdirs()) {
+                    throw IOException("Could not create folder: $absolutePath")
+                }
+            }
+            val names = existingNamesForSubfolder(subPath)
+            return downloadToFileDir(
+                track = track,
+                root = root,
+                targetDir = targetDir,
+                existingNames = names,
+                suppliedArtworkBytes = suppliedArtworkBytes,
+                coverCacheByUrl = coverCacheByUrl,
+                onBytesProgress = onBytesProgress,
+            )
+        }
     }
 
     private inner class DocumentExportSink(
         private val ctx: Context,
         private val dirDoc: DocumentFile,
     ) : ExportSink {
-        override val existingNames: MutableSet<String> =
-            dirDoc.listFiles().mapNotNullTo(mutableSetOf()) { it.name }
+        private val docBySubPath = HashMap<String, DocumentFile>()
+        private val existingBySubPath = HashMap<String, MutableSet<String>>()
 
-        override fun exists(fileName: String): Boolean = fileName in existingNames
+        private fun subfolderDoc(subPath: String): DocumentFile =
+            docBySubPath.getOrPut(subPath) { resolveOrCreateSubfolderDoc(dirDoc, subPath) }
+
+        override fun existingNamesForSubfolder(subPath: String): MutableSet<String> =
+            existingBySubPath.getOrPut(subPath) {
+                subfolderDoc(subPath).listFiles().mapNotNullTo(mutableSetOf()) { it.name }
+            }
+
+        override fun exists(fileName: String, subPath: String): Boolean =
+            fileName in existingNamesForSubfolder(subPath)
+
         override fun loadManifest(): CloudFolderManifest? = Companion.loadManifest(ctx, dirDoc)
         override fun saveManifest(manifest: CloudFolderManifest) = Companion.saveManifest(ctx, dirDoc, manifest)
         override suspend fun downloadTrack(
             track: Track,
             root: LibraryRoot?,
+            subPath: String,
             suppliedArtworkBytes: ByteArray?,
             coverCacheByUrl: MutableMap<String, DetectedImageInfo?>?,
             onBytesProgress: ((ByteTransferProgress) -> Unit)?,
@@ -474,8 +508,8 @@ class CloudExporter(
             ctx = ctx,
             track = track,
             root = root,
-            dirDoc = dirDoc,
-            existingNames = existingNames,
+            dirDoc = subfolderDoc(subPath),
+            existingNames = existingNamesForSubfolder(subPath),
             suppliedArtworkBytes = suppliedArtworkBytes,
             coverCacheByUrl = coverCacheByUrl,
             onBytesProgress = onBytesProgress,
@@ -584,6 +618,7 @@ class CloudExporter(
         val errors = mutableListOf<String>()
         var savedCount = 0
         var failedCount = 0
+        val preserveSubfolders = tracks.map { it.folderPath }.distinct().size > 1
 
         for ((index, track) in tracks.withIndex()) {
             currentCoroutineContext().ensureActive()
@@ -597,9 +632,15 @@ class CloudExporter(
                 )
             )
             try {
+                val subPath = if (preserveSubfolders) {
+                    sanitizeRelativeSubPath(track.folderPath)
+                } else {
+                    ""
+                }
                 val savedName = sink.downloadTrack(
                     track = track,
                     root = root,
+                    subPath = subPath,
                     coverCacheByUrl = coverCacheByUrl,
                 ) { bp ->
                     onDetailedProgress?.invoke(
@@ -614,10 +655,10 @@ class CloudExporter(
                         )
                     )
                 }
-                sink.existingNames.add(savedName)
+                sink.existingNamesForSubfolder(subPath).add(savedName)
                 val trackKey = track.remoteTrackId ?: track.relativePath
                 if (trackKey.isNotEmpty()) {
-                    trackedMap[trackKey] = savedName
+                    trackedMap[trackKey] = if (subPath.isEmpty()) savedName else "$subPath/$savedName"
                 }
                 savedCount += 1
             } catch (cancel: CancellationException) {
@@ -907,7 +948,7 @@ class CloudExporter(
                         )
                     )
                 }
-                sink.existingNames.add(savedName)
+                sink.existingNamesForSubfolder("").add(savedName)
                 trackedMap[meta.remoteTrackId] = savedName
                 addedCount += 1
             } catch (cancel: CancellationException) {
@@ -1070,20 +1111,29 @@ class CloudExporter(
         onBytesProgress: ((ByteTransferProgress) -> Unit)? = null,
     ): String {
         return withStreamRetry(track, root, qualityOverride, onBytesProgress) { stream ->
-            val (ext, _) = extensionAndMimeFor(stream)
+            val (initialExt, _) = extensionAndMimeFor(stream)
             val baseName = sanitizeFileName(track.title, track.remoteTrackId ?: "track")
-            val fileName = uniqueFileName(existingNames, baseName, ext)
-            val targetFile = File(targetDir, fileName)
-            val partFile = File(targetDir, ".$fileName.part")
+            val initialFileName = uniqueFileName(existingNames, baseName, initialExt)
+            val partFile = File(targetDir, ".$initialFileName.part")
+            var targetFile: File? = null
             try {
                 FileOutputStream(partFile).use { rawOut ->
                     downloadWithMeteredProgress(track, stream, rawOut, onBytesProgress)
                 }
+                val sniffed = AudioHeaderParser.sniffFormat(partFile)
+                val effectiveExt = sniffed?.extension ?: initialExt
+                val fileName = if (!effectiveExt.equals(initialExt, ignoreCase = true)) {
+                    uniqueFileName(existingNames, baseName, effectiveExt)
+                } else {
+                    initialFileName
+                }
+                val resolvedTarget = File(targetDir, fileName)
+                targetFile = resolvedTarget
                 val cover = resolveCoverImage(track, root, suppliedArtworkBytes, coverCacheByUrl)
-                if (AudioTagWriter.isEmbeddableExtension(ext)) {
+                if (AudioTagWriter.isEmbeddableExtension(effectiveExt)) {
                     buildExportTagPayload(
                         downloadedFile = partFile,
-                        ext = ext,
+                        ext = effectiveExt,
                         track = track,
                         root = root,
                         cover = cover,
@@ -1092,22 +1142,22 @@ class CloudExporter(
                             AudioTagWriter.write(
                                 file = partFile,
                                 payload = payload,
-                                formatExtension = ext,
+                                formatExtension = effectiveExt,
                             )
                         }
                     }
                 }
-                if (!partFile.renameTo(targetFile)) {
-                    partFile.copyTo(targetFile, overwrite = true)
+                if (!partFile.renameTo(resolvedTarget)) {
+                    partFile.copyTo(resolvedTarget, overwrite = true)
                     partFile.delete()
                 }
-                if (!AudioTagWriter.isEmbeddableExtension(ext) && cover != null) {
+                if (!AudioTagWriter.isEmbeddableExtension(effectiveExt) && cover != null) {
                     writeFileSidecarCover(targetDir, fileName, cover)
                 }
                 fileName
             } catch (t: Throwable) {
                 runCatching { partFile.delete() }
-                runCatching { targetFile.delete() }
+                runCatching { targetFile?.delete() }
                 throw t
             }
         }
@@ -1125,20 +1175,23 @@ class CloudExporter(
         onBytesProgress: ((ByteTransferProgress) -> Unit)? = null,
     ): String {
         return withStreamRetry(track, root, qualityOverride, onBytesProgress) { stream ->
-            val (ext, mimeType) = extensionAndMimeFor(stream)
+            val (initialExt, initialMime) = extensionAndMimeFor(stream)
             val baseName = sanitizeFileName(track.title, track.remoteTrackId ?: "track")
-            val fileName = uniqueFileName(existingNames, baseName, ext)
             val cacheParent = (ctx.cacheDir ?: ctx.filesDir).apply { mkdirs() }
-            val tempFile = File.createTempFile("musico_export_", if (ext.isNotEmpty()) ".$ext" else ".tmp", cacheParent)
+            val tempFile = File.createTempFile("musico_export_", if (initialExt.isNotEmpty()) ".$initialExt" else ".tmp", cacheParent)
             try {
                 FileOutputStream(tempFile).use { rawOut ->
                     downloadWithMeteredProgress(track, stream, rawOut, onBytesProgress)
                 }
+                val sniffed = AudioHeaderParser.sniffFormat(tempFile)
+                val effectiveExt = sniffed?.extension ?: initialExt
+                val effectiveMime = sniffed?.mimeType ?: initialMime
+                val fileName = uniqueFileName(existingNames, baseName, effectiveExt)
                 val cover = resolveCoverImage(track, root, suppliedArtworkBytes, coverCacheByUrl)
-                if (AudioTagWriter.isEmbeddableExtension(ext)) {
+                if (AudioTagWriter.isEmbeddableExtension(effectiveExt)) {
                     buildExportTagPayload(
                         downloadedFile = tempFile,
-                        ext = ext,
+                        ext = effectiveExt,
                         track = track,
                         root = root,
                         cover = cover,
@@ -1147,12 +1200,12 @@ class CloudExporter(
                             AudioTagWriter.write(
                                 file = tempFile,
                                 payload = payload,
-                                formatExtension = ext,
+                                formatExtension = effectiveExt,
                             )
                         }
                     }
                 }
-                val doc = dirDoc.createFile(mimeType, fileName)
+                val doc = dirDoc.createFile(effectiveMime, fileName)
                     ?: throw IOException("Could not create file $fileName in destination folder.")
                 try {
                     val out = ctx.contentResolver.openOutputStream(doc.uri)
@@ -1164,7 +1217,7 @@ class CloudExporter(
                         targetOut.flush()
                     }
                     val actualName = doc.name ?: fileName
-                    if (!AudioTagWriter.isEmbeddableExtension(ext) && cover != null) {
+                    if (!AudioTagWriter.isEmbeddableExtension(effectiveExt) && cover != null) {
                         writeSafSidecarCover(ctx, dirDoc, actualName, cover)
                     }
                     actualName
@@ -1185,9 +1238,11 @@ class CloudExporter(
         root: LibraryRoot?,
         cover: DetectedImageInfo?,
     ): AudioTagPayload? {
-        val isGoogleDrive = track.cloudSource == CloudSource.GOOGLE_DRIVE ||
+        val provider = providerRegistry.providerForTrack(track, root)
+        val isFileEmbedded = provider?.metadataMode == CloudMetadataMode.FILE_EMBEDDED ||
+            track.cloudSource == CloudSource.GOOGLE_DRIVE ||
             root?.kind == RootKind.CLOUD_GOOGLE_DRIVE
-        if (!isGoogleDrive) {
+        if (!isFileEmbedded) {
             return AudioTagPayload(
                 title = track.title,
                 artist = track.artist,
@@ -1234,10 +1289,14 @@ class CloudExporter(
         }
 
         val trackArtist = track.artist.trim().takeUnless {
-            it.isEmpty() || it.equals(GoogleDriveClient.DEFAULT_ARTIST, ignoreCase = true)
+            it.isEmpty() ||
+                it.equals("Google Drive", ignoreCase = true) ||
+                it.equals("Unknown Artist", ignoreCase = true)
         }.orEmpty()
         val trackAlbumArtist = track.albumArtist.trim().takeUnless {
-            it.isEmpty() || it.equals(GoogleDriveClient.DEFAULT_ARTIST, ignoreCase = true)
+            it.isEmpty() ||
+                it.equals("Google Drive", ignoreCase = true) ||
+                it.equals("Unknown Artist", ignoreCase = true)
         }.orEmpty()
         val trackAlbum = track.album.trim().takeUnless {
             it.isEmpty() || it == root?.name
@@ -1530,6 +1589,17 @@ class CloudExporter(
                 out.write(payload)
                 out.flush()
             } ?: throw IOException("Could not write cloud manifest file.")
+        }
+
+        fun sanitizeRelativeSubPath(rawSubPath: String?): String {
+            if (rawSubPath.isNullOrBlank()) return ""
+            return rawSubPath.split('/')
+                .mapNotNull { seg ->
+                    val trimmed = seg.trim()
+                    if (trimmed.isEmpty() || trimmed == "." || trimmed == "..") null
+                    else sanitizeFileName(trimmed, "folder")
+                }
+                .joinToString("/")
         }
 
         fun sanitizeFileName(raw: String, fallback: String = "track"): String {

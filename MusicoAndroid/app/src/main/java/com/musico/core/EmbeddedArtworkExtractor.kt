@@ -45,9 +45,9 @@ object EmbeddedArtworkExtractor {
     internal const val MAX_TAG_BYTES = 32 * 1024 * 1024
 
     private const val PICTURE_TYPE_FRONT_COVER = 3
-    private val HEIF_BRANDS = setOf("heic", "heix", "hevc", "hevx", "mif1", "msf1", "avif", "avis")
-    private val MP4_TOP_CONTAINERS = setOf("ftyp", "moov", "mdat", "free", "wide", "skip")
-    private val META_CHILD_ATOMS = setOf("hdlr", "ilst", "keys", "free", "udta")
+    internal val HEIF_BRANDS = setOf("heic", "heix", "hevc", "hevx", "mif1", "msf1", "avif", "avis")
+    internal val MP4_TOP_CONTAINERS = setOf("ftyp", "moov", "mdat", "free", "wide", "skip")
+    internal val META_CHILD_ATOMS = setOf("hdlr", "ilst", "keys", "free", "udta")
 
     internal interface ByteSource : Closeable {
         fun readExact(count: Int): ByteArray?
@@ -191,7 +191,7 @@ object EmbeddedArtworkExtractor {
         }
     }
 
-    private class ReplayPrefixByteSource(
+    internal class ReplayPrefixByteSource(
         private val prefix: ByteArray,
         private val backing: ByteSource,
     ) : ByteSource {
@@ -273,7 +273,7 @@ object EmbeddedArtworkExtractor {
         }
     }
 
-    private class ByteSourceInputStream(private val source: ByteSource) : InputStream() {
+    internal class ByteSourceInputStream(private val source: ByteSource) : InputStream() {
         override fun read(): Int {
             val single = source.readAvailable(1)
             return if (single.isEmpty()) -1 else (single[0].toInt() and 0xFF)
@@ -408,7 +408,7 @@ object EmbeddedArtworkExtractor {
         }
     }
 
-    private fun openByteSource(context: Context, uri: Uri): ByteSource? {
+    internal fun openByteSource(context: Context, uri: Uri): ByteSource? {
         if (uri.scheme == "file" && uri.path != null) {
             val fis = runCatching { FileInputStream(uri.path!!) }.getOrNull() ?: return null
             return FileChannelByteSource(fis.channel) { runCatching { fis.close() } }

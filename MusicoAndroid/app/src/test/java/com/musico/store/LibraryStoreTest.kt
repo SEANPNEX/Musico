@@ -1762,7 +1762,7 @@ class LibraryStoreTest {
         )
         assertTrue(store.addCloudRoot("https://drive.google.com/drive/folders/drv_root").isSuccess)
         val initialTrack = store.state.value.tracks.single()
-        assertEquals(GoogleDriveClient.DEFAULT_ARTIST, initialTrack.artist)
+        assertEquals(GoogleDriveClient.FALLBACK_ARTIST, initialTrack.artist)
 
         // Caching audio enriches the cloud track & survives subsequent cloud resyncs.
         audioCache.storeBytes(initialTrack.id, qualityId = null, fileExtension = "flac", bytes = taggedFlac.readBytes())
@@ -1793,9 +1793,9 @@ class LibraryStoreTest {
             rootId = initialTrack.rootId,
             relativePath = "google_drive/plain.mp3",
             title = "Plain Title",
-            artist = GoogleDriveClient.DEFAULT_ARTIST,
+            artist = "Google Drive",
             album = "Drive Folder",
-            albumArtist = GoogleDriveClient.DEFAULT_ARTIST,
+            albumArtist = "Google Drive",
             durationSec = 100.0,
             fileSize = 0L,
             modifiedEpochMs = 0L,
@@ -1810,7 +1810,7 @@ class LibraryStoreTest {
         )
         val localAfter = store.state.value.tracks.first { it.id == localUnknown.id }
         assertEquals("Unknown Artist", localAfter.artist)
-        assertNotEquals(GoogleDriveClient.DEFAULT_ARTIST, localAfter.artist)
+        assertNotEquals("Google Drive", localAfter.artist)
     }
 
     @Test

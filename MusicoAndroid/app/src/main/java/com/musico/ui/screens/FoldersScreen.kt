@@ -365,8 +365,12 @@ fun FoldersScreen(
     }
 
     LaunchedEffect(activeRef, currentRoot?.kind, currentRoot?.resolvedProviderId) {
-        if (activeRef != null && currentRoot != null && libraryStore.supportsTreeCrawling(currentRoot)) {
+        if (activeRef != null && currentRoot != null &&
+            (libraryStore.supportsTreeCrawling(currentRoot) || libraryStore.isFileEmbeddedRoot(currentRoot))
+        ) {
             libraryStore.prioritizeCloudFolder(activeRef.rootId, activeRef.path)
+        } else {
+            libraryStore.prioritizeCloudFolder("", "")
         }
     }
 

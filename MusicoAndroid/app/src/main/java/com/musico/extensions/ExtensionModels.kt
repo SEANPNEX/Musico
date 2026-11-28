@@ -24,6 +24,41 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.net.URL
 
+@Serializable(with = CloudMetadataModeSerializer::class)
+enum class CloudMetadataMode(val wireName: String) {
+    @SerialName("api_provided")
+    API_PROVIDED("api_provided"),
+
+    @SerialName("file_embedded")
+    FILE_EMBEDDED("file_embedded"),
+    ;
+
+    companion object {
+        fun fromWire(raw: String?): CloudMetadataMode =
+            when (raw?.trim()?.lowercase()) {
+                "file_embedded" -> FILE_EMBEDDED
+                else -> API_PROVIDED
+            }
+    }
+}
+
+object CloudMetadataModeSerializer : KSerializer<CloudMetadataMode> {
+    override val descriptor: SerialDescriptor =
+        kotlinx.serialization.descriptors.PrimitiveSerialDescriptor(
+            "CloudMetadataMode",
+            kotlinx.serialization.descriptors.PrimitiveKind.STRING,
+        )
+
+    override fun deserialize(decoder: Decoder): CloudMetadataMode {
+        val raw = runCatching { decoder.decodeString() }.getOrNull()
+        return CloudMetadataMode.fromWire(raw)
+    }
+
+    override fun serialize(encoder: Encoder, value: CloudMetadataMode) {
+        encoder.encodeString(value.wireName)
+    }
+}
+
 @Serializable
 enum class ExtensionCapability(val wireName: String) {
     @SerialName("playlist")
@@ -223,9 +258,13 @@ data class ExtensionManifest(
     val defaultDownloadQuality: String? = null,
     val updateUrl: String? = null,
     val webLogin: ExtensionWebLoginConfig? = null,
+    val metadataMode: CloudMetadataMode? = null,
 ) {
     val providerId: String
         get() = "ext.$id"
+
+    val effectiveMetadataMode: CloudMetadataMode
+        get() = metadataMode ?: CloudMetadataMode.API_PROVIDED
 
     val effectiveBadgeLabel: String
         get() = (badgeLabel?.trim()?.takeIf { it.isNotEmpty() } ?: name.trim()).take(MAX_BADGE_LENGTH)
@@ -697,6 +736,7 @@ data class ExtTrack(
     val trackNumber: Int? = null,
     val durationSec: Double? = null,
     val artworkUrl: String? = null,
+    val remoteFileSize: Long? = null,
 )
 
 @Serializable

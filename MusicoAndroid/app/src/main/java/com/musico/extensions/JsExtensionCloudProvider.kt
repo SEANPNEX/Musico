@@ -48,6 +48,7 @@ class JsExtensionCloudProvider(
     override val supportsTree: Boolean = ExtensionCapability.TREE in extension.manifest.capabilities
     override val supportsCookie: Boolean = extension.manifest.supportsCookieAuth
     override val usesFlatCloudListing: Boolean = !supportsTree
+    override val metadataMode: CloudMetadataMode = extension.manifest.effectiveMetadataMode
     override val supportsCollections: Boolean =
         ExtensionCapability.PLAYLIST in extension.manifest.capabilities ||
             ExtensionCapability.TREE in extension.manifest.capabilities
@@ -453,7 +454,7 @@ class JsExtensionCloudProvider(
         )
     }
 
-    private fun mapTrack(
+    internal fun mapTrack(
         track: ExtTrack,
         defaultAlbum: String,
         defaultFolderPath: String,
@@ -469,12 +470,13 @@ class JsExtensionCloudProvider(
         return CloudTrackMetadata(
             remoteTrackId = track.remoteTrackId,
             title = track.title.ifBlank { track.remoteTrackId },
-            artist = track.artist?.takeIf { it.isNotBlank() } ?: extension.manifest.name,
+            artist = track.artist?.takeIf { it.isNotBlank() } ?: if (metadataMode == CloudMetadataMode.FILE_EMBEDDED) "Unknown Artist" else extension.manifest.name,
             album = track.album?.takeIf { it.isNotBlank() } ?: defaultAlbum,
             durationSec = track.durationSec?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
             artworkUrl = track.artworkUrl?.trim()?.takeIf { it.isNotEmpty() },
             trackNumber = track.trackNumber ?: indexFallback,
             relativePath = normRel,
+            remoteFileSize = track.remoteFileSize?.takeIf { it > 0L },
         )
     }
 

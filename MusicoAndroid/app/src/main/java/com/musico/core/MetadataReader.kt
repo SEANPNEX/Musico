@@ -115,24 +115,32 @@ class AndroidMetadataReader(
         }
 
         var lyrics: String? = null
-        val lowerHint = (fileNameHint ?: uri.lastPathSegment ?: "").lowercase()
-        val isFlac = lowerHint.endsWith(".flac") || (mimeType?.lowercase()?.contains("flac") == true)
+        val needsFallback = title == null ||
+            artist == null ||
+            album == null ||
+            albumArtist == null ||
+            genre == null ||
+            trackNumber == null ||
+            discNumber == null ||
+            durationSec <= 0.0 ||
+            artwork == null ||
+            lyrics == null
 
-        if (isFlac) {
-            val flac = openStream(uri)?.use { FlacTags.read(BufferedInputStream(it)) }
-            if (flac != null) {
-                fun comment(vararg keys: String): String? =
-                    keys.firstNotNullOfOrNull { clean(flac.comments[it]) }
-
-                title = title ?: comment("TITLE")
-                artist = artist ?: comment("ARTIST")
-                album = album ?: comment("ALBUM")
-                albumArtist = albumArtist ?: comment("ALBUMARTIST", "ALBUM ARTIST")
-                genre = genre ?: comment("GENRE")
-                trackNumber = trackNumber ?: parseLeadingInt(flac.comments["TRACKNUMBER"])
-                discNumber = discNumber ?: parseLeadingInt(flac.comments["DISCNUMBER"])
-                lyrics = lyrics ?: comment("LYRICS", "UNSYNCEDLYRICS")
-                artwork = artwork ?: flac.picture?.let { EmbeddedArtworkExtractor.normalizeImageBytes(it) }
+        if (needsFallback) {
+            val headerParsed = runCatching { AudioHeaderParser.parse(context, uri).metadata }.getOrNull()
+            if (headerParsed != null) {
+                title = title ?: clean(headerParsed.title)
+                artist = artist ?: clean(headerParsed.artist)
+                album = album ?: clean(headerParsed.album)
+                albumArtist = albumArtist ?: clean(headerParsed.albumArtist)
+                genre = genre ?: clean(headerParsed.genre)
+                trackNumber = trackNumber ?: headerParsed.trackNumber
+                discNumber = discNumber ?: headerParsed.discNumber
+                if (durationSec <= 0.0 && headerParsed.durationSec > 0.0) {
+                    durationSec = headerParsed.durationSec
+                }
+                artwork = artwork ?: headerParsed.artwork
+                lyrics = lyrics ?: clean(headerParsed.lyrics)
             }
         }
 

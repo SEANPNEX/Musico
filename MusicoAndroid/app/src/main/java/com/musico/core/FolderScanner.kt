@@ -6,6 +6,7 @@ import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
 import com.musico.cloud.CloudExporter
 import com.musico.cloud.CloudFolderManifest
+import com.musico.cloud.GoogleDriveClient
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.text.Normalizer
@@ -24,9 +25,7 @@ data class LocalCloudDiscovery(
 )
 
 object FolderScanner {
-    val AUDIO_EXTENSIONS: Set<String> = setOf(
-        "mp3", "m4a", "aac", "flac", "wav", "aif", "aiff", "caf", "alac", "ogg", "opus", "webm",
-    )
+    val AUDIO_EXTENSIONS: Set<String> = GoogleDriveClient.SUPPORTED_AUDIO_EXTENSIONS
 
     private val ARTWORK_EXTENSION_PRIORITY = mapOf(
         "jpg" to 0,
