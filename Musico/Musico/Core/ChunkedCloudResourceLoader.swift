@@ -19,12 +19,15 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     private let fileExtension: String
     private let session: URLSession
 
+    var onInitialChunkAvailable: (@Sendable (Data) -> Void)?
+
     private let lock = NSLock()
     private var knownTotalLength: Int64?
     private var chunkCache: [Int64: CachedChunk] = [:]
     private var cachedBytesCount = 0
     private var accessCounter: UInt64 = 0
     private var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var didEmitInitialChunk = false
     private var isCancelled = false
 
     init(headers: [String: String], contentLength: Int64?, fileExtension: String) {
@@ -399,6 +402,16 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     }
 
     private func storeChunk(_ data: Data, for index: Int64) {
+        let shouldEmitInitial: Bool = lock.withLock {
+            if index == 0, !didEmitInitialChunk {
+                didEmitInitialChunk = true
+                return true
+            }
+            return false
+        }
+        if shouldEmitInitial {
+            onInitialChunkAvailable?(data)
+        }
         guard data.count <= Self.maxCacheBytes else { return }
         lock.withLock {
             if let existing = chunkCache[index] {

@@ -9,7 +9,7 @@ struct ScannedFile: Hashable, Sendable {
 }
 
 enum FolderScanner {
-    static let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "aif", "aiff", "caf", "alac"]
+    static let audioExtensions: Set<String> = ["mp3", "m4a", "mp4", "aac", "flac", "wav", "aif", "aiff", "caf", "alac"]
 
     private static func isAudio(_ name: String) -> Bool {
         audioExtensions.contains((name as NSString).pathExtension.lowercased())

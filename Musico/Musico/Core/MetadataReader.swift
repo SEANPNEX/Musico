@@ -62,7 +62,8 @@ struct MetadataReader: MetadataReading {
             result.genre = await commonString(.commonIdentifierType).flatMap { Self.cleanGenre($0) }
         }
         if result.lyrics == nil { result.lyrics = Self.clean(try? await asset.load(.lyrics)) }
-        if url.pathExtension.lowercased() == "flac", let flac = FLACTags.read(url) {
+        let detectedFormat = AudioHeaderParser.detectFormat(url: url)
+        if detectedFormat == .flac, let flac = FLACTags.read(url) {
             func text(_ keys: String...) -> String? { keys.lazy.compactMap { Self.clean(flac.comments[$0]) }.first }
             func number(_ key: String) -> Int? {
                 guard let value = Int((flac.comments[key] ?? "").prefix { $0.isNumber }), value > 0 else { return nil }
@@ -77,6 +78,31 @@ struct MetadataReader: MetadataReading {
             result.discNumber = result.discNumber ?? number("DISCNUMBER")
             result.lyrics = result.lyrics ?? text("LYRICS", "UNSYNCEDLYRICS")
             result.artwork = result.artwork ?? flac.picture
+        }
+        if detectedFormat != nil,
+           (result.title == nil
+            || result.artist == nil
+            || result.album == nil
+            || result.albumArtist == nil
+            || result.genre == nil
+            || result.trackNumber == nil
+            || result.discNumber == nil
+            || result.duration <= 0
+            || result.artwork == nil
+            || result.lyrics == nil) {
+            let parsed = await AudioHeaderParser.parse(url: url)
+            result.title = result.title ?? parsed.title
+            result.artist = result.artist ?? parsed.artist
+            result.album = result.album ?? parsed.album
+            result.albumArtist = result.albumArtist ?? parsed.albumArtist
+            result.genre = result.genre ?? parsed.genre
+            result.trackNumber = result.trackNumber ?? parsed.trackNumber
+            result.discNumber = result.discNumber ?? parsed.discNumber
+            if result.duration <= 0, parsed.duration > 0 {
+                result.duration = parsed.duration
+            }
+            result.artwork = result.artwork ?? parsed.artwork
+            result.lyrics = result.lyrics ?? parsed.lyrics
         }
         if result.artwork == nil {
             result.artwork = Self.loadSiblingArtwork(for: url)

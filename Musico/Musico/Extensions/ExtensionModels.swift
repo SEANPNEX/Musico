@@ -195,7 +195,8 @@ struct CloudSearchResult: Identifiable, Hashable, Sendable {
             cloudSource: "ext.\(extensionID)",
             remoteTrackID: rTrackID,
             remoteArtworkURL: artworkUrl,
-            isEphemeral: true
+            isEphemeral: true,
+            metadataOrigin: .providerListing
         )
     }
 }
@@ -537,6 +538,12 @@ struct ExtensionSemVer: Comparable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Metadata sourcing strategy declared by an extension or built-in cloud provider.
+enum CloudMetadataMode: String, Codable, Hashable, Sendable {
+    case apiProvided = "api_provided"
+    case fileEmbedded = "file_embedded"
+}
+
 /// Supported stream resolution purpose passed to providers/extensions.
 enum CloudStreamPurpose: String, Codable, Hashable, Sendable {
     case stream
@@ -584,9 +591,14 @@ struct ExtensionManifest: Codable, Hashable, Identifiable, Sendable {
     var defaultStreamQuality: String? = nil
     var defaultDownloadQuality: String? = nil
     var webLogin: ExtensionWebLoginConfig? = nil
+    var metadataMode: CloudMetadataMode? = nil
 
     enum CodingKeys: String, CodingKey {
-        case apiVersion, id, name, version, author, description, badgeLabel, entry, updateUrl, capabilities, urlPatterns, permissions, settings, searchKinds, qualities, defaultStreamQuality, defaultDownloadQuality, webLogin
+        case apiVersion, id, name, version, author, description, badgeLabel, entry, updateUrl, capabilities, urlPatterns, permissions, settings, searchKinds, qualities, defaultStreamQuality, defaultDownloadQuality, webLogin, metadataMode
+    }
+
+    var effectiveMetadataMode: CloudMetadataMode {
+        metadataMode ?? .apiProvided
     }
 
     var providerID: String { "ext.\(id)" }
@@ -870,6 +882,12 @@ extension ExtensionManifest {
         self.defaultStreamQuality = try c.decodeIfPresent(String.self, forKey: .defaultStreamQuality)
         self.defaultDownloadQuality = try c.decodeIfPresent(String.self, forKey: .defaultDownloadQuality)
         self.webLogin = try c.decodeIfPresent(ExtensionWebLoginConfig.self, forKey: .webLogin)
+        if let rawMode = try? c.decodeIfPresent(String.self, forKey: .metadataMode) {
+            let trimmedMode = rawMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            self.metadataMode = CloudMetadataMode(rawValue: trimmedMode)
+        } else {
+            self.metadataMode = nil
+        }
     }
 }
 

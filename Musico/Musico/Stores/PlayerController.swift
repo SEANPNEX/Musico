@@ -193,6 +193,7 @@ final class PlayerController {
         engine.onStreamReady = nil
         engine.onStreamBufferingChanged = nil
         engine.onStreamFailed = nil
+        engine.onStreamInitialChunk = nil
     }
 
     /// Loads the active queue's current track. Returns false if there is none or it cannot be opened.
@@ -493,7 +494,7 @@ final class PlayerController {
                 }
 
                 guard !Task.isCancelled, self.cloudLoadGeneration == gen else { return }
-                if track.cloudSource == "gdrive" {
+                if self.library.isFileEmbeddedCloudTrack(track) {
                     let lib = self.library
                     Task { @MainActor [weak self] in
                         await lib.enrichCachedCloudTrack(track.id, cachedURL: cachedURL)
@@ -545,7 +546,7 @@ final class PlayerController {
             try engine.load(url: cachedURL)
         }
         guard !Task.isCancelled, cloudLoadGeneration == gen else { return }
-        if track.cloudSource == "gdrive" {
+        if self.library.isFileEmbeddedCloudTrack(track) {
             let lib = self.library
             Task { @MainActor [weak self] in
                 await lib.enrichCachedCloudTrack(track.id, cachedURL: cachedURL)
@@ -588,6 +589,21 @@ final class PlayerController {
         gen: Int,
         hasRetried: Bool
     ) {
+        engine.onStreamInitialChunk = { [weak self] chunkData in
+            guard let self, self.cloudLoadGeneration == gen else { return }
+            guard self.library.isFileEmbeddedCloudTrack(track) else { return }
+            let lib = self.library
+            Task { @MainActor [weak self] in
+                await lib.enrichCloudTrackFromInitialData(track.id, data: chunkData)
+                if let self, self.currentTrack?.id == track.id, let refreshed = lib.track(track.id) {
+                    self.currentTrack = refreshed
+                    if self.duration <= 0, refreshed.duration > 0 {
+                        self.duration = refreshed.duration
+                    }
+                    self.updateNowPlaying()
+                }
+            }
+        }
         engine.onStreamReady = { [weak self] dur in
             guard let self, self.cloudLoadGeneration == gen else { return }
             if dur > 0 { self.duration = dur }

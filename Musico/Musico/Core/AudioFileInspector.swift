@@ -69,8 +69,9 @@ enum AudioFileInspector {
             info.fileSize = size
         }
 
-        // 1. Direct FLAC STREAMINFO parse (gives exact bit depth, sample rate, and channels).
-        if url.pathExtension.lowercased() == "flac", let flac = readFLACStreamInfo(url) {
+        // 1. Direct FLAC STREAMINFO parse via magic-byte detection (gives exact bit depth, sample rate, and channels).
+        if AudioHeaderParser.detectFormat(url: url) == .flac,
+           let flac = await AudioHeaderParser.readFLACStreamInfo(from: LocalFileByteSource(url: url)) {
             info.sampleRate = flac.sampleRate
             info.channels = flac.channels
             info.bitDepth = flac.bitDepth
@@ -144,6 +145,14 @@ enum AudioFileInspector {
             }
         }
 
+        // 3b. Header parser fallback when AudioToolbox / AVURLAsset miss duration (e.g. mis-extended or Ogg/Opus).
+        if info.duration == nil || info.duration == 0 {
+            let headerMeta = await AudioHeaderParser.parse(url: url)
+            if headerMeta.duration > 0 {
+                info.duration = headerMeta.duration
+            }
+        }
+
         // 4. Average bitrate fallback when exact bitrate is unavailable (e.g., FLAC / WAV).
         if (info.bitRateBps == nil || info.bitRateBps == 0),
            info.fileSize > 0,
@@ -153,52 +162,5 @@ enum AudioFileInspector {
         }
 
         return info
-    }
-
-    private struct FLACStreamInfo {
-        var sampleRate: Double
-        var channels: Int
-        var bitDepth: Int
-        var duration: TimeInterval?
-    }
-
-    private static func readFLACStreamInfo(_ url: URL) -> FLACStreamInfo? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        func readBytes(_ count: Int) -> [UInt8]? {
-            guard count >= 0, let data = try? handle.read(upToCount: count), data.count == count else { return nil }
-            return [UInt8](data)
-        }
-        guard var magic = readBytes(4) else { return nil }
-        if magic[0...2] == [0x49, 0x44, 0x33] {
-            guard let rest = readBytes(6) else { return nil }
-            let size = rest[2...5].reduce(0) { $0 << 7 | Int($1 & 0x7F) }
-            guard (try? handle.seek(toOffset: UInt64(10 + size))) != nil, let next = readBytes(4) else { return nil }
-            magic = next
-        }
-        guard magic == [0x66, 0x4C, 0x61, 0x43] else { return nil }
-        guard let blockHeader = readBytes(4) else { return nil }
-        let type = blockHeader[0] & 0x7F
-        let length = Int(blockHeader[1]) << 16 | Int(blockHeader[2]) << 8 | Int(blockHeader[3])
-        guard type == 0, length >= 18, let body = readBytes(length) else { return nil }
-
-        // Bytes 10..17 hold sampleRate (20b), channels-1 (3b), bitsPerSample-1 (5b), totalSamples (36b).
-        let sampleRate = (Int(body[10]) << 12) | (Int(body[11]) << 4) | (Int(body[12]) >> 4)
-        let channels = ((Int(body[12]) >> 1) & 0x07) + 1
-        let bitDepth = (((Int(body[12]) & 0x01) << 4) | (Int(body[13]) >> 4)) + 1
-        let totalSamples = (UInt64(body[13] & 0x0F) << 32)
-            | (UInt64(body[14]) << 24)
-            | (UInt64(body[15]) << 16)
-            | (UInt64(body[16]) << 8)
-            | UInt64(body[17])
-        let duration: TimeInterval? = (sampleRate > 0 && totalSamples > 0)
-            ? Double(totalSamples) / Double(sampleRate)
-            : nil
-        return FLACStreamInfo(
-            sampleRate: Double(sampleRate),
-            channels: channels,
-            bitDepth: bitDepth,
-            duration: duration
-        )
     }
 }

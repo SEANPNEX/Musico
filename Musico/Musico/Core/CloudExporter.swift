@@ -187,6 +187,11 @@ enum CloudExporter {
         var failedCount = 0
         var errors: [String] = []
 
+        let preserveSubfolders = shouldPreserveSubfolders(
+            root: root,
+            relativePaths: cloudTracks.map(\.relativePath),
+            cloudSource: cloudTracks.first?.cloudSource
+        )
         var trackedMap = loadManifest(in: destinationURL)?.tracks ?? [:]
 
         for (index, track) in cloudTracks.enumerated() {
@@ -222,7 +227,19 @@ enum CloudExporter {
                 )
                 try Task.checkCancellation()
                 let ext = cachedURL.pathExtension.isEmpty ? "m4a" : cachedURL.pathExtension
-                let targetURL = uniqueFileURL(in: destinationURL, baseName: track.title, fileExtension: ext)
+                let logicalFolder = logicalRelativeFolder(
+                    for: track.relativePath,
+                    cloudSource: track.cloudSource,
+                    rootKind: root.effectiveCloudKind
+                )
+                let (targetDir, relPrefix): (URL, String)
+                if preserveSubfolders && !logicalFolder.isEmpty {
+                    (targetDir, relPrefix) = sanitizedRelativeSubfolderURL(for: logicalFolder, under: destinationURL)
+                    try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+                } else {
+                    (targetDir, relPrefix) = (destinationURL, "")
+                }
+                let targetURL = uniqueFileURL(in: targetDir, baseName: track.title, fileExtension: ext)
                 try FileManager.default.copyItem(at: cachedURL, to: targetURL)
                 await writeMetadataAndArtwork(
                     for: track,
@@ -235,7 +252,7 @@ enum CloudExporter {
                 )
                 let trackKey = track.remoteTrackID ?? track.relativePath
                 if !trackKey.isEmpty {
-                    trackedMap[trackKey] = targetURL.lastPathComponent
+                    trackedMap[trackKey] = relPrefix + targetURL.lastPathComponent
                 }
                 savedCount += 1
             } catch is CancellationError {
@@ -421,6 +438,14 @@ enum CloudExporter {
             ?? fetched.kind.cloudSourceSlug
             ?? resolvedProviderID
             ?? "cloud"
+        let preserveSubfolders = shouldPreserveSubfolders(
+            root: cloudLookupRoot,
+            relativePaths: fetched.tracks.map(\.relativePath),
+            cloudSource: sourceSlug
+        )
+        let incomingOrigin: TrackMetadataOrigin = (resolvedProvider?.metadataMode == .fileEmbedded || fetched.kind == .cloudGoogleDrive)
+            ? .filenameFallback
+            : .providerListing
         let total = fetched.tracks.count
         var addedCount = 0
         var skippedCount = 0
@@ -462,14 +487,27 @@ enum CloudExporter {
                 artworkKey: nil,
                 cloudSource: sourceSlug,
                 remoteTrackID: item.remoteTrackID,
-                remoteArtworkURL: item.artworkURL
+                remoteArtworkURL: item.artworkURL,
+                metadataOrigin: incomingOrigin,
+                remoteFileSize: item.remoteFileSize
             )
 
             do {
+                let logicalFolder = logicalRelativeFolder(
+                    for: item.relativePath,
+                    cloudSource: sourceSlug,
+                    rootKind: fetched.kind
+                )
+                let (targetFolder, relPrefix): (URL, String)
+                if preserveSubfolders && !logicalFolder.isEmpty {
+                    (targetFolder, relPrefix) = sanitizedRelativeSubfolderURL(for: logicalFolder, under: folderURL)
+                } else {
+                    (targetFolder, relPrefix) = (folderURL, "")
+                }
                 let targetURL = try await exportTrack(
                     tempTrack,
                     root: cloudLookupRoot,
-                    toFolder: folderURL,
+                    toFolder: targetFolder,
                     cache: cache,
                     artworkCache: artworkCache,
                     thumbnailCache: thumbnailCache,
@@ -486,7 +524,7 @@ enum CloudExporter {
                         }
                     }
                 )
-                trackedMap[item.remoteTrackID] = targetURL.lastPathComponent
+                trackedMap[item.remoteTrackID] = relPrefix + targetURL.lastPathComponent
                 addedCount += 1
             } catch is CancellationError {
                 throw CancellationError()
@@ -548,6 +586,65 @@ enum CloudExporter {
         return nil
     }
 
+    private static func isFileEmbeddedTrack(_ track: Track, root: LibraryRoot?) -> Bool {
+        if let rootProviderID = root?.effectiveProviderID,
+           let provider = CloudProviderRegistry.shared.provider(forID: rootProviderID) {
+            return provider.metadataMode == .fileEmbedded
+        }
+        if let trackProvider = CloudProviderRegistry.shared.provider(forTrack: track, root: root) {
+            return trackProvider.metadataMode == .fileEmbedded
+        }
+        if track.metadataOrigin == .filenameFallback {
+            return true
+        }
+        return (root?.effectiveCloudKind == .cloudGoogleDrive)
+            || (track.cloudSource?.lowercased() == "gdrive")
+    }
+
+    private static func logicalRelativeFolder(
+        for trackRelativePath: String,
+        cloudSource: String?,
+        rootKind: LibraryRoot.Kind?
+    ) -> String {
+        let norm = LibraryRoot.normalizeFolderPath(trackRelativePath)
+        guard let slash = norm.lastIndex(of: "/") else { return "" }
+        let folder = String(norm[..<slash])
+        if folder == "gdrive",
+           (cloudSource?.lowercased() == "gdrive" || rootKind == .cloudGoogleDrive) {
+            return ""
+        }
+        return folder
+    }
+
+    private static func shouldPreserveSubfolders(
+        root: LibraryRoot,
+        relativePaths: [String],
+        cloudSource: String?
+    ) -> Bool {
+        let distinctFolders = Set(relativePaths.map {
+            logicalRelativeFolder(for: $0, cloudSource: cloudSource, rootKind: root.effectiveCloudKind)
+        })
+        return distinctFolders.count > 1
+    }
+
+    private static func sanitizedRelativeSubfolderURL(
+        for folderPath: String,
+        under destinationURL: URL
+    ) -> (directoryURL: URL, relativeFolderPrefix: String) {
+        let segments = folderPath
+            .split(separator: "/")
+            .map { sanitizeFileName(String($0), fallback: "Folder") }
+            .filter { !$0.isEmpty }
+        guard !segments.isEmpty else {
+            return (destinationURL, "")
+        }
+        var dir = destinationURL
+        for seg in segments {
+            dir.appendPathComponent(seg, isDirectory: true)
+        }
+        return (dir, segments.joined(separator: "/") + "/")
+    }
+
     private static func writeMetadataAndArtwork(
         for track: Track,
         root: LibraryRoot? = nil,
@@ -557,10 +654,9 @@ enum CloudExporter {
         artworkCache: ArtworkCache,
         thumbnailCache: CloudThumbnailCache
     ) async {
-        let isGoogleDrive = (root?.effectiveCloudKind == .cloudGoogleDrive)
-            || (track.cloudSource?.lowercased() == "gdrive")
+        let isFileEmbedded = isFileEmbeddedTrack(track, root: root)
 
-        if isGoogleDrive {
+        if isFileEmbedded {
             let existingMeta = await MetadataReader().read(targetURL)
             let hasEmbeddedTags = existingMeta.title != nil
                 || existingMeta.artist != nil
@@ -581,7 +677,7 @@ enum CloudExporter {
                     thumbnailCache: thumbnailCache
                 )
                 let cleanTitle = existingMeta.title == nil && !track.title.isEmpty ? track.title : nil
-                let cleanArtist = existingMeta.artist == nil && track.artist != "Google Drive" && !track.artist.isEmpty ? track.artist : nil
+                let cleanArtist = existingMeta.artist == nil && track.artist != "Google Drive" && track.artist != "Unknown Artist" && !track.artist.isEmpty ? track.artist : nil
                 let cleanAlbum = existingMeta.album == nil && !track.album.isEmpty ? track.album : nil
                 let cleanGenre = existingMeta.genre == nil && !track.displayGenre.isEmpty ? track.displayGenre : nil
                 if cleanArtist == nil && cleanAlbum == nil && cleanGenre == nil && fallbackArtwork == nil {
@@ -633,7 +729,7 @@ enum CloudExporter {
             let titleToWrite = sanitizedOverride?.title
                 ?? (existingMeta.title == nil && !track.title.isEmpty ? track.title : nil)
             let artistToWrite = sanitizedOverride?.artist
-                ?? (existingMeta.artist == nil && track.artist != "Google Drive" && !track.artist.isEmpty ? track.artist : nil)
+                ?? (existingMeta.artist == nil && track.artist != "Google Drive" && track.artist != "Unknown Artist" && !track.artist.isEmpty ? track.artist : nil)
             let albumToWrite = sanitizedOverride?.album
                 ?? (existingMeta.album == nil && !track.album.isEmpty ? track.album : nil)
             let genreToWrite = sanitizedOverride?.genre

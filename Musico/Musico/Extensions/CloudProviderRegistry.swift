@@ -25,6 +25,7 @@ protocol CloudSourceProvider: Sendable {
     var supportsTree: Bool { get }
     var supportsCookie: Bool { get }
     var supportsCollection: Bool { get }
+    var metadataMode: CloudMetadataMode { get }
     var availableQualities: [CloudQualityOption] { get }
     var defaultStreamQualityID: String? { get }
     var defaultDownloadQualityID: String? { get }
@@ -49,6 +50,7 @@ protocol CloudSourceProvider: Sendable {
 
 extension CloudSourceProvider {
     var supportsCollection: Bool { true }
+    var metadataMode: CloudMetadataMode { .apiProvided }
     var availableQualities: [CloudQualityOption] { [] }
     var defaultStreamQualityID: String? { nil }
     var defaultDownloadQualityID: String? { nil }
@@ -157,6 +159,7 @@ struct GoogleDriveCloudProvider: CloudProgressiveTreeProvider {
     let trackCloudSource = "gdrive"
     let supportsTree = true
     let supportsCookie = true
+    let metadataMode = CloudMetadataMode.fileEmbedded
 
     let client: GoogleDriveClient
 

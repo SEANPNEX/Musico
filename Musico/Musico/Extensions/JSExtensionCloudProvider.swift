@@ -21,6 +21,7 @@ final class JSExtensionCloudProvider: CloudProgressiveTreeProvider, @unchecked S
     var supportsTree: Bool { manifest.capabilities.contains(.tree) }
     var supportsCookie: Bool { manifest.supportsCookieAuth }
     var supportsCollection: Bool { manifest.capabilities.contains(.playlist) || manifest.capabilities.contains(.tree) }
+    var metadataMode: CloudMetadataMode { manifest.effectiveMetadataMode }
     var availableQualities: [CloudQualityOption] { manifest.effectiveQualities }
     var defaultStreamQualityID: String? { manifest.effectiveDefaultStreamQualityID }
     var defaultDownloadQualityID: String? { manifest.effectiveDefaultDownloadQualityID }
@@ -392,7 +393,8 @@ final class JSExtensionCloudProvider: CloudProgressiveTreeProvider, @unchecked S
                 album: album,
                 trackNumber: spec.trackNumber,
                 duration: duration,
-                artworkURL: spec.artworkUrl
+                artworkURL: spec.artworkUrl,
+                remoteFileSize: spec.fileSize
             )
         }
     }

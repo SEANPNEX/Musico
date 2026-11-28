@@ -12,7 +12,7 @@ func makeTrack(_ path: String, root: UUID = UUID(), title: String? = nil, artist
     Track(id: Track.makeID(rootID: root, relativePath: path), rootID: root, relativePath: path,
           title: title ?? path, artist: artist, album: album, albumArtist: artist,
           trackNumber: track, discNumber: disc, duration: 10, fileSize: 1, modified: Date(timeIntervalSince1970: 0),
-          hasEmbeddedLyrics: false, dateAdded: Date(timeIntervalSince1970: 0))
+          hasEmbeddedLyrics: false, dateAdded: Date(timeIntervalSince1970: 0), metadataOrigin: .embeddedTags)
 }
 
 final class PersistenceTests: XCTestCase {

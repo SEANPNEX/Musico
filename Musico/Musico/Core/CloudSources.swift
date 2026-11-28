@@ -72,6 +72,7 @@ struct CloudTrackInfo: Sendable, Equatable {
     var trackNumber: Int?
     var duration: TimeInterval
     var artworkURL: String?
+    var remoteFileSize: Int64? = nil
 }
 
 struct CloudPlaylistResult: Sendable, Equatable {
@@ -653,6 +654,7 @@ actor GoogleDriveClient {
         var name: String
         var mimeType: String
         var resourceKey: String?
+        var size: Int64? = nil
         var isFolder: Bool {
             mimeType.caseInsensitiveCompare("application/vnd.google-apps.folder") == .orderedSame
         }
@@ -907,7 +909,8 @@ actor GoogleDriveClient {
                     fileID: meta.id,
                     resourceKey: meta.resourceKey ?? resourceKey,
                     resolvedName: meta.name,
-                    mimeType: meta.mimeType
+                    mimeType: meta.mimeType,
+                    remoteFileSize: meta.size
                 )
                 return DriveFolderDiscovery(
                     rootID: meta.id,
@@ -1043,17 +1046,21 @@ actor GoogleDriveClient {
                 if !usedTrackNames.insert(fileName.lowercased()).inserted {
                     fileName = Self.disambiguateFileName(fileName, id: item.id, used: &usedTrackNames)
                 }
-                let title = Self.stripAudioExtensionIfPresent(Self.sanitizeRelativeComponent(item.name, fallback: item.id))
+                let sanitizedName = Self.sanitizeRelativeComponent(item.name, fallback: item.id)
+                let parsed = FilenameMetadataParser.parse(sanitizedName)
+                let title = parsed.title.isEmpty ? Self.stripAudioExtensionIfPresent(sanitizedName) : parsed.title
+                let artist = parsed.artist ?? "Unknown Artist"
                 let remoteTrackID = Self.encodeTrackID(fileID: item.id, resourceKey: item.resourceKey)
                 tracks.append(CloudTrackInfo(
                     remoteTrackID: remoteTrackID,
                     relativePath: folderPrefix + fileName,
                     title: title,
-                    artist: "Google Drive",
+                    artist: artist,
                     album: effectiveAlbum,
-                    trackNumber: nil,
+                    trackNumber: parsed.trackNumber,
                     duration: 0,
-                    artworkURL: nil
+                    artworkURL: nil,
+                    remoteFileSize: item.size
                 ))
             }
         }
@@ -1369,12 +1376,14 @@ actor GoogleDriveClient {
                 fileID: meta.id,
                 resourceKey: meta.resourceKey ?? resourceKey,
                 resolvedName: meta.name,
-                mimeType: meta.mimeType
+                mimeType: meta.mimeType,
+                remoteFileSize: meta.size
             )
         }
 
         var fileName: String?
         var mimeType: String?
+        var remoteFileSize: Int64?
 
         let viewURL = Self.driveURL(path: "/file/d/\(fileID)/view", queryItems: [
             ("resourcekey", resourceKey)
@@ -1400,6 +1409,7 @@ actor GoogleDriveClient {
                !ct.lowercased().contains("text/html") {
                 mimeType = ct.split(separator: ";").first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
             }
+            remoteFileSize = Self.detectStreamContentLength(response: probeResponse)
         }
 
         let resolvedName = fileName?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1407,7 +1417,8 @@ actor GoogleDriveClient {
             fileID: fileID,
             resourceKey: resourceKey,
             resolvedName: resolvedName,
-            mimeType: mimeType
+            mimeType: mimeType,
+            remoteFileSize: remoteFileSize
         )
     }
 
@@ -1415,7 +1426,8 @@ actor GoogleDriveClient {
         fileID: String,
         resourceKey: String?,
         resolvedName: String?,
-        mimeType: String?
+        mimeType: String?,
+        remoteFileSize: Int64? = nil
     ) throws -> CloudPlaylistResult {
         if let mimeType, !Self.isSupportedAudio(name: resolvedName ?? "", mimeType: mimeType) {
             if !mimeType.lowercased().contains("octet-stream") || (resolvedName != nil && !(resolvedName!).isEmpty && Self.supportedAudioExtension(fromFilename: resolvedName!) == nil) {
@@ -1430,18 +1442,20 @@ actor GoogleDriveClient {
             mimeType: mimeType ?? "",
             fallbackID: fileID
         )
-        let title = Self.stripAudioExtensionIfPresent(
-            Self.sanitizeRelativeComponent(resolvedName?.isEmpty == false ? resolvedName! : fileID, fallback: fileID)
-        )
+        let rawDisplay = Self.sanitizeRelativeComponent(resolvedName?.isEmpty == false ? resolvedName! : fileID, fallback: fileID)
+        let parsed = FilenameMetadataParser.parse(rawDisplay)
+        let title = parsed.title.isEmpty ? Self.stripAudioExtensionIfPresent(rawDisplay) : parsed.title
+        let artist = parsed.artist ?? "Unknown Artist"
         let track = CloudTrackInfo(
             remoteTrackID: Self.encodeTrackID(fileID: fileID, resourceKey: resourceKey),
             relativePath: relativeFileName,
             title: title,
-            artist: "Google Drive",
+            artist: artist,
             album: title,
-            trackNumber: 1,
+            trackNumber: parsed.trackNumber,
             duration: 0,
-            artworkURL: nil
+            artworkURL: nil,
+            remoteFileSize: remoteFileSize
         )
         return CloudPlaylistResult(
             kind: .cloudGoogleDrive,
@@ -1516,11 +1530,13 @@ actor GoogleDriveClient {
                                 response: confirmedResponse,
                                 fallbackExtension: fallbackExtension
                             )
+                            let contentLength = Self.detectStreamContentLength(response: confirmedResponse)
                             let result = CloudStreamResult(
                                 url: resolvedURL,
                                 headers: headers,
                                 fileExtension: ext,
-                                expiresAt: Date().addingTimeInterval(1800)
+                                expiresAt: Date().addingTimeInterval(1800),
+                                contentLength: contentLength
                             )
                             streamCache[trackID] = CachedStream(result: result)
                             return result
@@ -1535,11 +1551,13 @@ actor GoogleDriveClient {
                         response: response,
                         fallbackExtension: fallbackExtension
                     )
+                    let contentLength = Self.detectStreamContentLength(response: response)
                     let result = CloudStreamResult(
                         url: resolvedURL,
                         headers: headers,
                         fileExtension: ext,
-                        expiresAt: Date().addingTimeInterval(1800)
+                        expiresAt: Date().addingTimeInterval(1800),
+                        contentLength: contentLength
                     )
                     streamCache[trackID] = CachedStream(result: result)
                     return result
@@ -1648,7 +1666,8 @@ actor GoogleDriveClient {
             id: id,
             name: name,
             mimeType: mime,
-            resourceKey: (dict["resourceKey"] as? String) ?? resourceKey
+            resourceKey: (dict["resourceKey"] as? String) ?? resourceKey,
+            size: Self.parseByteSize(dict["size"] ?? dict["fileSize"])
         )
     }
 
@@ -1740,6 +1759,7 @@ actor GoogleDriveClient {
             response: authorized.response,
             fallbackExtension: fallbackExtension
         )
+        let contentLength = Self.detectStreamContentLength(response: authorized.response)
         let headers: [String: String] = [
             "User-Agent": Self.userAgent,
             "Accept": "*/*",
@@ -1749,7 +1769,8 @@ actor GoogleDriveClient {
             url: resolvedURL,
             headers: headers,
             fileExtension: ext,
-            expiresAt: Date().addingTimeInterval(1800)
+            expiresAt: Date().addingTimeInterval(1800),
+            contentLength: contentLength
         )
         streamCache[trackID] = CachedStream(result: result)
         return result
@@ -1821,7 +1842,8 @@ actor GoogleDriveClient {
             }
             if seen.insert(id).inserted {
                 let rk = (dict["resourceKey"] as? String) ?? (dict["resourcekey"] as? String)
-                items.append(DriveItem(id: id, name: name, mimeType: mime, resourceKey: rk))
+                let size = parseByteSize(dict["size"] ?? dict["fileSize"])
+                items.append(DriveItem(id: id, name: name, mimeType: mime, resourceKey: rk, size: size))
             }
         }
         let rawToken = (root["nextPageToken"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2035,7 +2057,8 @@ actor GoogleDriveClient {
                 if let labels = dict["labels"] as? [String: Any], let trashed = labels["trashed"] as? Bool, trashed { return }
                 if seen.insert(id).inserted {
                     let rk = (dict["resourceKey"] as? String) ?? (dict["resourcekey"] as? String)
-                    items.append(DriveItem(id: id, name: name, mimeType: mime, resourceKey: rk))
+                    let size = parseByteSize(dict["size"] ?? dict["fileSize"])
+                    items.append(DriveItem(id: id, name: name, mimeType: mime, resourceKey: rk, size: size))
                 }
                 return
             }
@@ -2592,6 +2615,37 @@ actor GoogleDriveClient {
             return fallbackExtension.lowercased()
         }
         return "m4a"
+    }
+
+    nonisolated static func parseByteSize(_ raw: Any?) -> Int64? {
+        if let v = raw as? Int64 { return v > 0 ? v : nil }
+        if let n = raw as? NSNumber {
+            let v = n.int64Value
+            return v > 0 ? v : nil
+        }
+        if let s = raw as? String,
+           let v = Int64(s.trimmingCharacters(in: .whitespacesAndNewlines)),
+           v > 0 {
+            return v
+        }
+        return nil
+    }
+
+    nonisolated static func detectStreamContentLength(response: HTTPResponseData) -> Int64? {
+        if let cr = response.header("Content-Range"),
+           let slash = cr.lastIndex(of: "/") {
+            let totalPart = cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if totalPart != "*", let total = Int64(totalPart), total > 0 {
+                return total
+            }
+        }
+        if response.statusCode == 200,
+           let cl = response.header("Content-Length"),
+           let total = Int64(cl.trimmingCharacters(in: .whitespacesAndNewlines)),
+           total > 0 {
+            return total
+        }
+        return nil
     }
 }
 

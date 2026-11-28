@@ -20,6 +20,10 @@ struct SettingsView: View {
     @State private var previewImage: UIImage?
     @State private var imageError: String?
     @State private var googleDriveOAuth = GoogleDriveOAuthManager.shared
+    @AppStorage(CloudMetadataProbePreferences.enabledKey) private var cloudMetadataProbeEnabled = true
+    #if !targetEnvironment(macCatalyst)
+    @AppStorage(CloudMetadataProbePreferences.wifiOnlyKey) private var cloudMetadataProbeWifiOnly = true
+    #endif
 
     var body: some View {
         if isSheet {
@@ -691,6 +695,27 @@ struct SettingsView: View {
 
     private var librarySection: some View {
         Section(L10n.tr("Library")) {
+            Toggle(L10n.tr("Auto-Parse Cloud Audio Tags"), isOn: $cloudMetadataProbeEnabled)
+                .onChange(of: cloudMetadataProbeEnabled) { _, _ in
+                    NotificationCenter.default.post(
+                        name: CloudMetadataProbePreferences.didChangeNotification,
+                        object: nil
+                    )
+                    library?.refreshCloudMetadataProbing()
+                }
+
+            #if !targetEnvironment(macCatalyst)
+            Toggle(L10n.tr("Wi-Fi Only"), isOn: $cloudMetadataProbeWifiOnly)
+                .disabled(!cloudMetadataProbeEnabled)
+                .onChange(of: cloudMetadataProbeWifiOnly) { _, _ in
+                    NotificationCenter.default.post(
+                        name: CloudMetadataProbePreferences.didChangeNotification,
+                        object: nil
+                    )
+                    library?.refreshCloudMetadataProbing()
+                }
+            #endif
+
             Button {
                 guard let library else { return }
                 Task { await library.rescan() }

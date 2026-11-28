@@ -147,6 +147,26 @@ struct LibraryRoot: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+enum TrackMetadataOrigin: String, Codable, Comparable, Hashable, Sendable {
+    case filenameFallback = "filename_fallback"
+    case providerListing = "provider_listing"
+    case embeddedTags = "embedded_tags"
+    case userOverride = "user_override"
+
+    private var precedence: Int {
+        switch self {
+        case .filenameFallback: 0
+        case .providerListing: 1
+        case .embeddedTags: 2
+        case .userOverride: 3
+        }
+    }
+
+    static func < (lhs: TrackMetadataOrigin, rhs: TrackMetadataOrigin) -> Bool {
+        lhs.precedence < rhs.precedence
+    }
+}
+
 struct Track: Codable, Hashable, Identifiable, Sendable {
     var id: String
     var rootID: UUID
@@ -169,8 +189,45 @@ struct Track: Codable, Hashable, Identifiable, Sendable {
     var remoteTrackID: String? = nil
     var remoteArtworkURL: String? = nil
     var isEphemeral: Bool = false
+    var metadataOrigin: TrackMetadataOrigin? = nil
+    var remoteFileSize: Int64? = nil
 
     var isCloud: Bool { cloudSource != nil || isEphemeral }
+
+    var effectiveMetadataOrigin: TrackMetadataOrigin {
+        if let metadataOrigin { return metadataOrigin }
+        return Self.inferLegacyMetadataOrigin(
+            cloudSource: cloudSource,
+            isEphemeral: isEphemeral,
+            artist: artist,
+            duration: duration,
+            artworkKey: artworkKey,
+            genre: genre,
+            hasEmbeddedLyrics: hasEmbeddedLyrics
+        )
+    }
+
+    static func inferLegacyMetadataOrigin(
+        cloudSource: String?,
+        isEphemeral: Bool,
+        artist: String,
+        duration: TimeInterval,
+        artworkKey: String?,
+        genre: String?,
+        hasEmbeddedLyrics: Bool
+    ) -> TrackMetadataOrigin {
+        if cloudSource == "gdrive" {
+            if artist == "Google Drive"
+                || (duration <= 0 && artworkKey == nil && genre == nil && !hasEmbeddedLyrics) {
+                return .filenameFallback
+            }
+            return .embeddedTags
+        }
+        if cloudSource != nil || isEphemeral {
+            return .providerListing
+        }
+        return .embeddedTags
+    }
 
     var displayGenre: String {
         (genre ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -209,7 +266,9 @@ struct Track: Codable, Hashable, Identifiable, Sendable {
             cloudSource: "ext.\(extensionID)",
             remoteTrackID: info.remoteTrackID,
             remoteArtworkURL: info.artworkURL,
-            isEphemeral: true
+            isEphemeral: true,
+            metadataOrigin: .providerListing,
+            remoteFileSize: info.remoteFileSize
         )
     }
 
@@ -261,6 +320,7 @@ extension Track {
         case id, rootID, relativePath, title, artist, album, albumArtist
         case trackNumber, discNumber, duration, fileSize, modified, hasEmbeddedLyrics, dateAdded
         case artworkKey, genre, cloudSource, remoteTrackID, remoteArtworkURL, isEphemeral
+        case metadataOrigin, remoteFileSize
     }
 
     init(from decoder: Decoder) throws {
@@ -285,6 +345,21 @@ extension Track {
         self.remoteTrackID = try c.decodeIfPresent(String.self, forKey: .remoteTrackID)
         self.remoteArtworkURL = try c.decodeIfPresent(String.self, forKey: .remoteArtworkURL)
         self.isEphemeral = try c.decodeIfPresent(Bool.self, forKey: .isEphemeral) ?? false
+        if let rawOrigin = try? c.decodeIfPresent(String.self, forKey: .metadataOrigin),
+           let parsedOrigin = TrackMetadataOrigin(rawValue: rawOrigin) {
+            self.metadataOrigin = parsedOrigin
+        } else {
+            self.metadataOrigin = Self.inferLegacyMetadataOrigin(
+                cloudSource: self.cloudSource,
+                isEphemeral: self.isEphemeral,
+                artist: self.artist,
+                duration: self.duration,
+                artworkKey: self.artworkKey,
+                genre: self.genre,
+                hasEmbeddedLyrics: self.hasEmbeddedLyrics
+            )
+        }
+        self.remoteFileSize = try c.decodeIfPresent(Int64.self, forKey: .remoteFileSize)
     }
 }
 

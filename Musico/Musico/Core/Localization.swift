@@ -1119,5 +1119,9 @@ enum L10n {
         "Apply": "应用",
         "Updated tags for %@": "已更新 %@ 的标签",
         "Batch Tag Editing": "批量编辑标签",
+
+        // Cloud Audio Tag Probing
+        "Auto-Parse Cloud Audio Tags": "自动解析云端音频标签",
+        "Wi-Fi Only": "仅在 Wi-Fi 下解析",
     ]
 }

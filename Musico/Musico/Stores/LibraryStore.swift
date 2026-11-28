@@ -112,6 +112,7 @@ final class LibraryStore {
     @ObservationIgnored private var driveCrawlTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var driveCrawlPriorities: [UUID: DriveCrawlPriorityState] = [:]
     @ObservationIgnored private var onDemandDriveFolderTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private let cloudProber: CloudMetadataProber?
 
     /// The built-in root: the app's own folder in Files, or the user's Music folder on the Mac.
     static var appFolderName: String {
@@ -140,7 +141,9 @@ final class LibraryStore {
          cloudFetcher: any CloudPlaylistFetching = LiveCloudService.shared,
          providerRegistry: CloudProviderRegistry? = nil,
          extensionAvailability: (@Sendable (String) -> CloudExtensionAvailability)? = nil,
-         artworkDownloader: (@Sendable (URL) async -> Data?)? = nil) {
+         artworkDownloader: (@Sendable (URL) async -> Data?)? = nil,
+         cloudStreamResolver: (any CloudStreamResolving)? = nil,
+         cloudMetadataProber: CloudMetadataProber? = nil) {
         self.appFolderRemovable = appFolderRemovable
         self.scanBatchSize = max(scanBatchSize, 1)
         self.directory = directory
@@ -150,6 +153,26 @@ final class LibraryStore {
         self.cloudFetcher = cloudFetcher
         let resolvedRegistry = providerRegistry ?? (cloudFetcher as? LiveCloudService)?.registry ?? .shared
         self.providerRegistry = resolvedRegistry
+        if let cloudMetadataProber {
+            self.cloudProber = cloudMetadataProber
+        } else if let resolver = cloudStreamResolver ?? (cloudFetcher as? any CloudStreamResolving) {
+            self.cloudProber = CloudMetadataProber(
+                streamResolver: resolver,
+                cachedFileLookup: { trackID in
+                    let cacheDir = CloudAudioCache.shared.directory
+                    let stem = Track.safeCacheStem(for: trackID)
+                    for ext in ["flac", "m4a", "mp4", "mp3", "aac", "wav", "ogg", "opus", "webm", "aif", "aiff", "alac", "caf"] {
+                        let url = cacheDir.appendingPathComponent("\(stem).\(ext)")
+                        if FileManager.default.fileExists(atPath: url.path) {
+                            return url
+                        }
+                    }
+                    return nil
+                }
+            )
+        } else {
+            self.cloudProber = nil
+        }
         self.extensionAvailabilityProvider = extensionAvailability ?? { [resolvedRegistry] pid in
             if resolvedRegistry.provider(forID: pid) != nil {
                 return .available
@@ -208,6 +231,23 @@ final class LibraryStore {
         favourites = lists?.favourites ?? []
         favouritesSortOrder = lists?.favouritesSortOrder ?? .custom
         favouritesOrder = lists?.favouritesOrder ?? []
+
+        if let prober = self.cloudProber {
+            Task { @MainActor [weak self] in
+                await prober.setOnTrackProbed { [weak self] trackID, metadata, discoveredLength in
+                    await MainActor.run {
+                        self?.applyEnrichedMetadata(
+                            metadata,
+                            to: trackID,
+                            fileSize: nil,
+                            remoteFileSize: discoveredLength,
+                            markAsEmbeddedWhenEmpty: true
+                        )
+                    }
+                }
+                self?.enqueueCloudProbes()
+            }
+        }
     }
 
     private var libraryURL: URL { directory.appendingPathComponent("library.json") }
@@ -1096,6 +1136,10 @@ final class LibraryStore {
 
     func prioritizeCloudFolder(rootID: UUID, path: String) {
         let normPath = LibraryRoot.normalizeFolderPath(path)
+        if let cloudProber {
+            Task { await cloudProber.prioritizeFolder(rootID: rootID, path: normPath) }
+            enqueueCloudProbes(forRoot: rootID, folderPath: normPath)
+        }
         guard !normPath.isEmpty else { return }
         if let priority = driveCrawlPriorities[rootID] {
             priority.prioritize(normPath)
@@ -1218,12 +1262,19 @@ final class LibraryStore {
                     lastSynced: now,
                     providerID: singlePID
                 )
-                let (newTracks, _, _) = Self.mergeCloudTracks(root: root, items: single.tracks, existing: [:], now: now)
+                let (newTracks, _, _) = Self.mergeCloudTracks(
+                    root: root,
+                    items: single.tracks,
+                    existing: [:],
+                    now: now,
+                    metadataMode: provider(for: root)?.metadataMode
+                )
                 roots.append(root)
                 cloudSyncErrors[root.id] = nil
                 publish(tracks + newTracks)
                 onFolderAdded?(root.name, tracks(under: root.id, path: "").map(\.id))
                 await populateMissingCloudArtwork(forRoot: root.id)
+                enqueueCloudProbes(forRoot: root.id)
                 return
             }
 
@@ -1252,9 +1303,16 @@ final class LibraryStore {
             knownDriveSubfolders[root.id] = [:]
             recordDriveBatchMetadata(root: root, batch: discovery.initialBatch)
 
-            let (initialTracks, _, _) = Self.mergeCloudTracks(root: root, items: discovery.initialBatch.tracks, existing: [:], now: now)
+            let (initialTracks, _, _) = Self.mergeCloudTracks(
+                root: root,
+                items: discovery.initialBatch.tracks,
+                existing: [:],
+                now: now,
+                metadataMode: provider(for: root)?.metadataMode
+            )
             publish(tracks + initialTracks)
             onFolderAdded?(root.name, tracks(under: root.id, path: "").map(\.id))
+            enqueueCloudProbes(forRoot: root.id)
 
             if !discovery.initialBatch.discoveredSubfolders.isEmpty {
                 let priorityState = DriveCrawlPriorityState()
@@ -1317,12 +1375,19 @@ final class LibraryStore {
             lastSynced: now,
             providerID: resolvedPID
         )
-        let (newTracks, _, _) = Self.mergeCloudTracks(root: root, items: fetched.tracks, existing: [:], now: now)
+        let (newTracks, _, _) = Self.mergeCloudTracks(
+            root: root,
+            items: fetched.tracks,
+            existing: [:],
+            now: now,
+            metadataMode: provider(for: root)?.metadataMode
+        )
         roots.append(root)
         cloudSyncErrors[root.id] = nil
         publish(tracks + newTracks)
         onFolderAdded?(root.name, tracks(under: root.id, path: "").map(\.id))
         await populateMissingCloudArtwork(forRoot: root.id)
+        enqueueCloudProbes(forRoot: root.id)
     }
 
     func removeRoot(_ id: UUID) {
@@ -1602,6 +1667,9 @@ final class LibraryStore {
 
     private func scanOnce(skippingCloudRootID: UUID? = nil) async {
         scanProgress = (0, 0)
+        if skippingCloudRootID == nil, let cloudProber {
+            await cloudProber.clearSessionFailures()
+        }
 
         // Roots that were unreachable (unplugged drive, moved folder) may be back.
         for index in roots.indices where roots[index].kind == .picked {
@@ -1669,7 +1737,13 @@ final class LibraryStore {
                         roots[rootIndex].name = fetched.title
                     }
                     let existing = Dictionary(existingTracks.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
-                    let (merged, didChange, migratedIDs) = Self.mergeCloudTracks(root: roots[rootIndex], items: fetched.tracks, existing: existing, now: syncNow)
+                    let (merged, didChange, migratedIDs) = Self.mergeCloudTracks(
+                        root: roots[rootIndex],
+                        items: fetched.tracks,
+                        existing: existing,
+                        now: syncNow,
+                        metadataMode: provider(for: roots[rootIndex])?.metadataMode
+                    )
                     remapTrackIDs(migratedIDs)
                     let seen = Set(merged.map(\.relativePath))
                     let dropped = existing.filter { !seen.contains($0.key) && migratedIDs[$0.value.id] == nil }.map(\.value.id)
@@ -1784,6 +1858,7 @@ final class LibraryStore {
         }
 
         await populateMissingCloudArtwork(forRoot: nil)
+        enqueueCloudProbes()
     }
 
     private func reconcileLocalManifests(
@@ -1910,7 +1985,13 @@ final class LibraryStore {
                 knownDriveSubfolders[rootSnapshot.id] = nil
                 let existingTracks = tracks.filter { $0.rootID == rootSnapshot.id }
                 let existing = Dictionary(existingTracks.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
-                let (merged, didChange, migratedIDs) = Self.mergeCloudTracks(root: roots[rootIndex], items: single.tracks, existing: existing, now: syncNow)
+                let (merged, didChange, migratedIDs) = Self.mergeCloudTracks(
+                    root: roots[rootIndex],
+                    items: single.tracks,
+                    existing: existing,
+                    now: syncNow,
+                    metadataMode: provider(for: roots[rootIndex])?.metadataMode
+                )
                 remapTrackIDs(migratedIDs)
                 let seen = Set(merged.map(\.relativePath))
                 let dropped = Set(existing.filter { !seen.contains($0.key) && migratedIDs[$0.value.id] == nil }.map(\.value.id))
@@ -2102,13 +2183,15 @@ final class LibraryStore {
             root: activeRoot,
             items: items,
             existing: existingByPath,
-            now: now
+            now: now,
+            metadataMode: provider(for: activeRoot)?.metadataMode
         )
         guard changed || !migratedIDs.isEmpty else { return false }
         remapTrackIDs(migratedIDs)
         let otherTracks = tracks.filter { $0.rootID != rootID }
         let remainingRootTracks = existingRootTracks.filter { !consumedOldIDs.contains($0.id) }
         publish(otherTracks + remainingRootTracks + mergedBatch)
+        enqueueCloudProbes(forRoot: rootID)
         return true
     }
 
@@ -2243,7 +2326,8 @@ final class LibraryStore {
             hasEmbeddedLyrics: metadata.lyrics != nil,
             dateAdded: dateAdded,
             artworkKey: artworkKey,
-            genre: metadata.genre)
+            genre: metadata.genre,
+            metadataOrigin: .embeddedTags)
         return applyOverride(to: base)
     }
 
@@ -2251,9 +2335,16 @@ final class LibraryStore {
         root: LibraryRoot,
         items: [CloudTrackInfo],
         existing: [String: Track],
-        now: Date
+        now: Date,
+        metadataMode: CloudMetadataMode? = nil
     ) -> (tracks: [Track], changed: Bool, migratedIDs: [String: String]) {
-        let detailed = mergeCloudTracksDetailed(root: root, items: items, existing: existing, now: now)
+        let detailed = mergeCloudTracksDetailed(
+            root: root,
+            items: items,
+            existing: existing,
+            now: now,
+            metadataMode: metadataMode
+        )
         return (detailed.tracks, detailed.changed, detailed.migratedIDs)
     }
 
@@ -2261,9 +2352,12 @@ final class LibraryStore {
         root: LibraryRoot,
         items: [CloudTrackInfo],
         existing: [String: Track],
-        now: Date
+        now: Date,
+        metadataMode: CloudMetadataMode? = nil
     ) -> (tracks: [Track], changed: Bool, migratedIDs: [String: String], consumedOldIDs: Set<String>) {
         let sourceName = root.kind.cloudSourceSlug ?? root.resolvedProviderID ?? "cloud"
+        let effectiveMode = metadataMode ?? (root.kind == .cloudGoogleDrive ? .fileEmbedded : .apiProvided)
+        let incomingOrigin: TrackMetadataOrigin = (effectiveMode == .fileEmbedded) ? .filenameFallback : .providerListing
         var legacyByFileID: [String: Track] = [:]
         if root.kind == .cloudGoogleDrive {
             for track in existing.values where track.relativePath.hasPrefix("gdrive/") {
@@ -2309,37 +2403,32 @@ final class LibraryStore {
                 consumedOldIDs.insert(old.id)
             }
 
-            // Preserve embedded metadata & artwork previously enriched from a cached Google Drive file.
-            let preserveGoogleDriveEnriched: Bool = {
-                guard root.kind == .cloudGoogleDrive,
-                      let old,
-                      item.artist == "Google Drive" else {
-                    return false
-                }
-                return old.artist != "Google Drive"
-                    || old.artworkKey != nil
-                    || old.duration > 0
-                    || old.genre != nil
-                    || old.hasEmbeddedLyrics
-            }()
+            let remoteSizeChanged = (old?.remoteFileSize != nil && item.remoteFileSize != nil && old?.remoteFileSize != item.remoteFileSize)
+            let oldOrigin = old?.effectiveMetadataOrigin ?? incomingOrigin
+            let preserveHigherOrigin = (old != nil) && !remoteSizeChanged && (oldOrigin > incomingOrigin)
+            let resolvedRemoteSize = item.remoteFileSize ?? (remoteSizeChanged ? item.remoteFileSize : old?.remoteFileSize)
 
             if let directMatch {
-                if preserveGoogleDriveEnriched {
+                if preserveHigherOrigin && directMatch.remoteFileSize == resolvedRemoteSize {
                     result.append(directMatch)
                     continue
                 }
-                let sameMetadata = directMatch.title == item.title
-                    && directMatch.artist == item.artist
-                    && directMatch.album == item.album
-                    && directMatch.trackNumber == item.trackNumber
-                    && abs(directMatch.duration - item.duration) < 0.5
-                    && directMatch.remoteTrackID == item.remoteTrackID
-                    && directMatch.remoteArtworkURL == item.artworkURL
-                    && directMatch.cloudSource == sourceName
-                    && directMatch.albumArtist == item.artist
-                if sameMetadata {
-                    result.append(directMatch)
-                    continue
+                if !remoteSizeChanged && !preserveHigherOrigin {
+                    let sameMetadata = directMatch.title == item.title
+                        && directMatch.artist == item.artist
+                        && directMatch.album == item.album
+                        && directMatch.trackNumber == item.trackNumber
+                        && abs(directMatch.duration - item.duration) < 0.5
+                        && directMatch.remoteTrackID == item.remoteTrackID
+                        && directMatch.remoteArtworkURL == item.artworkURL
+                        && directMatch.cloudSource == sourceName
+                        && directMatch.albumArtist == item.artist
+                        && directMatch.remoteFileSize == resolvedRemoteSize
+                        && directMatch.metadataOrigin == incomingOrigin
+                    if sameMetadata {
+                        result.append(directMatch)
+                        continue
+                    }
                 }
             }
 
@@ -2348,29 +2437,38 @@ final class LibraryStore {
             if let old, old.id != newID {
                 migratedIDs[old.id] = newID
             }
-            let keepArtworkKey = preserveGoogleDriveEnriched
-                ? old?.artworkKey
-                : ((old?.remoteArtworkURL == item.artworkURL) ? old?.artworkKey : nil)
+            let keepArtworkKey: String? = {
+                if preserveHigherOrigin {
+                    return old?.artworkKey
+                }
+                if !remoteSizeChanged, old?.remoteArtworkURL == item.artworkURL {
+                    return old?.artworkKey
+                }
+                return nil
+            }()
+            let finalOrigin: TrackMetadataOrigin = preserveHigherOrigin ? oldOrigin : incomingOrigin
             result.append(Track(
                 id: newID,
                 rootID: root.id,
                 relativePath: item.relativePath,
-                title: preserveGoogleDriveEnriched ? (old?.title ?? item.title) : item.title,
-                artist: preserveGoogleDriveEnriched ? (old?.artist ?? item.artist) : item.artist,
-                album: preserveGoogleDriveEnriched ? (old?.album ?? item.album) : item.album,
-                albumArtist: preserveGoogleDriveEnriched ? (old?.albumArtist ?? item.artist) : item.artist,
-                trackNumber: preserveGoogleDriveEnriched ? (old?.trackNumber ?? item.trackNumber) : item.trackNumber,
-                discNumber: preserveGoogleDriveEnriched ? old?.discNumber : nil,
-                duration: preserveGoogleDriveEnriched ? (old?.duration ?? item.duration) : item.duration,
-                fileSize: preserveGoogleDriveEnriched ? (old?.fileSize ?? 0) : 0,
+                title: preserveHigherOrigin ? (old?.title ?? item.title) : item.title,
+                artist: preserveHigherOrigin ? (old?.artist ?? item.artist) : item.artist,
+                album: preserveHigherOrigin ? (old?.album ?? item.album) : item.album,
+                albumArtist: preserveHigherOrigin ? (old?.albumArtist ?? item.artist) : item.artist,
+                trackNumber: preserveHigherOrigin ? (old?.trackNumber ?? item.trackNumber) : item.trackNumber,
+                discNumber: preserveHigherOrigin ? old?.discNumber : nil,
+                duration: preserveHigherOrigin ? (old?.duration ?? item.duration) : item.duration,
+                fileSize: preserveHigherOrigin ? (old?.fileSize ?? 0) : 0,
                 modified: now,
-                hasEmbeddedLyrics: preserveGoogleDriveEnriched ? (old?.hasEmbeddedLyrics ?? false) : false,
+                hasEmbeddedLyrics: preserveHigherOrigin ? (old?.hasEmbeddedLyrics ?? false) : false,
                 dateAdded: old?.dateAdded ?? now,
                 artworkKey: keepArtworkKey,
-                genre: preserveGoogleDriveEnriched ? old?.genre : nil,
+                genre: preserveHigherOrigin ? old?.genre : nil,
                 cloudSource: sourceName,
                 remoteTrackID: item.remoteTrackID,
-                remoteArtworkURL: item.artworkURL
+                remoteArtworkURL: item.artworkURL,
+                metadataOrigin: finalOrigin,
+                remoteFileSize: resolvedRemoteSize
             ))
         }
         return (result, changed, migratedIDs, consumedOldIDs)
@@ -2622,6 +2720,7 @@ final class LibraryStore {
         if let newArtworkKey {
             updated.artworkKey = newArtworkKey
         }
+        updated.metadataOrigin = .userOverride
         tracks[index] = updated
         saveLibrary()
         onTrackUpdated?(updated)
@@ -2688,6 +2787,7 @@ final class LibraryStore {
                 override.album = resolvedAlbum
                 updated.album = resolvedAlbum
             }
+            updated.metadataOrigin = .userOverride
             metadataOverrides[id] = override
             updatedTracks[index] = updated
             changedTracks.append(updated)
@@ -2747,12 +2847,45 @@ final class LibraryStore {
         return changedTracks.count
     }
 
-    /// Enriches a cached Google Drive track from the downloaded audio file's embedded tags and artwork,
+    func isFileEmbeddedCloudTrack(_ track: Track) -> Bool {
+        guard track.isCloud else { return false }
+        if let provider = provider(for: track) {
+            return provider.metadataMode == .fileEmbedded
+        }
+        return track.cloudSource?.lowercased() == "gdrive"
+            || root(track.rootID)?.effectiveCloudKind == .cloudGoogleDrive
+    }
+
+    func refreshCloudMetadataProbing() {
+        guard let cloudProber else { return }
+        Task {
+            await cloudProber.handlePreferencesChanged()
+            await MainActor.run {
+                self.enqueueCloudProbes()
+            }
+        }
+    }
+
+    private func enqueueCloudProbes(forRoot rootID: UUID? = nil, folderPath: String? = nil) {
+        guard let cloudProber else { return }
+        let normFolder = folderPath.map { LibraryRoot.normalizeFolderPath($0) }
+        var items: [(track: Track, root: LibraryRoot?)] = []
+        for track in tracks where isFileEmbeddedCloudTrack(track) && track.effectiveMetadataOrigin == .filenameFallback {
+            if let rootID, track.rootID != rootID { continue }
+            if let normFolder, LibraryRoot.normalizeFolderPath(track.folderPath) != normFolder { continue }
+            items.append((track, root(track.rootID)))
+        }
+        guard !items.isEmpty else { return }
+        Task {
+            await cloudProber.enqueue(items)
+        }
+    }
+
+    /// Enriches a cached `fileEmbedded` cloud track from the downloaded audio file's embedded tags and artwork,
     /// without overwriting any user-authored `TrackMetadataOverride`.
     func enrichCachedCloudTrack(_ trackID: String, cachedURL: URL) async {
         guard let initial = tracks.first(where: { $0.id == trackID }),
-              initial.isCloud,
-              initial.cloudSource == "gdrive" || root(initial.rootID)?.effectiveCloudKind == .cloudGoogleDrive,
+              isFileEmbeddedCloudTrack(initial),
               FileManager.default.fileExists(atPath: cachedURL.path) else {
             return
         }
@@ -2760,9 +2893,43 @@ final class LibraryStore {
         let meta = await reader.read(cachedURL)
         let fileAttrs = try? FileManager.default.attributesOfItem(atPath: cachedURL.path)
         let cachedSize = (fileAttrs?[.size] as? NSNumber)?.int64Value ?? 0
+        applyEnrichedMetadata(
+            meta,
+            to: trackID,
+            fileSize: cachedSize > 0 ? cachedSize : nil,
+            remoteFileSize: cachedSize > 0 ? cachedSize : nil,
+            markAsEmbeddedWhenEmpty: true
+        )
+    }
 
+    /// Enriches a `fileEmbedded` cloud track from chunk 0 (initial 2 MB) during progressive streaming.
+    func enrichCloudTrackFromInitialData(_ trackID: String, data: Data) async {
+        guard !data.isEmpty,
+              let initial = tracks.first(where: { $0.id == trackID }),
+              isFileEmbeddedCloudTrack(initial) else {
+            return
+        }
+        let meta = await AudioHeaderParser.parse(data: data)
+        guard CloudMetadataProber.hasUsefulMetadata(meta) else { return }
+        applyEnrichedMetadata(
+            meta,
+            to: trackID,
+            fileSize: nil,
+            remoteFileSize: nil,
+            markAsEmbeddedWhenEmpty: false
+        )
+    }
+
+    private func applyEnrichedMetadata(
+        _ meta: TrackMetadata,
+        to trackID: String,
+        fileSize: Int64?,
+        remoteFileSize: Int64?,
+        markAsEmbeddedWhenEmpty: Bool
+    ) {
         guard let index = tracks.firstIndex(where: { $0.id == trackID }) else { return }
         let current = tracks[index]
+        guard isFileEmbeddedCloudTrack(current) else { return }
         let ov = metadataOverrides[trackID]
         var updated = current
 
@@ -2797,14 +2964,25 @@ final class LibraryStore {
         if meta.lyrics != nil {
             updated.hasEmbeddedLyrics = true
         }
-        if cachedSize > 0 {
-            updated.fileSize = cachedSize
+        if let fileSize, fileSize > 0 {
+            updated.fileSize = fileSize
+        }
+        if let remoteFileSize, remoteFileSize > 0, updated.remoteFileSize == nil {
+            updated.remoteFileSize = remoteFileSize
         }
         if ov?.artworkKey == nil,
            let artData = meta.artwork,
            !artData.isEmpty,
            let storedKey = artwork.store(artData) {
             updated.artworkKey = storedKey
+        }
+
+        if CloudMetadataProber.hasUsefulMetadata(meta) || markAsEmbeddedWhenEmpty {
+            if let ov, !ov.isEmpty {
+                updated.metadataOrigin = .userOverride
+            } else {
+                updated.metadataOrigin = .embeddedTags
+            }
         }
 
         guard updated != current else { return }

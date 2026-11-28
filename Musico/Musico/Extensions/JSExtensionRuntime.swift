@@ -72,6 +72,7 @@ struct JSTrackSpec: Codable, Equatable, Sendable {
     var trackNumber: Int?
     var durationSec: Double?
     var artworkUrl: String?
+    var fileSize: Int64? = nil
 }
 
 struct JSSubfolderSpec: Codable, Equatable, Sendable {

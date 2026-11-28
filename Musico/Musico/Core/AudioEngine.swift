@@ -17,6 +17,7 @@ final class AudioEngine {
     var onStreamReady: ((TimeInterval) -> Void)?
     var onStreamBufferingChanged: ((Bool) -> Void)?
     var onStreamFailed: ((String) -> Void)?
+    var onStreamInitialChunk: ((Data) -> Void)?
 
     private(set) var duration: TimeInterval = 0
     private(set) var isPlaying = false
@@ -148,6 +149,14 @@ final class AudioEngine {
             contentLength: contentLength,
             fileExtension: fileExtension
         )
+        loader.onInitialChunkAvailable = { [weak self, weak loader] data in
+            Task { @MainActor in
+                guard let self,
+                      self.backend == .remoteStream,
+                      self.streamLoader === loader else { return }
+                self.onStreamInitialChunk?(data)
+            }
+        }
         let assetURL = ChunkedCloudResourceLoader.resourceURL(for: url)
         let asset = AVURLAsset(url: assetURL)
         asset.resourceLoader.setDelegate(loader, queue: streamLoaderQueue)
@@ -250,6 +259,7 @@ final class AudioEngine {
         avPlayer?.pause()
         avPlayer?.replaceCurrentItem(with: nil)
         avPlayer = nil
+        onStreamInitialChunk = nil
         streamReady = false
         pendingStreamSeek = nil
     }

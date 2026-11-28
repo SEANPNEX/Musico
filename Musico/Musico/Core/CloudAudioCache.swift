@@ -131,7 +131,7 @@ actor CloudAudioCache {
         return CloudAudioCache(directory: caches.appendingPathComponent("CloudAudio"))
     }()
 
-    private static let supportedExtensions = ["m4a", "mp4", "flac", "mp3", "aac", "wav", "ogg", "webm", "aif", "aiff", "alac", "caf"]
+    private static let supportedExtensions = ["m4a", "mp4", "flac", "mp3", "aac", "wav", "ogg", "opus", "webm", "aif", "aiff", "alac", "caf"]
     private static let streamBufferBytes = 65_536
     private static let maxConcurrentChunks = 4
 
@@ -474,7 +474,8 @@ actor CloudAudioCache {
     private func moveTempFileIntoCache(tempFile: URL, trackID: String, qualityID: String?, fileExtension: String) throws -> URL {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         remove(trackID: trackID)
-        let ext = sanitizeExtension(fileExtension)
+        let sniffedExt = AudioHeaderParser.detectFormat(url: tempFile)?.fileExtension
+        let ext = sanitizeExtension(sniffedExt ?? fileExtension)
         let destination = fileURL(trackID: trackID, qualityID: qualityID, ext: ext)
         let staged = directory.appendingPathComponent(".tmp-\(UUID().uuidString).\(ext)")
         if (try? FileManager.default.moveItem(at: tempFile, to: staged)) == nil {

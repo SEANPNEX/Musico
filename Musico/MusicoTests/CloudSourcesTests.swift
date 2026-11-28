@@ -408,9 +408,10 @@ final class CloudSourcesTests: XCTestCase {
 
         XCTAssertEqual(result.tracks[0].remoteTrackID, "file_root_mp3")
         XCTAssertEqual(result.tracks[0].relativePath, "01 - Intro.mp3")
-        XCTAssertEqual(result.tracks[0].title, "01 - Intro")
+        XCTAssertEqual(result.tracks[0].title, "Intro")
+        XCTAssertEqual(result.tracks[0].trackNumber, 1)
         XCTAssertEqual(result.tracks[0].album, "OST Collection")
-        XCTAssertEqual(result.tracks[0].artist, "Google Drive")
+        XCTAssertEqual(result.tracks[0].artist, "Unknown Artist")
 
         XCTAssertEqual(result.tracks[1].remoteTrackID, "file_noext_mime#0-rkHiddenFlac")
         XCTAssertEqual(result.tracks[1].relativePath, "Hidden Track.flac")
@@ -419,10 +420,11 @@ final class CloudSourcesTests: XCTestCase {
 
         XCTAssertEqual(result.tracks[2].remoteTrackID, "file_sub_wav")
         XCTAssertEqual(result.tracks[2].relativePath, "Disc 2/02 - Bonus.wav")
-        XCTAssertEqual(result.tracks[2].title, "02 - Bonus")
+        XCTAssertEqual(result.tracks[2].title, "Bonus")
+        XCTAssertEqual(result.tracks[2].trackNumber, 2)
         XCTAssertEqual(result.tracks[2].album, "Disc 2")
 
-        // Verify LibraryStore hierarchical wiring (albumArtist = "Google Drive", subfolder hierarchy preserved)
+        // Verify LibraryStore hierarchical wiring (albumArtist = "Unknown Artist", subfolder hierarchy preserved)
         let state = makeTempDir()
         let store = await MainActor.run {
             LibraryStore(
@@ -454,7 +456,7 @@ final class CloudSourcesTests: XCTestCase {
 
         let allTracks = await MainActor.run { store.tracks }
         XCTAssertEqual(allTracks.count, 3)
-        XCTAssertTrue(allTracks.allSatisfy { $0.cloudSource == "gdrive" && $0.albumArtist == "Google Drive" })
+        XCTAssertTrue(allTracks.allSatisfy { $0.cloudSource == "gdrive" && $0.albumArtist == "Unknown Artist" })
     }
 
     func testGoogleDriveEmbeddedFolderViewFallbackAndHTMLEntities() async throws {
@@ -535,9 +537,11 @@ final class CloudSourcesTests: XCTestCase {
         let single = try await client.fetchPlaylist(sourceURL: "https://drive.google.com/file/d/singleFlac/view", cookie: nil)
         XCTAssertEqual(single.kind, .cloudGoogleDrive)
         XCTAssertEqual(single.remoteID, "singleFlac")
-        XCTAssertEqual(single.title, "03 - Sunrise")
+        XCTAssertEqual(single.title, "Sunrise")
         XCTAssertEqual(single.tracks.count, 1)
         XCTAssertEqual(single.tracks[0].relativePath, "03 - Sunrise.flac")
+        XCTAssertEqual(single.tracks[0].trackNumber, 3)
+        XCTAssertEqual(single.tracks[0].artist, "Unknown Artist")
 
         let opened = try await client.fetchPlaylist(sourceURL: "https://drive.google.com/open?id=openFile1", cookie: nil)
         XCTAssertEqual(opened.tracks.first?.relativePath, "Open Track.m4a")
