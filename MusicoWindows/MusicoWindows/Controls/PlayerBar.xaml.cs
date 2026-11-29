@@ -5,6 +5,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using MusicoWindows.Converters;
+using MusicoWindows.Core;
 using MusicoWindows.Localization;
 using MusicoWindows.Models;
 using MusicoWindows.Stores;
@@ -37,6 +38,26 @@ public partial class PlayerBar : UserControl
     {
         InitializeComponent();
         LocalizationManager.LanguageChanged += _ => RefreshAll();
+        Loaded += (_, _) => ApplyResponsiveLayout(ActualWidth);
+        SizeChanged += (_, _) => ApplyResponsiveLayout(ActualWidth);
+    }
+
+    private void ApplyResponsiveLayout(double width)
+    {
+        if (width <= 0) return;
+        PlayerBarLayoutState state = ResponsiveLayout.ResolvePlayerBar(width);
+
+        VolumeArea.Visibility = state.ShowVolumeControls ? Visibility.Visible : Visibility.Collapsed;
+        Visibility extendedVis = state.ShowExtendedTransport ? Visibility.Visible : Visibility.Collapsed;
+        ShuffleButton.Visibility = extendedVis;
+        RepeatButton.Visibility = extendedVis;
+
+        LeftColDef.Width = new GridLength(state.LeftColumnWidth);
+        ArtworkColDef.Width = new GridLength(state.ArtworkSize);
+        CoverArt.Width = state.ArtworkSize;
+        CoverArt.Height = state.ArtworkSize;
+        BarBorder.Padding = new Thickness(state.HorizontalPadding, 8, state.HorizontalPadding, 8);
+        CenterGrid.Margin = new Thickness(state.CenterHorizontalMargin, 0, state.CenterHorizontalMargin, 0);
     }
 
     public void Initialize(ViewContext ctx)

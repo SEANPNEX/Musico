@@ -3,15 +3,16 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:controls="clr-namespace:MusicoWindows.Controls"
              Height="84">
-    <Border Background="{DynamicResource PlayerBarBrush}"
+    <Border x:Name="BarBorder"
+            Background="{DynamicResource PlayerBarBrush}"
             BorderBrush="{DynamicResource DividerBrush}"
             BorderThickness="0,1,0,0"
             Padding="16,8">
         <Grid>
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="260" />
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="308" />
+                <ColumnDefinition x:Name="LeftColDef" Width="240" />
+                <ColumnDefinition x:Name="CenterColDef" Width="*" />
+                <ColumnDefinition x:Name="RightColDef" Width="Auto" />
             </Grid.ColumnDefinitions>
 
             <!-- Left: Artwork + Title + Artist (click opens FullPlayerView) -->
@@ -25,7 +26,7 @@
                     MouseRightButtonUp="NowPlaying_MouseRightButtonUp">
                 <Grid>
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="52" />
+                        <ColumnDefinition x:Name="ArtworkColDef" Width="52" />
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
                     <controls:ArtworkImage x:Name="CoverArt"
@@ -55,9 +56,10 @@
             </Button>
 
             <!-- Center: Transport controls + Time scrubber -->
-            <Grid Grid.Column="1"
+            <Grid x:Name="CenterGrid"
+                  Grid.Column="1"
                   MaxWidth="560"
-                  Margin="20,0"
+                  Margin="12,0"
                   VerticalAlignment="Center">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
@@ -108,9 +110,9 @@
 
                 <Grid x:Name="ScrubberHost" Grid.Row="1">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="42" />
+                        <ColumnDefinition Width="38" />
                         <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="46" />
+                        <ColumnDefinition Width="42" />
                     </Grid.ColumnDefinitions>
                     <TextBlock x:Name="ElapsedText"
                                Grid.Column="0"

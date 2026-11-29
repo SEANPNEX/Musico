@@ -10,6 +10,7 @@ using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using MusicoWindows.Cloud;
 using MusicoWindows.Converters;
+using MusicoWindows.Core;
 using MusicoWindows.Localization;
 using MusicoWindows.Models;
 using MusicoWindows.Stores;
@@ -29,6 +30,8 @@ public partial class FullPlayerView : UserControl
     private string? _cachedCustomBgPath;
     private DateTime _cachedCustomBgWriteUtc;
     private bool _isShowingLyricsPivot = true;
+    private bool _isTwoColumn = true;
+    private bool _compactRightPaneOpen;
 
     public event Action? CloseRequested;
     public event Action? OpenEqualizerRequested;
@@ -44,7 +47,13 @@ public partial class FullPlayerView : UserControl
         EmbeddedLyrics.ErrorOccurred += (title, msg) => ErrorOccurred?.Invoke(title, msg);
         EmbeddedLyrics.InfoOccurred += (title, msg) => InfoOccurred?.Invoke(title, msg);
         LocalizationManager.LanguageChanged += _ => RefreshAll();
-        ThemeManager.AppearanceChanged += _ => Dispatcher.BeginInvoke(RefreshCustomBackgroundLayer);
+        ThemeManager.AppearanceChanged += _ => Dispatcher.BeginInvoke(() =>
+        {
+            RefreshCustomBackgroundLayer();
+            ApplyResponsiveLayout(ActualWidth);
+        });
+        Loaded += (_, _) => ApplyResponsiveLayout(ActualWidth);
+        SizeChanged += (_, _) => ApplyResponsiveLayout(ActualWidth);
         RefreshCustomBackgroundLayer();
     }
 
@@ -71,15 +80,107 @@ public partial class FullPlayerView : UserControl
 
     public void Show()
     {
+        _compactRightPaneOpen = false;
         Visibility = Visibility.Visible;
+        ApplyResponsiveLayout(ActualWidth);
         RefreshAll();
         Win10Animations.AnimateModalOpen(BackdropGrid, PlayerCard);
     }
 
     public void Close()
     {
+        _compactRightPaneOpen = false;
         Visibility = Visibility.Collapsed;
         CloseRequested?.Invoke();
+    }
+
+    public bool HandleEscape()
+    {
+        if (!IsOpen) return false;
+        if (!_isTwoColumn && _compactRightPaneOpen)
+        {
+            _compactRightPaneOpen = false;
+            ApplyResponsiveLayout(ActualWidth);
+            return true;
+        }
+        Close();
+        return true;
+    }
+
+    private void ApplyResponsiveLayout(double width)
+    {
+        double resolvedWidth = width > 0 ? width : WindowStateData.DefaultWidth;
+        FullPlayerLayoutState state = ResponsiveLayout.ResolveFullPlayer(resolvedWidth);
+        if (state.IsTwoColumn && !_isTwoColumn)
+        {
+            _compactRightPaneOpen = false;
+        }
+        _isTwoColumn = state.IsTwoColumn;
+
+        LeftColumnGrid.Margin = new Thickness(state.ColumnHorizontalMargin, 20, state.ColumnHorizontalMargin, 20);
+
+        if (state.IsTwoColumn)
+        {
+            LeftColDef.Width = new GridLength(1, GridUnitType.Star);
+            DividerColDef.Width = new GridLength(1, GridUnitType.Pixel);
+            RightColDef.Width = new GridLength(1, GridUnitType.Star);
+
+            Grid.SetColumn(LeftColumnGrid, 0);
+            Grid.SetColumnSpan(LeftColumnGrid, 1);
+            LeftColumnGrid.IsHitTestVisible = true;
+
+            VerticalDivider.Visibility = Visibility.Visible;
+
+            Grid.SetColumn(RightColumnGrid, 2);
+            Grid.SetColumnSpan(RightColumnGrid, 1);
+            Panel.SetZIndex(RightColumnGrid, 0);
+            RightColumnGrid.Background = Brushes.Transparent;
+            RightColumnGrid.Visibility = Visibility.Visible;
+
+            CompactQueueButton.Visibility = Visibility.Collapsed;
+            CompactLyricsButton.Visibility = Visibility.Collapsed;
+            CompactPaneCloseButton.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            LeftColDef.Width = new GridLength(1, GridUnitType.Star);
+            DividerColDef.Width = new GridLength(0, GridUnitType.Pixel);
+            RightColDef.Width = new GridLength(0, GridUnitType.Pixel);
+
+            Grid.SetColumn(LeftColumnGrid, 0);
+            Grid.SetColumnSpan(LeftColumnGrid, 3);
+            LeftColumnGrid.IsHitTestVisible = !_compactRightPaneOpen;
+
+            VerticalDivider.Visibility = Visibility.Collapsed;
+            CompactQueueButton.Visibility = Visibility.Visible;
+            CompactLyricsButton.Visibility = Visibility.Visible;
+
+            if (_compactRightPaneOpen)
+            {
+                Grid.SetColumn(RightColumnGrid, 0);
+                Grid.SetColumnSpan(RightColumnGrid, 3);
+                Panel.SetZIndex(RightColumnGrid, 5);
+                RightColumnGrid.Background = CreateCompactOverlayBrush();
+                RightColumnGrid.Visibility = Visibility.Visible;
+                CompactPaneCloseButton.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                RightColumnGrid.Visibility = Visibility.Collapsed;
+                CompactPaneCloseButton.Visibility = Visibility.Collapsed;
+            }
+        }
+    }
+
+    private static SolidColorBrush CreateCompactOverlayBrush()
+    {
+        ThemePalette? palette = ThemeManager.CurrentPalette;
+        RgbColor baseColor = palette is not null
+            ? new RgbColor(palette.ContentBackground.R, palette.ContentBackground.G, palette.ContentBackground.B)
+            : (ThemeManager.IsDark ? new RgbColor(0x14, 0x14, 0x14) : new RgbColor(0xF2, 0xF2, 0xF2));
+        var brush = new SolidColorBrush(Color.FromArgb(0xD8, baseColor.R, baseColor.G, baseColor.B));
+        brush.Freeze();
+        return brush;
     }
 
     private void OnPlayerChanged(object? sender, PropertyChangedEventArgs e) => RefreshAll();
@@ -177,7 +278,50 @@ public partial class FullPlayerView : UserControl
     }
 
     private void Close_Click(object sender, RoutedEventArgs e) => Close();
-    private void Artwork_MouseLeftButtonUp(object sender, MouseButtonEventArgs e) => LyricsPivotTab.IsChecked = true;
+
+    private void Artwork_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        LyricsPivotTab.IsChecked = true;
+        if (!_isTwoColumn)
+        {
+            _compactRightPaneOpen = true;
+            ApplyResponsiveLayout(ActualWidth);
+        }
+    }
+
+    private void CompactQueue_Click(object sender, RoutedEventArgs e)
+    {
+        if (_compactRightPaneOpen && QueuePivotTab.IsChecked == true)
+        {
+            _compactRightPaneOpen = false;
+        }
+        else
+        {
+            QueuePivotTab.IsChecked = true;
+            _compactRightPaneOpen = true;
+        }
+        ApplyResponsiveLayout(ActualWidth);
+    }
+
+    private void CompactLyrics_Click(object sender, RoutedEventArgs e)
+    {
+        if (_compactRightPaneOpen && LyricsPivotTab.IsChecked == true)
+        {
+            _compactRightPaneOpen = false;
+        }
+        else
+        {
+            LyricsPivotTab.IsChecked = true;
+            _compactRightPaneOpen = true;
+        }
+        ApplyResponsiveLayout(ActualWidth);
+    }
+
+    private void CompactPaneClose_Click(object sender, RoutedEventArgs e)
+    {
+        _compactRightPaneOpen = false;
+        ApplyResponsiveLayout(ActualWidth);
+    }
     private void SongInfo_Click(object sender, RoutedEventArgs e)
     {
         if (_ctx?.Services.Player.CurrentTrack is { } track)

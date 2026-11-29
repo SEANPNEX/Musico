@@ -10,8 +10,8 @@ public sealed record WindowStateData
 {
     public const double DefaultWidth = 1180;
     public const double DefaultHeight = 760;
-    public const double MinWidth = 820;
-    public const double MinHeight = 560;
+    public const double MinWidth = 560;
+    public const double MinHeight = 520;
 
     public double Width { get; init; } = DefaultWidth;
     public double Height { get; init; } = DefaultHeight;

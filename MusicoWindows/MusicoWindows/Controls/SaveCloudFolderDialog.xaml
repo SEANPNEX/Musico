@@ -6,8 +6,9 @@
           Background="{DynamicResource DialogOverlayBrush}"
           MouseDown="Overlay_MouseDown">
         <Border x:Name="DialogCard"
-                Width="500"
-                HorizontalAlignment="Center"
+                MaxWidth="500"
+                Margin="20"
+                HorizontalAlignment="Stretch"
                 VerticalAlignment="Center"
                 Background="{DynamicResource DialogSurfaceBrush}"
                 BorderBrush="{DynamicResource ControlBorderBrush}"

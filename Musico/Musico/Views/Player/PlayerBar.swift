@@ -2,6 +2,13 @@ import SwiftUI
 
 /// The player along the bottom of the window in the sidebar layout.
 struct PlayerBar: View {
+    /// Minimum bar width where macOS volume controls sit comfortably without crowding the scrubber.
+    static let volumeControlsMinWidth: CGFloat = 940
+
+    static func showsVolumeControls(forWidth width: CGFloat) -> Bool {
+        width >= volumeControlsMinWidth
+    }
+
     @Binding var sidePanel: SidePanel?
     var isQueueMainActive: Bool = false
     let onOpen: () -> Void
@@ -12,13 +19,14 @@ struct PlayerBar: View {
     #if targetEnvironment(macCatalyst)
     @Environment(\.openWindow) private var openWindow
     #endif
+    @State private var barWidth: CGFloat = 0
     @State private var isTrackHovered = false
     @State private var isMoreHovered = false
     @State private var playFeedbackTrigger = 0
 
     var body: some View {
         let track = player.currentTrack
-        let barContent = HStack(spacing: 16) {
+        let barContent = HStack(spacing: 12) {
             Button(action: onOpen) {
                 HStack(spacing: 12) {
                     ArtworkView(artworkKey: track?.artworkKey, remoteArtworkURL: track?.remoteArtworkURL, size: 46)
@@ -48,7 +56,7 @@ struct PlayerBar: View {
                 .padding(.horizontal, 6)
                 .padding(.vertical, 4)
                 .background(isTrackHovered ? Color.primary.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .frame(minWidth: 150, maxWidth: .infinity, alignment: .leading)
+                .frame(minWidth: 140, maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -65,12 +73,14 @@ struct PlayerBar: View {
                 transport
                 PlaybackScrubber(style: .inline)
             }
-            .frame(minWidth: 220, maxWidth: 480)
+            .frame(minWidth: 230, maxWidth: 480)
             .disabled(track == nil)
 
             HStack(spacing: 4) {
                 #if targetEnvironment(macCatalyst)
-                volumeControls
+                if Self.showsVolumeControls(forWidth: barWidth) {
+                    volumeControls
+                }
                 #endif
                 if let track {
                     Menu {
@@ -106,50 +116,54 @@ struct PlayerBar: View {
                 }
                 #endif
             }
-            .frame(minWidth: 112, maxWidth: .infinity, alignment: .trailing)
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
 
         let pillShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
-        if #available(iOS 26.0, macCatalyst 26.0, *) {
-            VStack(spacing: 0) {
-                Divider().opacity(0.35)
+        Group {
+            if #available(iOS 26.0, macCatalyst 26.0, *) {
+                VStack(spacing: 0) {
+                    Divider().opacity(0.35)
+                    barContent
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background {
+                            Group {
+                                if themeManager.isWindowTranslucent {
+                                    Color.clear
+                                        .background(.ultraThinMaterial, in: pillShape)
+                                        .opacity(themeManager.effectiveBackgroundOpacity)
+                                        .overlay {
+                                            pillShape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+                                        }
+                                } else {
+                                    Color.clear
+                                        .glassEffect(.regular, in: pillShape)
+                                }
+                            }
+                            .allowsHitTesting(false)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.top, 8)
+                        .padding(.bottom, 10)
+                }
+                .background { ThemeBackdropView(role: .playerBar) }
+            } else {
                 barContent
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
+                    .padding(.vertical, 8)
                     .background {
-                        Group {
-                            if themeManager.isWindowTranslucent {
-                                Color.clear
-                                    .background(.ultraThinMaterial, in: pillShape)
-                                    .opacity(themeManager.effectiveBackgroundOpacity)
-                                    .overlay {
-                                        pillShape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
-                                    }
-                            } else {
-                                Color.clear
-                                    .glassEffect(.regular, in: pillShape)
-                            }
+                        if themeManager.isWindowTranslucent || themeManager.activeBackgroundColor != nil {
+                            ThemeBackdropView(role: .playerBar)
+                        } else {
+                            Rectangle().fill(.bar)
                         }
-                        .allowsHitTesting(false)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 8)
-                    .padding(.bottom, 10)
+                    .overlay(alignment: .top) { Divider() }
             }
-            .background { ThemeBackdropView(role: .playerBar) }
-        } else {
-            barContent
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background {
-                    if themeManager.isWindowTranslucent || themeManager.activeBackgroundColor != nil {
-                        ThemeBackdropView(role: .playerBar)
-                    } else {
-                        Rectangle().fill(.bar)
-                    }
-                }
-                .overlay(alignment: .top) { Divider() }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { barWidth = $0 }
     }
 
     private var bufferingCaption: String? {
@@ -294,7 +308,7 @@ struct PlayerBar: View {
     }
 }
 
-private struct DockIconButton: View {
+struct DockIconButton: View {
     let title: String
     let systemImage: String
     var font: Font = .body

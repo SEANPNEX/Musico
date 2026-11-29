@@ -22,8 +22,18 @@ struct RootView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var localShowPlayer: Bool
     @State private var didApplyInitialPlayerState = false
+    @State private var showCompactLyrics = false
+    @State private var previousNonQueueTab: AppTab? = nil
     private let fixedLayout: AppLayout?
     private let initialShowPlayer: Bool
+
+    private static var isMacCatalyst: Bool {
+        #if targetEnvironment(macCatalyst)
+        true
+        #else
+        false
+        #endif
+    }
 
     /// - Parameters:
     ///   - showPlayer: open with the full player already showing (used by tests).
@@ -39,6 +49,8 @@ struct RootView: View {
         GeometryReader { proxy in
             let layout = fixedLayout ?? AppLayout.resolve(width: proxy.size.width, compactWidth: sizeClass == .compact,
                                                           phone: UIDevice.current.userInterfaceIdiom == .phone)
+            let inWindowPlayer = AppLayout.usesInWindowPlayer(for: layout, isMacCatalyst: Self.isMacCatalyst)
+            let showingCompactLyricsOverlay = Self.isMacCatalyst && layout == .tabs && showCompactLyrics && !localShowPlayer
             ZStack {
                 if layout == .tabs {
                     ThemeBackdropView()
@@ -50,16 +62,27 @@ struct RootView: View {
                     case .sidebar:
                         SidebarRootView {
                             withAnimation(MusicoMotion.playerPresentation(reduceMotion: reduceMotion)) {
+                                showCompactLyrics = false
                                 localShowPlayer = true
                                 navigation.showPlayer = true
                             }
                         }
                     }
                 }
-                .opacity(layout == .sidebar && localShowPlayer ? 0 : 1)
-                .allowsHitTesting(!(layout == .sidebar && localShowPlayer))
-                .accessibilityHidden(layout == .sidebar && localShowPlayer)
-                if layout == .sidebar && localShowPlayer {
+                .opacity(inWindowPlayer && localShowPlayer ? 0 : 1)
+                .allowsHitTesting(!(inWindowPlayer && localShowPlayer) && !showingCompactLyricsOverlay)
+                .accessibilityHidden((inWindowPlayer && localShowPlayer) || showingCompactLyricsOverlay)
+                if Self.isMacCatalyst && showingCompactLyricsOverlay {
+                    compactLyricsOverlay {
+                        withAnimation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion)) {
+                            showCompactLyrics = false
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(.opacity.combined(with: .scale(scale: reduceMotion ? 1.0 : 0.985)))
+                    .zIndex(1)
+                }
+                if inWindowPlayer && localShowPlayer {
                     fullPlayerView {
                         withAnimation(MusicoMotion.playerPresentation(reduceMotion: reduceMotion)) {
                             localShowPlayer = false
@@ -75,7 +98,7 @@ struct RootView: View {
                     .transition(MusicoMotion.overlayBottomTransition(reduceMotion: reduceMotion))
                     .zIndex(1)
                 }
-                if !(layout == .sidebar && localShowPlayer) {
+                if !(inWindowPlayer && localShowPlayer) {
                     let toastPadding: CGFloat = layout == .sidebar
                         ? 96
                         : (player.currentTrack == nil ? 64 : 124)
@@ -98,10 +121,17 @@ struct RootView: View {
                         .zIndex(5)
                 }
             }
-            .animation(MusicoMotion.playerPresentation(reduceMotion: reduceMotion), value: localShowPlayer && layout == .sidebar)
+            .animation(MusicoMotion.playerPresentation(reduceMotion: reduceMotion), value: localShowPlayer && inWindowPlayer)
+            .animation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion), value: showCompactLyrics)
             .animation(MusicoMotion.panelToggle(reduceMotion: reduceMotion), value: navigation.showCommandPalette)
-            // The full player is a sheet over the tabs and an in-window overlay over the sidebar layout.
-            .sheet(isPresented: playerShown(when: layout == .tabs)) {
+            .onChange(of: layout) { _, newLayout in
+                if newLayout == .sidebar && showCompactLyrics {
+                    showCompactLyrics = false
+                    navigation.sidePanel = .lyrics
+                }
+            }
+            // The full player is a sheet over the tabs on iOS/iPadOS and an in-window overlay on macOS / wide windows.
+            .sheet(isPresented: playerShown(when: !inWindowPlayer)) {
                 fullPlayerView()
                     .presentationDragIndicator(.visible)
             }
@@ -125,6 +155,9 @@ struct RootView: View {
             }
         }
         .onChange(of: navigation.showPlayer) { _, newValue in
+            if newValue {
+                showCompactLyrics = false
+            }
             localShowPlayer = newValue
         }
         .modifier(NewPlaylistAlert())
@@ -217,12 +250,59 @@ struct RootView: View {
             .applyTheme(themeManager)
     }
 
+    private func compactLyricsOverlay(onDone: @escaping () -> Void) -> some View {
+        LyricsView(isOverlay: true, onDone: onDone)
+            .environment(player)
+            .environment(library)
+            .environment(queues)
+            .environment(history)
+            .environment(\.appNavigation, navigation)
+            .environment(\.downloadManager, downloadManager)
+            .environment(\.extensionStore, extensionStore)
+            .environment(\.lyricsStore, lyricsStore)
+            .environment(\.languageManager, languageManager)
+            .environment(\.locale, languageManager.effectiveLocale)
+            .applyTheme(themeManager)
+    }
+
     private func miniPlayer(isGlassAccessory: Bool) -> some View {
         let open = {
-            localShowPlayer = true
-            navigation.showPlayer = true
+            if Self.isMacCatalyst {
+                withAnimation(MusicoMotion.playerPresentation(reduceMotion: reduceMotion)) {
+                    showCompactLyrics = false
+                    localShowPlayer = true
+                    navigation.showPlayer = true
+                }
+            } else {
+                localShowPlayer = true
+                navigation.showPlayer = true
+            }
         }
-        return MiniPlayerView(isGlassAccessory: isGlassAccessory, onOpen: open)
+        let toggleLyrics = {
+            withAnimation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion)) {
+                showCompactLyrics.toggle()
+            }
+        }
+        let toggleQueue = {
+            withAnimation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion)) {
+                showCompactLyrics = false
+                if navigation.selectedTab != .queues {
+                    previousNonQueueTab = navigation.selectedTab
+                    navigation.selectedTab = .queues
+                } else if let prev = previousNonQueueTab {
+                    navigation.selectedTab = prev
+                    previousNonQueueTab = nil
+                }
+            }
+        }
+        return MiniPlayerView(
+            isGlassAccessory: isGlassAccessory,
+            isLyricsActive: showCompactLyrics,
+            onLyrics: toggleLyrics,
+            isQueueActive: !showCompactLyrics && navigation.selectedTab == .queues,
+            onQueue: toggleQueue,
+            onOpen: open
+        )
     }
 
     private func tab(_ title: String, _ icon: String, tag: AppTab, path: Binding<NavigationPath>? = nil, @ViewBuilder content: () -> some View) -> some View {

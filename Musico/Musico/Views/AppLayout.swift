@@ -10,6 +10,12 @@ enum AppLayout: Equatable {
     static func resolve(width: CGFloat, compactWidth: Bool, phone: Bool) -> AppLayout {
         !phone && !compactWidth && width >= minimumSidebarWidth ? .sidebar : .tabs
     }
+
+    /// On macOS Catalyst the dedicated player always fills the window (single- or two-column)
+    /// instead of falling back to a small floating modal sheet at narrow widths.
+    static func usesInWindowPlayer(for layout: AppLayout, isMacCatalyst: Bool) -> Bool {
+        isMacCatalyst || layout == .sidebar
+    }
 }
 
 /// What the right-hand panel of the sidebar layout shows.

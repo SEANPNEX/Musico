@@ -81,16 +81,16 @@
             </Grid>
         </Border>
 
-        <!-- Two-column layout: Left = Artwork & Transport, Right = Win10 Pivot (Lyrics | Queue) -->
-        <Grid Grid.Row="1">
+        <!-- Responsive 2-column (Status 3) or 1-column + overlay (Status 2) layout -->
+        <Grid x:Name="ContentGrid" Grid.Row="1">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="1" />
-                <ColumnDefinition Width="*" />
+                <ColumnDefinition x:Name="LeftColDef" Width="*" />
+                <ColumnDefinition x:Name="DividerColDef" Width="1" />
+                <ColumnDefinition x:Name="RightColDef" Width="*" />
             </Grid.ColumnDefinitions>
 
             <!-- Left Column -->
-            <Grid Grid.Column="0" MaxWidth="520" Margin="32,24">
+            <Grid x:Name="LeftColumnGrid" Grid.Column="0" MaxWidth="520" Margin="32,20">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="*" />
                     <RowDefinition Height="Auto" />
@@ -280,11 +280,31 @@
                            HorizontalAlignment="Center"
                            Margin="0,0,0,14" />
 
-                <!-- Bottom Utility Buttons (EQ, Sleep Timer) -->
-                <StackPanel Grid.Row="5" Orientation="Horizontal" HorizontalAlignment="Center">
+                <!-- Bottom Utility Buttons (Queue/Lyrics in narrow Status 2, plus EQ, Sleep Timer) -->
+                <WrapPanel Grid.Row="5" Orientation="Horizontal" HorizontalAlignment="Center">
+                    <Button x:Name="CompactQueueButton"
+                            Style="{StaticResource Win10ButtonStyle}"
+                            Margin="4,2"
+                            Visibility="Collapsed"
+                            Click="CompactQueue_Click">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xE90B;" FontFamily="{StaticResource Win10GlyphFont}" FontSize="14" VerticalAlignment="Center" Margin="0,0,8,0" />
+                            <TextBlock Text="{DynamicResource Str_FullPlayer_QueueTab}" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="CompactLyricsButton"
+                            Style="{StaticResource Win10ButtonStyle}"
+                            Margin="4,2"
+                            Visibility="Collapsed"
+                            Click="CompactLyrics_Click">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xE90A;" FontFamily="{StaticResource Win10GlyphFont}" FontSize="14" VerticalAlignment="Center" Margin="0,0,8,0" />
+                            <TextBlock Text="{DynamicResource Str_Lyrics_Title}" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
                     <Button x:Name="EqButton"
                             Style="{StaticResource Win10ButtonStyle}"
-                            Margin="0,0,10,0"
+                            Margin="4,2"
                             Click="Eq_Click">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="&#xE9E9;" FontFamily="{StaticResource Win10GlyphFont}" FontSize="14" VerticalAlignment="Center" Margin="0,0,8,0" />
@@ -293,20 +313,21 @@
                     </Button>
                     <Button x:Name="SleepButton"
                             Style="{StaticResource Win10ButtonStyle}"
+                            Margin="4,2"
                             Click="Sleep_Click">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="&#xE708;" FontFamily="{StaticResource Win10GlyphFont}" FontSize="14" VerticalAlignment="Center" Margin="0,0,8,0" />
                             <TextBlock Text="{DynamicResource Str_SleepTimer_Title}" VerticalAlignment="Center" />
                         </StackPanel>
                     </Button>
-                </StackPanel>
+                </WrapPanel>
             </Grid>
 
             <!-- Vertical Divider -->
-            <Border Grid.Column="1" Background="{DynamicResource DividerBrush}" />
+            <Border x:Name="VerticalDivider" Grid.Column="1" Background="{DynamicResource DividerBrush}" />
 
-            <!-- Right Column: Windows 10 Pivot (Lyrics | Queue) -->
-            <Grid Grid.Column="2">
+            <!-- Right Column / Compact Translucent Overlay: Windows 10 Pivot (Lyrics | Queue) -->
+            <Grid x:Name="RightColumnGrid" Grid.Column="2">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
@@ -316,20 +337,34 @@
                         BorderBrush="{DynamicResource DividerBrush}"
                         BorderThickness="0,0,0,1"
                         Padding="20,8,20,0">
-                    <StackPanel Orientation="Horizontal">
-                        <RadioButton x:Name="LyricsPivotTab"
-                                     Style="{StaticResource Win10PivotTabStyle}"
-                                     Content="{DynamicResource Str_Lyrics_Title}"
-                                     GroupName="FullPlayerPivot"
-                                     IsChecked="True"
-                                     Checked="PivotTab_Checked" />
-                        <RadioButton x:Name="QueuePivotTab"
-                                     Style="{StaticResource Win10PivotTabStyle}"
-                                     Content="{DynamicResource Str_FullPlayer_QueueTab}"
-                                     GroupName="FullPlayerPivot"
-                                     Margin="16,0,0,0"
-                                     Checked="PivotTab_Checked" />
-                    </StackPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Orientation="Horizontal">
+                            <RadioButton x:Name="LyricsPivotTab"
+                                         Style="{StaticResource Win10PivotTabStyle}"
+                                         Content="{DynamicResource Str_Lyrics_Title}"
+                                         GroupName="FullPlayerPivot"
+                                         IsChecked="True"
+                                         Checked="PivotTab_Checked" />
+                            <RadioButton x:Name="QueuePivotTab"
+                                         Style="{StaticResource Win10PivotTabStyle}"
+                                         Content="{DynamicResource Str_FullPlayer_QueueTab}"
+                                         GroupName="FullPlayerPivot"
+                                         Margin="16,0,0,0"
+                                         Checked="PivotTab_Checked" />
+                        </StackPanel>
+                        <Button x:Name="CompactPaneCloseButton"
+                                Grid.Column="1"
+                                Style="{StaticResource Win10FlatButtonStyle}"
+                                Content="{DynamicResource Str_Common_Done}"
+                                Margin="8,0,0,4"
+                                VerticalAlignment="Center"
+                                Visibility="Collapsed"
+                                Click="CompactPaneClose_Click" />
+                    </Grid>
                 </Border>
 
                 <Grid Grid.Row="1">

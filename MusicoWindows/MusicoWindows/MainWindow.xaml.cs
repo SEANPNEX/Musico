@@ -32,6 +32,8 @@ public partial class MainWindow : Window
 
     private MiniPlayerWindow? _miniPlayer;
     private bool _navExpanded = true;
+    private bool _userNavExpanded = true;
+    private bool? _narrowNavOverride;
     private SidePanelKind? _sidePanel;
     private string _activeRoute = "queues";
     private Guid? _activePlaylistId;
@@ -109,6 +111,7 @@ public partial class MainWindow : Window
         LocalizationManager.LanguageChanged += OnLanguageChanged;
         SourceInitialized += (_, _) => ThemeManager.ApplyBackdrop(this);
         Loaded += OnMainWindowLoaded;
+        SizeChanged += (_, _) => ApplyResponsiveShellLayout(ActualWidth, animate: false);
         StateChanged += (_, _) => UpdateMaximizedState();
         Closing += OnMainWindowClosing;
         Closed += (_, _) =>
@@ -580,19 +583,34 @@ public partial class MainWindow : Window
 
     private void ToggleSidePanel(SidePanelKind kind)
     {
+        ShellLayoutState shellState = ResponsiveLayout.ResolveShell(ActualWidth, _userNavExpanded);
         if (_sidePanel == kind)
         {
             _sidePanel = null;
-            double currentWidth = SidePanelColumn.Width.Value;
-            Win10Animations.AnimatePanelWidth(SidePanelColumn, currentWidth, 0, 180, () =>
+            if (shellState.OverlaySidePanel || SidePanelColumn.Width.Value <= 0)
             {
-                if (_sidePanel is null)
+                SidePanelColumn.BeginAnimation(ColumnDefinition.WidthProperty, null);
+                SidePanelColumn.Width = new GridLength(0);
+                SidePanelBorder.Visibility = Visibility.Collapsed;
+                SideLyricsPanel.Visibility = Visibility.Collapsed;
+                SideQueuesView.Visibility = Visibility.Collapsed;
+                Grid.SetColumn(SidePanelBorder, 2);
+                Grid.SetColumnSpan(SidePanelBorder, 1);
+                Panel.SetZIndex(SidePanelBorder, 0);
+            }
+            else
+            {
+                double currentWidth = SidePanelColumn.Width.Value;
+                Win10Animations.AnimatePanelWidth(SidePanelColumn, currentWidth, 0, 180, () =>
                 {
-                    SidePanelBorder.Visibility = Visibility.Collapsed;
-                    SideLyricsPanel.Visibility = Visibility.Collapsed;
-                    SideQueuesView.Visibility = Visibility.Collapsed;
-                }
-            });
+                    if (_sidePanel is null)
+                    {
+                        SidePanelBorder.Visibility = Visibility.Collapsed;
+                        SideLyricsPanel.Visibility = Visibility.Collapsed;
+                        SideQueuesView.Visibility = Visibility.Collapsed;
+                    }
+                });
+            }
         }
         else
         {
@@ -602,14 +620,35 @@ public partial class MainWindow : Window
             SideLyricsPanel.Visibility = kind == SidePanelKind.Lyrics ? Visibility.Visible : Visibility.Collapsed;
             SideQueuesView.Visibility = kind == SidePanelKind.Queue ? Visibility.Visible : Visibility.Collapsed;
 
-            if (wasClosed)
+            if (shellState.OverlaySidePanel)
             {
-                Win10Animations.AnimatePanelWidth(SidePanelColumn, SidePanelColumn.Width.Value, 340, 200);
-                Win10Animations.AnimatePanelIn(SidePanelBorder, 28);
+                SidePanelColumn.BeginAnimation(ColumnDefinition.WidthProperty, null);
+                SidePanelColumn.Width = new GridLength(0);
+                Grid.SetColumn(SidePanelBorder, 1);
+                Grid.SetColumnSpan(SidePanelBorder, 2);
+                SidePanelBorder.BorderThickness = new Thickness(0);
+                Panel.SetZIndex(SidePanelBorder, 4);
+                Win10Animations.AnimatePanelIn(
+                    wasClosed ? SidePanelBorder : (kind == SidePanelKind.Lyrics ? SideLyricsPanel : SideQueuesView),
+                    wasClosed ? 28 : 16);
             }
             else
             {
-                Win10Animations.AnimatePanelIn(kind == SidePanelKind.Lyrics ? SideLyricsPanel : SideQueuesView, 16);
+                Grid.SetColumn(SidePanelBorder, 2);
+                Grid.SetColumnSpan(SidePanelBorder, 1);
+                SidePanelBorder.BorderThickness = new Thickness(1, 0, 0, 0);
+                Panel.SetZIndex(SidePanelBorder, 0);
+                if (wasClosed)
+                {
+                    Win10Animations.AnimatePanelWidth(SidePanelColumn, SidePanelColumn.Width.Value, shellState.SidePanelWidth, 200);
+                    Win10Animations.AnimatePanelIn(SidePanelBorder, 28);
+                }
+                else
+                {
+                    SidePanelColumn.BeginAnimation(ColumnDefinition.WidthProperty, null);
+                    SidePanelColumn.Width = new GridLength(shellState.SidePanelWidth);
+                    Win10Animations.AnimatePanelIn(kind == SidePanelKind.Lyrics ? SideLyricsPanel : SideQueuesView, 16);
+                }
             }
 
             if (kind == SidePanelKind.Lyrics)
@@ -698,13 +737,84 @@ public partial class MainWindow : Window
 
     private void Hamburger_Click(object sender, RoutedEventArgs e)
     {
-        _navExpanded = !_navExpanded;
-        double fromW = NavPaneColumn.Width.Value;
-        double toW = _navExpanded ? 240 : 48;
-        Win10Animations.AnimatePanelWidth(NavPaneColumn, fromW, toW, 200);
+        double width = ActualWidth > 0 ? ActualWidth : Width;
+        if (width < ResponsiveLayout.NavAutoCollapseMaxWidth)
+        {
+            bool target = !_navExpanded;
+            _narrowNavOverride = target;
+            ApplyNavState(target, animate: true);
+        }
+        else
+        {
+            _narrowNavOverride = null;
+            _userNavExpanded = !_userNavExpanded;
+            ApplyNavState(_userNavExpanded, animate: true);
+        }
+    }
 
-        SetNavLabelsVisibility(_navExpanded ? Visibility.Visible : Visibility.Collapsed);
-        RefreshDownloadsFooter();
+    private void ApplyNavState(bool expanded, bool animate)
+    {
+        double toW = expanded ? 240 : 48;
+        if (_navExpanded != expanded)
+        {
+            _navExpanded = expanded;
+            if (animate)
+            {
+                Win10Animations.AnimatePanelWidth(NavPaneColumn, NavPaneColumn.Width.Value, toW, 200);
+            }
+            else
+            {
+                NavPaneColumn.BeginAnimation(ColumnDefinition.WidthProperty, null);
+                NavPaneColumn.Width = new GridLength(toW);
+            }
+            SetNavLabelsVisibility(expanded ? Visibility.Visible : Visibility.Collapsed);
+            RefreshDownloadsFooter();
+        }
+        else if (!animate && Math.Abs(NavPaneColumn.Width.Value - toW) > 0.5)
+        {
+            NavPaneColumn.BeginAnimation(ColumnDefinition.WidthProperty, null);
+            NavPaneColumn.Width = new GridLength(toW);
+        }
+    }
+
+    private void ApplyResponsiveShellLayout(double width, bool animate)
+    {
+        if (width <= 0) return;
+        ShellLayoutState shellState = ResponsiveLayout.ResolveShell(width, _userNavExpanded);
+
+        bool targetNavExpanded;
+        if (width >= ResponsiveLayout.NavAutoCollapseMaxWidth)
+        {
+            _narrowNavOverride = null;
+            targetNavExpanded = shellState.EffectiveNavExpanded;
+        }
+        else
+        {
+            targetNavExpanded = _narrowNavOverride ?? false;
+        }
+        ApplyNavState(targetNavExpanded, animate: animate);
+
+        if (_sidePanel is not null)
+        {
+            if (shellState.OverlaySidePanel)
+            {
+                SidePanelColumn.BeginAnimation(ColumnDefinition.WidthProperty, null);
+                SidePanelColumn.Width = new GridLength(0);
+                Grid.SetColumn(SidePanelBorder, 1);
+                Grid.SetColumnSpan(SidePanelBorder, 2);
+                SidePanelBorder.BorderThickness = new Thickness(0);
+                Panel.SetZIndex(SidePanelBorder, 4);
+            }
+            else
+            {
+                Grid.SetColumn(SidePanelBorder, 2);
+                Grid.SetColumnSpan(SidePanelBorder, 1);
+                SidePanelBorder.BorderThickness = new Thickness(1, 0, 0, 0);
+                Panel.SetZIndex(SidePanelBorder, 0);
+                SidePanelColumn.BeginAnimation(ColumnDefinition.WidthProperty, null);
+                SidePanelColumn.Width = new GridLength(shellState.SidePanelWidth);
+            }
+        }
     }
 
     private void SetNavLabelsVisibility(Visibility labelVis)
@@ -814,7 +924,13 @@ public partial class MainWindow : Window
             if (CloudLyricsOverlay.IsOpen) { CloudLyricsOverlay.Close(); e.Handled = true; return; }
             if (EqDialog.IsOpen) { EqDialog.Close(); e.Handled = true; return; }
             if (SleepDialog.IsOpen) { SleepDialog.Close(); e.Handled = true; return; }
-            if (FullPlayer.IsOpen) { FullPlayer.Close(); e.Handled = true; return; }
+            if (FullPlayer.HandleEscape()) { e.Handled = true; return; }
+            if (_sidePanel is { } openPanel && ResponsiveLayout.ResolveShell(ActualWidth, _userNavExpanded).OverlaySidePanel)
+            {
+                ToggleSidePanel(openPanel);
+                e.Handled = true;
+                return;
+            }
             if (ContentHost.Content is ExtensionsView ev && ev.HandleEscape()) { e.Handled = true; return; }
         }
 
@@ -1103,9 +1219,11 @@ public partial class MainWindow : Window
             }
         }
 
-        if (!state.NavExpanded)
+        _userNavExpanded = state.NavExpanded;
+        if (!_userNavExpanded)
         {
             _navExpanded = false;
+            NavPaneColumn.BeginAnimation(ColumnDefinition.WidthProperty, null);
             NavPaneColumn.Width = new GridLength(48);
             SetNavLabelsVisibility(Visibility.Collapsed);
             RefreshDownloadsFooter();
@@ -1121,15 +1239,35 @@ public partial class MainWindow : Window
         {
             SetSidePanelImmediate(SidePanelKind.Queue);
         }
+
+        double initialWidth = ActualWidth > 0 ? ActualWidth : Width;
+        ApplyResponsiveShellLayout(initialWidth, animate: false);
     }
 
     private void SetSidePanelImmediate(SidePanelKind kind)
     {
+        ShellLayoutState shellState = ResponsiveLayout.ResolveShell(ActualWidth > 0 ? ActualWidth : Width, _userNavExpanded);
         _sidePanel = kind;
         SidePanelBorder.Visibility = Visibility.Visible;
         SideLyricsPanel.Visibility = kind == SidePanelKind.Lyrics ? Visibility.Visible : Visibility.Collapsed;
         SideQueuesView.Visibility = kind == SidePanelKind.Queue ? Visibility.Visible : Visibility.Collapsed;
-        SidePanelColumn.Width = new GridLength(340);
+        SidePanelColumn.BeginAnimation(ColumnDefinition.WidthProperty, null);
+        if (shellState.OverlaySidePanel)
+        {
+            SidePanelColumn.Width = new GridLength(0);
+            Grid.SetColumn(SidePanelBorder, 1);
+            Grid.SetColumnSpan(SidePanelBorder, 2);
+            SidePanelBorder.BorderThickness = new Thickness(0);
+            Panel.SetZIndex(SidePanelBorder, 4);
+        }
+        else
+        {
+            Grid.SetColumn(SidePanelBorder, 2);
+            Grid.SetColumnSpan(SidePanelBorder, 1);
+            SidePanelBorder.BorderThickness = new Thickness(1, 0, 0, 0);
+            Panel.SetZIndex(SidePanelBorder, 0);
+            SidePanelColumn.Width = new GridLength(shellState.SidePanelWidth);
+        }
 
         if (kind == SidePanelKind.Lyrics)
         {
@@ -1162,7 +1300,7 @@ public partial class MainWindow : Window
             Left = normalBounds.Left,
             Top = normalBounds.Top,
             IsMaximized = maximized,
-            NavExpanded = _navExpanded,
+            NavExpanded = _userNavExpanded,
             SidePanel = _sidePanel switch
             {
                 SidePanelKind.Lyrics => "lyrics",
