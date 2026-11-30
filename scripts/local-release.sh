@@ -205,6 +205,7 @@ detect_android_home() {
 verify_signed_apk_fingerprint() {
   local apk_path="$1"
   local jdk_home="$2"
+  local sdk_dir="${ANDROID_SDK_DIR:-}"
   local keytool_bin="${jdk_home}/bin/keytool"
   if [[ ! -x "$keytool_bin" ]]; then
     keytool_bin="$(command -v keytool || true)"
@@ -213,9 +214,23 @@ verify_signed_apk_fingerprint() {
     echo "keytool not found; cannot verify APK signing certificate." >&2
     return 1
   fi
+
+  local apksigner_bin=""
+  if [[ -n "$sdk_dir" && -d "$sdk_dir/build-tools" ]]; then
+    apksigner_bin="$(ls -1 "$sdk_dir/build-tools/"*/apksigner 2>/dev/null | sort -V | tail -n1 || true)"
+  fi
+  if [[ -z "$apksigner_bin" ]]; then
+    apksigner_bin="$(command -v apksigner || true)"
+  fi
+
   local apk_sha keystore_sha
-  apk_sha="$("$keytool_bin" -printcert -jarfile "$apk_path" | grep -m1 'SHA256:' | sed 's/.*SHA256:[[:space:]]*//;s/[[:space:]]*$//')"
-  keystore_sha="$("$keytool_bin" -list -keystore "$ANDROID_KEYSTORE_PATH" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" | grep -m1 'SHA-256' | sed 's/.*):[[:space:]]*//;s/[[:space:]]*$//')"
+  if [[ -n "$apksigner_bin" && -x "$apksigner_bin" ]]; then
+    apk_sha="$(JAVA_HOME="$jdk_home" PATH="${jdk_home}/bin:${PATH}" "$apksigner_bin" verify --print-certs "$apk_path" | grep -m1 'SHA-256 digest:' | sed 's/.*SHA-256 digest:[[:space:]]*//;s/[[:space:]]*$//' | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+  else
+    apk_sha="$("$keytool_bin" -printcert -jarfile "$apk_path" | grep -m1 'SHA256:' | sed 's/.*SHA256:[[:space:]]*//;s/[[:space:]]*$//' | tr -d ':' | tr '[:upper:]' '[:lower:]' || true)"
+  fi
+  keystore_sha="$("$keytool_bin" -list -keystore "$ANDROID_KEYSTORE_PATH" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" | grep -m1 'SHA-256' | sed 's/.*):[[:space:]]*//;s/[[:space:]]*$//' | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+
   if [[ -z "$apk_sha" || -z "$keystore_sha" || "$apk_sha" != "$keystore_sha" ]]; then
     echo "Android release APK signing certificate mismatch (apk='$apk_sha', expected='$keystore_sha')." >&2
     return 1
