@@ -529,6 +529,12 @@ public sealed class CloudAudioCache
         }
 
         var streamInfo = await resolver(ct).ConfigureAwait(false);
+        var candidateUrls = BuildCandidateUrls(streamInfo);
+        if (candidateUrls.Count == 0)
+        {
+            throw new InvalidOperationException("Resolved cloud audio stream had no URLs.");
+        }
+
         string ext = string.IsNullOrWhiteSpace(streamInfo.Extension)
             ? ".m4a"
             : streamInfo.Extension.StartsWith('.') ? streamInfo.Extension : "." + streamInfo.Extension;
@@ -539,44 +545,82 @@ public sealed class CloudAudioCache
 
         using var http = CloudHttpHelper.CreateClient(proxyUrl, _handler, TimeSpan.FromMinutes(3));
 
-        try
+        Exception? lastError = null;
+        for (int idx = 0; idx < candidateUrls.Count; idx++)
         {
-            if (streamInfo.ContentLength is long totalBytes && totalBytes > ParallelChunkThresholdBytes)
+            ct.ThrowIfCancellationRequested();
+            var candidateStream = streamInfo with { Url = candidateUrls[idx] };
+            try
             {
-                await DownloadChunkedAsync(http, streamInfo, totalBytes, tempPath, onProgress, ct).ConfigureAwait(false);
-            }
-            else
-            {
-                await DownloadSingleAsync(http, streamInfo, tempPath, onProgress, ct).ConfigureAwait(false);
-            }
+                if (candidateStream.ContentLength is long totalBytes && totalBytes > ParallelChunkThresholdBytes)
+                {
+                    await DownloadChunkedAsync(http, candidateStream, totalBytes, tempPath, onProgress, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    await DownloadSingleAsync(http, candidateStream, tempPath, onProgress, ct).ConfigureAwait(false);
+                }
 
-            var fi = new FileInfo(tempPath);
-            if (!fi.Exists || fi.Length == 0)
-            {
-                throw new InvalidOperationException("Downloaded cloud audio stream was empty.");
-            }
+                var fi = new FileInfo(tempPath);
+                if (!fi.Exists || fi.Length == 0)
+                {
+                    throw new InvalidOperationException("Downloaded cloud audio stream was empty.");
+                }
 
-            // Reconcile the cached file extension with the actual magic-byte container signature
-            // so mis-typed or generic remote downloads save with their true container extension.
-            string? sniffedExt = AudioHeaderParser.SniffExtensionFromFile(tempPath);
-            if (!string.IsNullOrEmpty(sniffedExt) &&
-                !string.Equals(sniffedExt, ext, StringComparison.OrdinalIgnoreCase))
-            {
-                ext = sniffedExt;
-                targetPath = Path.Combine(DirectoryPath, $"{BuildCacheFileStem(trackId, quality)}{ext}");
-            }
+                // Reconcile the cached file extension with the actual magic-byte container signature
+                // so mis-typed or generic remote downloads save with their true container extension.
+                string? sniffedExt = AudioHeaderParser.SniffExtensionFromFile(tempPath);
+                if (!string.IsNullOrEmpty(sniffedExt) &&
+                    !string.Equals(sniffedExt, ext, StringComparison.OrdinalIgnoreCase))
+                {
+                    ext = sniffedExt;
+                    targetPath = Path.Combine(DirectoryPath, $"{BuildCacheFileStem(trackId, quality)}{ext}");
+                }
 
-            File.Move(tempPath, targetPath, overwrite: true);
-            File.SetLastAccessTimeUtc(targetPath, DateTime.UtcNow);
-            EvictStaleQualityVariants(trackId, keepPath: targetPath);
-            EvictIfNeeded(protectedPath: targetPath);
-            return targetPath;
+                File.Move(tempPath, targetPath, overwrite: true);
+                File.SetLastAccessTimeUtc(targetPath, DateTime.UtcNow);
+                EvictStaleQualityVariants(trackId, keepPath: targetPath);
+                EvictIfNeeded(protectedPath: targetPath);
+                return targetPath;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { /* best effort */ }
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { /* best effort */ }
+                if (idx + 1 >= candidateUrls.Count)
+                {
+                    throw;
+                }
+            }
         }
-        catch
+
+        throw lastError ?? new InvalidOperationException("Failed to download cloud audio stream.");
+    }
+
+    private static List<string> BuildCandidateUrls(CloudAudioStream streamInfo)
+    {
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(streamInfo.Url) && seen.Add(streamInfo.Url))
         {
-            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { /* best effort */ }
-            throw;
+            result.Add(streamInfo.Url);
         }
+        if (streamInfo.FallbackUrls is not null)
+        {
+            foreach (string raw in streamInfo.FallbackUrls)
+            {
+                if (!string.IsNullOrWhiteSpace(raw) && seen.Add(raw))
+                {
+                    result.Add(raw);
+                }
+            }
+        }
+        return result;
     }
 
     private static async Task DownloadSingleAsync(
@@ -683,16 +727,22 @@ public sealed class CloudAudioCache
         Action<CloudDownloadProgress> onProgress,
         CancellationToken ct)
     {
+        string? alternateUrl = streamInfo.FallbackUrls?
+            .FirstOrDefault(u => !string.IsNullOrWhiteSpace(u) && !string.Equals(u, streamInfo.Url, StringComparison.Ordinal));
+
         for (int attempt = 0; ; attempt++)
         {
             ct.ThrowIfCancellationRequested();
             long attemptBytes = 0;
+            CloudAudioStream effectiveStream = (attempt > 0 && alternateUrl is not null)
+                ? streamInfo with { Url = alternateUrl }
+                : streamInfo;
             try
             {
                 await DownloadChunkOnceAsync(
                     http,
                     handle,
-                    streamInfo,
+                    effectiveStream,
                     start,
                     end,
                     read =>

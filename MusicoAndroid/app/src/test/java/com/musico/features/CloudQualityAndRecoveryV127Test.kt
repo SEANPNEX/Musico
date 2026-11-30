@@ -781,4 +781,118 @@ class CloudQualityAndRecoveryV127Test {
         assertEquals("standard", manifest.streamQualityId)
         assertEquals("highest", manifest.downloadQualityId)
     }
+
+    @Test
+    fun playerControllerFailsOverAcrossFallbackUrlsBeforeForceRefreshResolve() = runBlocking {
+        val stateDir = tempFolder.newFolder("player_fb_state")
+        val docsDir = tempFolder.newFolder("player_fb_docs")
+        val registry = CloudProviderRegistry()
+        var resolveCalls = 0
+        val provider = object : CloudSourceProvider {
+            override val providerId: String = "ext.com.player.fb"
+            override val rootKind: RootKind = RootKind.CLOUD_EXTENSION
+            override val cloudSourceSlug: String = providerId
+            override val displayName: String = "PlayerFB"
+            override val badgeLabel: String = "FB"
+            override val isBuiltin: Boolean = false
+            override val supportsTree: Boolean = false
+            override val supportsCookie: Boolean = false
+            override val usesFlatCloudListing: Boolean = true
+            override fun canHandle(rawInput: String): CloudUrlMatch? = CloudUrlMatch(rawInput, "fbmix1")
+            override suspend fun fetchCollection(sourceUrl: String, cookie: String?): CloudPlaylistResult =
+                CloudPlaylistResult(
+                    source = providerId,
+                    remoteId = "fbmix1",
+                    title = "FB Mix",
+                    tracks = listOf(CloudTrackMetadata("rt1", "Song 1", "Artist", "FB Mix", 240.0)),
+                )
+
+            override suspend fun resolveStream(
+                remoteTrackId: String,
+                relativePath: String?,
+                cookie: String?,
+                forceRefresh: Boolean,
+                quality: String?,
+                purpose: CloudStreamPurpose,
+            ): ResolvedStream {
+                resolveCalls += 1
+                return if (resolveCalls == 1) {
+                    ResolvedStream(
+                        url = "https://pcdn-1.bilivideo.cn/primary.m4s",
+                        fallbackUrls = listOf(
+                            "https://upos-1.bilivideo.com/fb1.m4s",
+                            "https://upos-2.bilivideo.com/fb2.m4s",
+                        ),
+                        mimeType = "audio/mp4",
+                        expiresAtEpochMs = System.currentTimeMillis() + 60_000L,
+                    )
+                } else {
+                    ResolvedStream(
+                        url = "https://upos-3.bilivideo.com/refreshed.m4s",
+                        fallbackUrls = emptyList(),
+                        mimeType = "audio/mp4",
+                        expiresAtEpochMs = System.currentTimeMillis() + 60_000L,
+                    )
+                }
+            }
+        }
+        registry.registerExtensionProvider(provider)
+
+        val libraryStore = LibraryStore(
+            directory = stateDir,
+            appFolderDir = docsDir,
+            reader = stubReader(),
+            artwork = ArtworkCache(File(stateDir, "art")),
+            providerRegistry = registry,
+        )
+        assertTrue(libraryStore.addCloudRoot("https://fb.test/mix1").isSuccess)
+        val root = libraryStore.state.value.roots.first { it.kind.isCloud }
+        val track = libraryStore.tracksUnder(root.id, "").single()
+
+        val queueStore = QueueStore(stateDir)
+        val historyStore = PlayHistoryStore(stateDir)
+        val engine = FakePlayerEngine()
+        val controller = PlayerController(
+            context = null,
+            library = libraryStore,
+            queues = queueStore,
+            history = historyStore,
+            engine = engine,
+            settingsFile = File(stateDir, "settings.json"),
+            cloudResolver = CloudStreamResolver(registry),
+        )
+
+        try {
+            suspend fun awaitLoaded() {
+                val deadline = System.currentTimeMillis() + 5_000L
+                while (controller.state.value.isLoadingCloud && System.currentTimeMillis() < deadline) {
+                    kotlinx.coroutines.delay(10)
+                }
+                assertFalse(controller.state.value.isLoadingCloud)
+            }
+
+            controller.play(listOf(track.id), startAt = 0)
+            awaitLoaded()
+            assertEquals(1, resolveCalls)
+            assertEquals(listOf("https://pcdn-1.bilivideo.cn/primary.m4s"), engine.loadedStreamUrls)
+
+            // 1st playback error advances to fallbackUrls[0] without re-resolving.
+            engine.onPlaybackError?.invoke("HTTP 503")
+            assertEquals(1, resolveCalls)
+            assertEquals("https://upos-1.bilivideo.com/fb1.m4s", engine.loadedStreamUrls.last())
+
+            // 2nd playback error advances to fallbackUrls[1] without re-resolving.
+            engine.onPlaybackError?.invoke("HTTP 503")
+            assertEquals(1, resolveCalls)
+            assertEquals("https://upos-2.bilivideo.com/fb2.m4s", engine.loadedStreamUrls.last())
+
+            // 3rd playback error exhausts fallbacks and triggers forceRefresh resolve once.
+            engine.onPlaybackError?.invoke("HTTP 503")
+            awaitLoaded()
+            assertEquals(2, resolveCalls)
+            assertEquals("https://upos-3.bilivideo.com/refreshed.m4s", engine.loadedStreamUrls.last())
+        } finally {
+            controller.shutdown()
+        }
+    }
 }

@@ -17,11 +17,14 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
 
     private let headers: [String: String]
     private let fileExtension: String
+    private let fallbackURLs: [URL]
     private let session: URLSession
+    private let ownsSession: Bool
 
     var onInitialChunkAvailable: (@Sendable (Data) -> Void)?
 
     private let lock = NSLock()
+    private var preferredCandidateIndex = 0
     private var knownTotalLength: Int64?
     private var chunkCache: [Int64: CachedChunk] = [:]
     private var cachedBytesCount = 0
@@ -30,15 +33,36 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     private var didEmitInitialChunk = false
     private var isCancelled = false
 
-    init(headers: [String: String], contentLength: Int64?, fileExtension: String) {
+    init(
+        headers: [String: String],
+        contentLength: Int64?,
+        fileExtension: String,
+        fallbackURLs: [URL] = [],
+        session: URLSession? = nil
+    ) {
         self.headers = headers
         self.knownTotalLength = (contentLength ?? 0) > 0 ? contentLength : nil
         self.fileExtension = fileExtension.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).lowercased()
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 60
-        config.timeoutIntervalForResource = 300
-        config.httpMaximumConnectionsPerHost = 4
-        self.session = URLSession(configuration: config)
+        var dedupedFallbacks: [URL] = []
+        var seen: Set<String> = []
+        for url in fallbackURLs {
+            let key = url.absoluteString
+            if !key.isEmpty && seen.insert(key).inserted {
+                dedupedFallbacks.append(url)
+            }
+        }
+        self.fallbackURLs = dedupedFallbacks
+        if let session {
+            self.session = session
+            self.ownsSession = false
+        } else {
+            let config = URLSessionConfiguration.default
+            config.timeoutIntervalForRequest = 60
+            config.timeoutIntervalForResource = 300
+            config.httpMaximumConnectionsPerHost = 4
+            self.session = URLSession(configuration: config)
+            self.ownsSession = true
+        }
         super.init()
     }
 
@@ -77,7 +101,9 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         for task in tasksToCancel {
             task.cancel()
         }
-        session.invalidateAndCancel()
+        if ownsSession {
+            session.invalidateAndCancel()
+        }
     }
 
     // MARK: - AVAssetResourceLoaderDelegate
@@ -248,7 +274,26 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         }
     }
 
-    private func fetchAndCacheChunk(
+    private func orderedCandidates(primary: URL) -> [(index: Int, url: URL)] {
+        var all: [URL] = []
+        var seen: Set<String> = []
+        for candidate in [primary] + fallbackURLs {
+            let key = candidate.absoluteString
+            if !key.isEmpty && seen.insert(key).inserted {
+                all.append(candidate)
+            }
+        }
+        guard !all.isEmpty else { return [] }
+        let preferred = lock.withLock { preferredCandidateIndex }
+        var indices = Array(all.indices)
+        if preferred > 0 && preferred < all.count {
+            indices.removeAll { $0 == preferred }
+            indices.insert(preferred, at: 0)
+        }
+        return indices.map { (index: $0, url: all[$0]) }
+    }
+
+    func fetchAndCacheChunk(
         chunkIndex: Int64,
         sourceURL: URL,
         infoRequest: AVAssetResourceLoadingContentInformationRequest?,
@@ -265,79 +310,105 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             chunkEnd = chunkStart + Self.chunkSize - 1
         }
 
-        var req = URLRequest(url: sourceURL)
-        for (key, value) in headers {
-            req.setValue(value, forHTTPHeaderField: key)
-        }
-        req.setValue("bytes=\(chunkStart)-\(chunkEnd)", forHTTPHeaderField: "Range")
-
-        let (asyncBytes, response): (URLSession.AsyncBytes, URLResponse)
-        do {
-            (asyncBytes, response) = try await session.bytes(for: req)
-        } catch {
-            if Task.isCancelled || (error as? URLError)?.code == .cancelled {
-                throw CancellationError()
-            }
-            throw error
-        }
-
-        guard let http = response as? HTTPURLResponse else {
-            throw CloudSourceError.networkError(L10n.trNonisolated("Invalid server response."))
-        }
-        let contentTypeHeader = http.value(forHTTPHeaderField: "Content-Type")
-        if let ct = contentTypeHeader?.lowercased(), ct.contains("text/html") {
+        let candidates = orderedCandidates(primary: sourceURL)
+        guard !candidates.isEmpty else {
             throw CloudSourceError.noPlayableStream
-        }
-        guard http.statusCode == 206 || (http.statusCode == 200 && chunkStart == 0) else {
-            if http.statusCode == 200 && chunkStart > 0 {
-                throw CloudSourceError.networkError("Server ignored Range header.")
-            }
-            throw CloudSourceError.networkError(L10n.trNonisolated("Stream returned HTTP %@.", String(http.statusCode)))
-        }
-
-        if let rangeTotal = Self.parseContentRangeTotal(http.value(forHTTPHeaderField: "Content-Range")) {
-            setKnownTotal(rangeTotal)
-        } else if http.statusCode == 200, http.expectedContentLength > 0 {
-            setKnownTotal(http.expectedContentLength)
-        }
-
-        if let infoRequest {
-            populateContentInfo(infoRequest, mimeType: contentTypeHeader, totalLength: getKnownTotal())
         }
 
         var fullChunk = Data()
-        var batch: [UInt8] = []
-        batch.reserveCapacity(Self.streamBatchBytes)
         var chunkOffset = 0
+        var didPopulateInfo = false
+        var lastError: Error?
 
-        do {
-            for try await byte in asyncBytes {
-                if Task.isCancelled { throw CancellationError() }
-                batch.append(byte)
-                if batch.count >= Self.streamBatchBytes {
+        for candidate in candidates {
+            try Task.checkCancellation()
+            let reqStart = chunkStart + Int64(chunkOffset)
+            if let currentTotal = getKnownTotal(), reqStart >= currentTotal {
+                break
+            }
+            let effectiveEnd: Int64
+            if let currentTotal = getKnownTotal() {
+                effectiveEnd = min(chunkStart + Self.chunkSize - 1, currentTotal - 1)
+            } else {
+                effectiveEnd = chunkEnd
+            }
+
+            var req = URLRequest(url: candidate.url)
+            for (key, value) in headers {
+                req.setValue(value, forHTTPHeaderField: key)
+            }
+            req.setValue("bytes=\(reqStart)-\(effectiveEnd)", forHTTPHeaderField: "Range")
+
+            var batch: [UInt8] = []
+            batch.reserveCapacity(Self.streamBatchBytes)
+            do {
+                let (asyncBytes, response) = try await session.bytes(for: req)
+                guard let http = response as? HTTPURLResponse else {
+                    throw CloudSourceError.networkError(L10n.trNonisolated("Invalid server response."))
+                }
+                let contentTypeHeader = http.value(forHTTPHeaderField: "Content-Type")
+                if let ct = contentTypeHeader?.lowercased(), ct.contains("text/html") {
+                    throw CloudSourceError.noPlayableStream
+                }
+                guard http.statusCode == 206 || (http.statusCode == 200 && reqStart == 0) else {
+                    if http.statusCode == 200 && reqStart > 0 {
+                        throw CloudSourceError.networkError("Server ignored Range header.")
+                    }
+                    throw CloudSourceError.networkError(L10n.trNonisolated("Stream returned HTTP %@.", String(http.statusCode)))
+                }
+
+                if let rangeTotal = Self.parseContentRangeTotal(http.value(forHTTPHeaderField: "Content-Range")) {
+                    setKnownTotal(rangeTotal)
+                } else if http.statusCode == 200, http.expectedContentLength > 0 {
+                    setKnownTotal(http.expectedContentLength)
+                }
+
+                if !didPopulateInfo, let infoRequest {
+                    populateContentInfo(infoRequest, mimeType: contentTypeHeader, totalLength: getKnownTotal())
+                    didPopulateInfo = true
+                }
+
+                for try await byte in asyncBytes {
+                    if Task.isCancelled { throw CancellationError() }
+                    batch.append(byte)
+                    if batch.count >= Self.streamBatchBytes {
+                        onBytes?(batch, chunkOffset)
+                        fullChunk.append(contentsOf: batch)
+                        chunkOffset += batch.count
+                        batch.removeAll(keepingCapacity: true)
+                    }
+                }
+
+                if !batch.isEmpty {
+                    try Task.checkCancellation()
                     onBytes?(batch, chunkOffset)
                     fullChunk.append(contentsOf: batch)
                     chunkOffset += batch.count
                     batch.removeAll(keepingCapacity: true)
                 }
-            }
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+
+                if http.statusCode == 200, reqStart == 0, getKnownTotal() == nil, !fullChunk.isEmpty {
+                    setKnownTotal(Int64(fullChunk.count))
+                }
+
+                lock.withLock {
+                    preferredCandidateIndex = candidate.index
+                }
+                lastError = nil
+                break
+            } catch is CancellationError {
                 throw CancellationError()
+            } catch {
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                    throw CancellationError()
+                }
+                lastError = error
+                continue
             }
-            throw error
         }
 
-        if !batch.isEmpty {
-            try Task.checkCancellation()
-            onBytes?(batch, chunkOffset)
-            fullChunk.append(contentsOf: batch)
-        }
-
-        if http.statusCode == 200, chunkStart == 0, getKnownTotal() == nil, !fullChunk.isEmpty {
-            setKnownTotal(Int64(fullChunk.count))
+        if let lastError {
+            throw lastError
         }
 
         if !fullChunk.isEmpty && !Task.isCancelled {

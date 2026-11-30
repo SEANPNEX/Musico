@@ -1413,3 +1413,108 @@ private struct CloudSourceTestExtensionProvider: CloudSourceProvider {
         )
     }
 }
+
+private final class ChunkLoaderStubURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) static var handler: ((URLRequest) -> (Int, [String: String], Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let cb = Self.lock.withLock { Self.handler }
+        guard let cb else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unknown))
+            return
+        }
+        let (status, headers, body) = cb(request)
+        let response = HTTPURLResponse(
+            url: request.url ?? URL(string: "https://invalid.local")!,
+            statusCode: status,
+            httpVersion: "HTTP/1.1",
+            headerFields: headers
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !body.isEmpty {
+            client?.urlProtocol(self, didLoad: body)
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+extension CloudSourcesTests {
+    func testChunkedCloudResourceLoaderFailsOverToFallbackURLAndPromotesWorkingHost() async throws {
+        let primaryURL = URL(string: "https://pcdn-broken.bilivideo.cn/chunked.m4s")!
+        let fallbackURL = URL(string: "https://upos-ok.bilivideo.com/chunked.m4s")!
+        let totalSize: Int64 = ChunkedCloudResourceLoader.chunkSize + 1024
+        let chunk0Payload = Data(repeating: 0xAB, count: Int(ChunkedCloudResourceLoader.chunkSize))
+        let chunk1Payload = Data(repeating: 0xCD, count: 1024)
+
+        let requestedURLs = SendableValueBox<[String]>([])
+        ChunkLoaderStubURLProtocol.handler = { request in
+            let urlStr = request.url?.absoluteString ?? ""
+            requestedURLs.withLock { $0.append(urlStr) }
+            if urlStr == primaryURL.absoluteString {
+                return (503, ["Content-Type": "text/plain"], Data())
+            }
+            let range = request.value(forHTTPHeaderField: "Range") ?? ""
+            if range.hasPrefix("bytes=0-") {
+                return (
+                    206,
+                    [
+                        "Content-Type": "video/mp4",
+                        "Content-Range": "bytes 0-\(ChunkedCloudResourceLoader.chunkSize - 1)/\(totalSize)"
+                    ],
+                    chunk0Payload
+                )
+            }
+            return (
+                206,
+                [
+                    "Content-Type": "video/mp4",
+                    "Content-Range": "bytes \(ChunkedCloudResourceLoader.chunkSize)-\(totalSize - 1)/\(totalSize)"
+                ],
+                chunk1Payload
+            )
+        }
+        defer { ChunkLoaderStubURLProtocol.handler = nil }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ChunkLoaderStubURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let loader = ChunkedCloudResourceLoader(
+            headers: ["Referer": "https://www.bilibili.com/video/BV1test"],
+            contentLength: totalSize,
+            fileExtension: "m4a",
+            fallbackURLs: [fallbackURL],
+            session: session
+        )
+
+        let fetched0 = try await loader.fetchAndCacheChunk(
+            chunkIndex: 0,
+            sourceURL: primaryURL,
+            infoRequest: nil,
+            onBytes: nil
+        )
+        XCTAssertEqual(fetched0.count, chunk0Payload.count)
+        XCTAssertEqual(fetched0.prefix(4), Data(repeating: 0xAB, count: 4))
+        XCTAssertEqual(requestedURLs.value, [primaryURL.absoluteString, fallbackURL.absoluteString])
+
+        let fetched1 = try await loader.fetchAndCacheChunk(
+            chunkIndex: 1,
+            sourceURL: primaryURL,
+            infoRequest: nil,
+            onBytes: nil
+        )
+        XCTAssertEqual(fetched1, chunk1Payload)
+        // Chunk 1 should go straight to the promoted fallback URL without retrying primaryURL.
+        XCTAssertEqual(
+            requestedURLs.value,
+            [primaryURL.absoluteString, fallbackURL.absoluteString, fallbackURL.absoluteString]
+        )
+    }
+}

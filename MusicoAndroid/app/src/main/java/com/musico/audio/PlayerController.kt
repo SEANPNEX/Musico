@@ -106,6 +106,11 @@ class PlayerController(
     private var cloudRetryTrackId: String? = null
     private var cloudRetryCount: Int = 0
     private var cloudAutoplayRequested: Boolean = false
+    private var currentStreamTrackId: String? = null
+    private var currentStreamCandidates: List<String> = emptyList()
+    private var currentStreamCandidateIndex: Int = 0
+    private var currentStreamHeaders: Map<String, String> = emptyMap()
+    private var currentStreamMetadata: MediaMetadata? = null
     private var mediaControllerStarted = false
     private val trackQualityOverrides = ConcurrentHashMap<String, String>()
 
@@ -128,18 +133,65 @@ class PlayerController(
         }
         engine.onPlaybackError = { message ->
             val current = _state.value.currentTrack
-            if (current != null && current.isCloud && cloudRetryCount < 1) {
-                cloudRetryCount += 1
+            if (current != null && current.isCloud) {
                 val resumePos = engine.currentTimeSec.coerceAtLeast(_state.value.currentTimeSec)
                 val shouldPlay = _state.value.isPlaying || cloudAutoplayRequested
-                cloudResolver.invalidate(current, library.rootFor(current))
-                startCloudTrack(
-                    track = current,
-                    autoplay = shouldPlay,
-                    positionSec = resumePos,
-                    forceRefresh = true,
-                    consecutiveFailures = 0,
-                )
+                var loadedFallback = false
+                if (currentStreamTrackId == current.id) {
+                    while (currentStreamCandidateIndex + 1 < currentStreamCandidates.size) {
+                        val nextIdx = currentStreamCandidateIndex + 1
+                        currentStreamCandidateIndex = nextIdx
+                        val nextUrl = currentStreamCandidates[nextIdx]
+                        val metadata = currentStreamMetadata ?: buildMediaMetadata(current)
+                        val attemptOk = runCatching {
+                            engine.unload()
+                            engine.loadStream(nextUrl, currentStreamHeaders, metadata)
+                            val dur = _state.value.durationSec
+                            if (resumePos > 0.0 && (dur <= 0.0 || resumePos < dur - 1.0)) {
+                                engine.seekTo(resumePos)
+                            }
+                            if (shouldPlay) {
+                                ensureMediaServiceConnected()
+                                engine.play()
+                                startTicker()
+                            } else {
+                                stopTicker()
+                            }
+                            isLoaded = true
+                            _state.value = _state.value.copy(
+                                isPlaying = shouldPlay,
+                                isLoadingCloud = false,
+                                errorMessage = null,
+                                playbackError = null,
+                            )
+                        }.isSuccess
+                        if (attemptOk) {
+                            loadedFallback = true
+                            break
+                        }
+                    }
+                }
+                if (!loadedFallback && cloudRetryCount < 1) {
+                    cloudRetryCount += 1
+                    resetCloudStreamCandidates()
+                    cloudResolver.invalidate(current, library.rootFor(current))
+                    startCloudTrack(
+                        track = current,
+                        autoplay = shouldPlay,
+                        positionSec = resumePos,
+                        forceRefresh = true,
+                        consecutiveFailures = 0,
+                    )
+                } else if (!loadedFallback) {
+                    resetCloudStreamCandidates()
+                    _state.value = _state.value.copy(
+                        isPlaying = false,
+                        isLoadingCloud = false,
+                        errorMessage = message,
+                        playbackError = PlaybackError.EngineError(message),
+                    )
+                    stopTicker()
+                }
             } else {
                 _state.value = _state.value.copy(
                     isPlaying = false,
@@ -164,12 +216,21 @@ class PlayerController(
         library.pruneEphemeralTracks(queues.allReferencedTrackIds())
     }
 
+    private fun resetCloudStreamCandidates() {
+        currentStreamTrackId = null
+        currentStreamCandidates = emptyList()
+        currentStreamCandidateIndex = 0
+        currentStreamHeaders = emptyMap()
+        currentStreamMetadata = null
+    }
+
     fun shutdown() {
         loadGeneration += 1
         cloudLoadJob?.cancel()
         cloudLoadJob = null
         prefetchJob?.cancel()
         prefetchJob = null
+        resetCloudStreamCandidates()
         stopTicker()
         sleepJob?.cancel()
         sleepJob = null
@@ -225,6 +286,7 @@ class PlayerController(
 
     private fun loadCurrent(autoplay: Boolean, positionSec: Double): Boolean {
         isLoaded = false
+        resetCloudStreamCandidates()
         val id = queues.active.currentTrackId ?: return false
         val track = library.track(id) ?: return false
 
@@ -344,6 +406,7 @@ class PlayerController(
         cloudLoadJob?.cancel()
         cloudAutoplayRequested = autoplay
         isLoaded = false
+        resetCloudStreamCandidates()
         engine.unload()
         stopTicker()
 
@@ -425,8 +488,39 @@ class PlayerController(
                         library.probeCloudTrackImmediately(track.id, ignoreWifiGate = true)
                     }
                 }
+                val candidates = buildList {
+                    if (stream.url.isNotBlank()) add(stream.url)
+                    stream.fallbackUrls.forEach { fb ->
+                        if (fb.isNotBlank() && fb !in this) add(fb)
+                    }
+                }
+                val streamMeta = buildMediaMetadata(effectiveTrack)
+                currentStreamTrackId = effectiveTrack.id
+                currentStreamCandidates = candidates
+                currentStreamCandidateIndex = 0
+                currentStreamHeaders = stream.headers
+                currentStreamMetadata = streamMeta
                 try {
-                    engine.loadStream(stream.url, stream.headers, buildMediaMetadata(effectiveTrack))
+                    if (candidates.isEmpty()) {
+                        throw IllegalStateException("No playable stream URL.")
+                    }
+                    var loadErr: Exception? = null
+                    var loadedIndex = -1
+                    for (idx in candidates.indices) {
+                        currentStreamCandidateIndex = idx
+                        try {
+                            if (idx > 0) engine.unload()
+                            engine.loadStream(candidates[idx], stream.headers, streamMeta)
+                            loadedIndex = idx
+                            loadErr = null
+                            break
+                        } catch (err: Exception) {
+                            loadErr = err
+                        }
+                    }
+                    if (loadedIndex < 0) {
+                        throw loadErr ?: IllegalStateException("No playable stream URL.")
+                    }
                     isLoaded = true
                     listenedSec = 0.0
                     playCounted = false
@@ -581,6 +675,7 @@ class PlayerController(
         loadGeneration += 1
         cloudLoadJob?.cancel()
         cloudLoadJob = null
+        resetCloudStreamCandidates()
         engine.unload()
         stopTicker()
         isLoaded = false

@@ -133,6 +133,7 @@ final class AudioEngine {
     /// Streams a remote track progressively via `ChunkedCloudResourceLoader` and `AVPlayer`.
     func loadStream(
         url: URL,
+        fallbackURLs: [URL] = [],
         headers: [String: String],
         contentLength: Int64?,
         fileExtension: String,
@@ -147,7 +148,8 @@ final class AudioEngine {
         let loader = ChunkedCloudResourceLoader(
             headers: headers,
             contentLength: contentLength,
-            fileExtension: fileExtension
+            fileExtension: fileExtension,
+            fallbackURLs: fallbackURLs
         )
         loader.onInitialChunkAvailable = { [weak self, weak loader] data in
             Task { @MainActor in

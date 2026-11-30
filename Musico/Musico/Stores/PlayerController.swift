@@ -663,6 +663,7 @@ final class PlayerController {
 
         engine.loadStream(
             url: stream.url,
+            fallbackURLs: stream.fallbackURLs,
             headers: stream.headers,
             contentLength: stream.contentLength,
             fileExtension: stream.fileExtension,
@@ -692,8 +693,17 @@ final class PlayerController {
         } else {
             engine.unload()
             isPlaying = false
-            if let cloudErr = error as? CloudSourceError, case .extensionUnavailable = cloudErr {
-                errorMessage = cloudErr.localizedDescription
+            if let cloudErr = error as? CloudSourceError {
+                switch cloudErr {
+                case .extensionUnavailable:
+                    errorMessage = cloudErr.localizedDescription
+                case .permissionDenied, .rateLimited where nextFailures == 1:
+                    errorMessage = cloudErr.localizedDescription
+                default:
+                    errorMessage = nextFailures > 1
+                        ? L10n.tr("Playback stopped: %@ songs in a row could not be played.", String(nextFailures))
+                        : L10n.tr("“%@” could not be played.", track.title)
+                }
             } else {
                 errorMessage = nextFailures > 1
                     ? L10n.tr("Playback stopped: %@ songs in a row could not be played.", String(nextFailures))

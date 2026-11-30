@@ -1597,4 +1597,89 @@ public sealed class CloudClientsTests
         Assert.Equal(51, embRes.Items.Count);
         Assert.Contains(embRes.Items, i => i.RemoteTrackId == "gd_r_53");
     }
+
+    [Fact]
+    public async Task CloudAudioCacheFailsOverToFallbackUrlsForSingleAndChunkedDownloads()
+    {
+        // 1. Single-stream failover when primary URL returns HTTP 503 and fallback returns audio bytes.
+        string singleDir = TestHelpers.MakeTempDir();
+        byte[] smallPayload = new byte[512];
+        Array.Fill(smallPayload, (byte)'S');
+        var singleUrls = new List<string>();
+        var singleHandler = new StubHttpHandler(req =>
+        {
+            string url = req.RequestUri!.AbsoluteUri;
+            lock (singleUrls) singleUrls.Add(url);
+            if (url == "https://pcdn.bad.example/single.m4a")
+            {
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            }
+            if (url == "https://upos.good.example/single.m4a")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(smallPayload)
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var singleCache = new CloudAudioCache(singleDir, maxBytes: 1024 * 1024, handler: singleHandler);
+        string singlePath = await singleCache.GetOrDownloadAsync(
+            "t-single-fb",
+            _ => Task.FromResult(new CloudAudioStream(
+                Url: "https://pcdn.bad.example/single.m4a",
+                Extension: ".m4a",
+                FallbackUrls: ["https://upos.good.example/single.m4a"])));
+        Assert.True(File.Exists(singlePath));
+        Assert.Equal(smallPayload, await File.ReadAllBytesAsync(singlePath));
+        Assert.Equal(
+            ["https://pcdn.bad.example/single.m4a", "https://upos.good.example/single.m4a"],
+            singleUrls);
+
+        // 2. Chunked failover when primary returns HTML / 503 and fallback serves 206 byte ranges.
+        string chunkedDir = TestHelpers.MakeTempDir();
+        int totalBytes = (int)(CloudAudioCache.ParallelChunkThresholdBytes + 1024);
+        byte[] bigPayload = new byte[totalBytes];
+        Array.Fill(bigPayload, (byte)'C');
+        var chunkedUrls = new ConcurrentBag<string>();
+        var chunkedHandler = new StubHttpHandler(req =>
+        {
+            string url = req.RequestUri!.AbsoluteUri;
+            chunkedUrls.Add(url);
+            if (url == "https://pcdn.bad.example/chunked.m4a")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("<html>error</html>", Encoding.UTF8, "text/html")
+                };
+            }
+            if (url == "https://upos.good.example/chunked.m4a")
+            {
+                var range = req.Headers.Range?.Ranges.FirstOrDefault();
+                long from = range?.From ?? 0;
+                long to = Math.Min(range?.To ?? (totalBytes - 1), totalBytes - 1);
+                int len = (int)(to - from + 1);
+                var resp = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new ByteArrayContent(bigPayload, (int)from, len)
+                };
+                resp.Content.Headers.ContentRange = new ContentRangeHeaderValue(from, to, totalBytes);
+                return resp;
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var chunkedCache = new CloudAudioCache(chunkedDir, maxBytes: 16 * 1024 * 1024, handler: chunkedHandler);
+        string chunkedPath = await chunkedCache.GetOrDownloadAsync(
+            "t-chunked-fb",
+            _ => Task.FromResult(new CloudAudioStream(
+                Url: "https://pcdn.bad.example/chunked.m4a",
+                Extension: ".m4a",
+                ContentLength: totalBytes,
+                FallbackUrls: ["https://upos.good.example/chunked.m4a"])));
+        Assert.True(File.Exists(chunkedPath));
+        Assert.Equal(totalBytes, new FileInfo(chunkedPath).Length);
+        Assert.Contains("https://upos.good.example/chunked.m4a", chunkedUrls);
+    }
 }
