@@ -13,8 +13,8 @@ android {
         applicationId = "com.musico"
         minSdk = 26
         targetSdk = 35
-        versionCode = 37
-        versionName = "1.4.6"
+        versionCode = 38
+        versionName = "1.4.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
