@@ -6,7 +6,7 @@ usage() {
 Usage: ./scripts/local-ci.sh [options]
 
 Local platform targets (defaults to --all when invoked with no options,
-or --apple when --cloud/--remote is passed without explicit platform flags):
+or --apple + --android when --cloud/--remote is passed without explicit platform flags):
   --windows          Run Windows xUnit tests (plus WPF build when on Windows)
   --android          Run Android unit tests & Debug APK build
   --apple            Run Apple Mac Catalyst build & iOS Simulator unit tests
@@ -14,7 +14,7 @@ or --apple when --cloud/--remote is passed without explicit platform flags):
 
 Options:
   --catalyst-debug   Build Mac Catalyst in Debug instead of Release
-  --cloud, --remote  Dispatch GitHub Actions ci.yml (Android + Windows, include_apple=false)
+  --cloud, --remote  Dispatch GitHub Actions ci.yml (Windows-only by default; run_android=false, include_apple=false)
                      in parallel with local checks and wait for completion
   --ref <branch>     Git ref to use for --cloud workflow dispatch (default: current branch)
   --no-watch         With --cloud, dispatch ci.yml without waiting for completion
@@ -93,6 +93,7 @@ done
 if [[ "$PLATFORM_FLAG_SET" -eq 0 ]]; then
   if [[ "$USE_CLOUD" -eq 1 ]]; then
     RUN_APPLE=1
+    RUN_ANDROID=1
   else
     RUN_WINDOWS=1
     RUN_ANDROID=1

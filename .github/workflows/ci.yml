@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       run_android:
-        description: 'Run Android unit tests & Debug APK build on CI'
+        description: 'Run Android unit tests & Debug APK build on CI (off by default — run ./scripts/local-ci.sh --android locally)'
         required: false
-        default: true
+        default: false
         type: boolean
       run_windows:
         description: 'Run Windows xUnit tests, WPF Release build & portable smoke test on CI'
@@ -61,6 +61,25 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
+
+      - name: Compute NuGet cache key
+        id: nuget_key
+        shell: pwsh
+        working-directory: .
+        run: |
+          $lines = Get-ChildItem -Path MusicoWindows -Recurse -Filter *.csproj | Sort-Object FullName | ForEach-Object {
+            Get-Content $_.FullName | Where-Object { $_ -match '<PackageReference|<TargetFramework' } | ForEach-Object { $_.Trim() }
+          }
+          $bytes = [System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))
+          $hash = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::HashData($bytes)).Replace('-', '').ToLowerInvariant()
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "hash=$hash"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ steps.nuget_key.outputs.hash }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
 
       - name: Restore dependencies
         run: dotnet restore MusicoWindows.sln

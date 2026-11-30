@@ -10,9 +10,10 @@ Options:
   --run-ci                Run ./scripts/local-ci.sh before bumping/releasing
   --arm64-only            Build Apple Silicon (arm64) only for macOS DMG (cuts Catalyst build time roughly in half)
   --reuse-apple           Reuse existing Musico/dist/Musico-<version>-macOS.dmg & iOS IPA if present
-  --local-android         Build Android APK locally instead of on GitHub Actions
+  --local-android         Force building Android APKs locally (default: auto when local keystore is present)
+  --cloud-android         Force building Android APKs on GitHub Actions instead of locally
   --release-only-android  Skip building MusicoAndroid-<version>-debug.apk for faster releases
-  --no-ci-trigger         Do not dispatch release.yml on GitHub Actions (Apple/local assets only)
+  --no-ci-trigger         Do not dispatch release.yml on GitHub Actions (local Apple/Android assets only)
   --no-watch              Do not wait for the GitHub Actions release workflow after dispatching
   --notes-file <path>     Use a custom markdown release notes file
   --allow-dirty           Allow --bump on a dirty working tree (also ignores uncommitted edits check)
@@ -31,7 +32,7 @@ DO_BUMP=0
 RUN_CI=0
 ARM64_ONLY=0
 REUSE_APPLE=0
-LOCAL_ANDROID=0
+ANDROID_MODE="auto"
 BUILD_DEBUG_APK=1
 NO_CI_TRIGGER=0
 WATCH_CI=1
@@ -45,7 +46,8 @@ while [[ "$#" -gt 0 ]]; do
     --run-ci)               RUN_CI=1 ;;
     --arm64-only)           ARM64_ONLY=1 ;;
     --reuse-apple)          REUSE_APPLE=1 ;;
-    --local-android)        LOCAL_ANDROID=1 ;;
+    --local-android)        ANDROID_MODE="local" ;;
+    --cloud-android)        ANDROID_MODE="cloud" ;;
     --release-only-android) BUILD_DEBUG_APK=0 ;;
     --no-ci-trigger)        NO_CI_TRIGGER=1 ;;
     --no-watch)             WATCH_CI=0 ;;
@@ -97,17 +99,69 @@ TAG="v${VERSION}"
 START_EPOCH="$(date +%s)"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STAGE_DIR="$ROOT_DIR/dist/release-${TAG}"
+LOG_DIR="$ROOT_DIR/dist/logs-${TAG}"
+CHECKSUM_DIR="$ROOT_DIR/dist/checksums-${TAG}"
 GENERATED_NOTES_FILE="$ROOT_DIR/dist/release-notes-${TAG}.md"
 
 GRADLE_FILE="$ROOT_DIR/MusicoAndroid/app/build.gradle.kts"
 PBXPROJ_FILE="$ROOT_DIR/Musico/Musico.xcodeproj/project.pbxproj"
 CSPROJ_FILE="$ROOT_DIR/MusicoWindows/MusicoWindows/MusicoWindows.csproj"
 
-if [[ -f "$HOME/.musico-release.env" ]]; then
-  set -a
-  # shellcheck disable=SC1091
-  source "$HOME/.musico-release.env"
-  set +a
+load_env_file_safely() {
+  local env_file="$1"
+  [[ -f "$env_file" ]] || return 0
+  local line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+    line="${line#export }"
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    key="$(printf '%s' "$key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    val="${line#*=}"
+    val="$(printf '%s' "$val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    if [[ ${#val} -ge 2 ]]; then
+      if [[ ( "${val:0:1}" == '"' && "${val: -1}" == '"' ) || ( "${val:0:1}" == "'" && "${val: -1}" == "'" ) ]]; then
+        val="${val:1:${#val}-2}"
+      fi
+    fi
+    if [[ -z "${!key+x}" ]]; then
+      export "${key}=${val}"
+    fi
+  done < "$env_file"
+}
+
+load_env_file_safely "$HOME/.musico-release.env"
+load_env_file_safely "$HOME/.musico-signing/keystore-info.txt"
+
+if [[ -z "${ANDROID_KEYSTORE_PATH:-}" && -n "${KEYSTORE_PATH:-}" ]]; then
+  ANDROID_KEYSTORE_PATH="$KEYSTORE_PATH"
+fi
+if [[ -n "${ANDROID_KEYSTORE_PATH:-}" && "${ANDROID_KEYSTORE_PATH}" == "~/"* ]]; then
+  ANDROID_KEYSTORE_PATH="${HOME}/${ANDROID_KEYSTORE_PATH#\~/}"
+fi
+if [[ -n "${ANDROID_KEYSTORE_PATH:-}" ]]; then
+  export ANDROID_KEYSTORE_PATH
+fi
+
+has_local_android_signing() {
+  [[ -n "${ANDROID_KEYSTORE_PATH:-}" &&
+     -f "${ANDROID_KEYSTORE_PATH}" &&
+     -n "${ANDROID_KEYSTORE_PASSWORD:-}" &&
+     -n "${ANDROID_KEY_ALIAS:-}" &&
+     -n "${ANDROID_KEY_PASSWORD:-}" ]]
+}
+
+LOCAL_ANDROID=0
+if [[ "$ANDROID_MODE" == "local" ]]; then
+  LOCAL_ANDROID=1
+elif [[ "$ANDROID_MODE" == "cloud" ]]; then
+  LOCAL_ANDROID=0
+else
+  if has_local_android_signing; then
+    LOCAL_ANDROID=1
+  fi
 fi
 
 detect_java_home() {
@@ -126,6 +180,47 @@ detect_java_home() {
     return 0
   fi
   /usr/libexec/java_home -v 17 2>/dev/null
+}
+
+detect_android_home() {
+  if [[ -n "${ANDROID_HOME:-}" && -d "${ANDROID_HOME}" ]]; then
+    echo "$ANDROID_HOME"
+    return 0
+  fi
+  if [[ -n "${ANDROID_SDK_ROOT:-}" && -d "${ANDROID_SDK_ROOT}" ]]; then
+    echo "$ANDROID_SDK_ROOT"
+    return 0
+  fi
+  if [[ -d "$HOME/Library/Android/sdk" ]]; then
+    echo "$HOME/Library/Android/sdk"
+    return 0
+  fi
+  if [[ -d "$HOME/Android/Sdk" ]]; then
+    echo "$HOME/Android/Sdk"
+    return 0
+  fi
+  return 0
+}
+
+verify_signed_apk_fingerprint() {
+  local apk_path="$1"
+  local jdk_home="$2"
+  local keytool_bin="${jdk_home}/bin/keytool"
+  if [[ ! -x "$keytool_bin" ]]; then
+    keytool_bin="$(command -v keytool || true)"
+  fi
+  if [[ -z "$keytool_bin" ]]; then
+    echo "keytool not found; cannot verify APK signing certificate." >&2
+    return 1
+  fi
+  local apk_sha keystore_sha
+  apk_sha="$("$keytool_bin" -printcert -jarfile "$apk_path" | grep -m1 'SHA256:' | sed 's/.*SHA256:[[:space:]]*//;s/[[:space:]]*$//')"
+  keystore_sha="$("$keytool_bin" -list -keystore "$ANDROID_KEYSTORE_PATH" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" | grep -m1 'SHA-256' | sed 's/.*):[[:space:]]*//;s/[[:space:]]*$//')"
+  if [[ -z "$apk_sha" || -z "$keystore_sha" || "$apk_sha" != "$keystore_sha" ]]; then
+    echo "Android release APK signing certificate mismatch (apk='$apk_sha', expected='$keystore_sha')." >&2
+    return 1
+  fi
+  echo "==> [Android] Verified release APK signature (SHA-256 ${apk_sha})."
 }
 
 generate_release_notes() {
@@ -294,7 +389,7 @@ if [[ "$DO_BUMP" -eq 1 ]]; then
   perform_bump_check_and_apply "$DRY_RUN"
 fi
 
-mkdir -p "$STAGE_DIR"
+mkdir -p "$ROOT_DIR/dist"
 NOTES_TO_USE="$NOTES_FILE"
 if [[ -z "$NOTES_TO_USE" ]]; then
   generate_release_notes "$GENERATED_NOTES_FILE"
@@ -308,13 +403,20 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo ""
   echo "==> [Dry Run] Planned actions:"
   [[ "$DO_BUMP" -eq 1 ]] && echo "  1. Commit version bump to main, tag ${TAG}, and push main + ${TAG}."
-  echo "  2. Create/update GitHub release ${TAG} and dispatch release.yml (build_android=$((1 - LOCAL_ANDROID)), build_debug_apk=${BUILD_DEBUG_APK}, include_apple=false)."
-  echo "  3. In parallel on this Mac, build Apple DMG/IPA (arm64_only=${ARM64_ONLY}, reuse=${REUSE_APPLE}) and upload directly to ${TAG}."
-  [[ "$LOCAL_ANDROID" -eq 1 ]] && echo "  4. Build Android APKs locally and upload to ${TAG}."
-  [[ "$NO_CI_TRIGGER" -eq 0 && "$WATCH_CI" -eq 1 ]] && echo "  5. Watch release.yml run with retry and finalize SHA256SUMS.txt."
-  rm -rf "$STAGE_DIR" "$GENERATED_NOTES_FILE"
+  echo "  2. Create/update GitHub release ${TAG} cleanly up front."
+  echo "  3. Dispatch release.yml (tag=${TAG}, build_android=$((1 - LOCAL_ANDROID)), build_debug_apk=${BUILD_DEBUG_APK}, include_apple=false, direct_upload=true)."
+  if [[ "$LOCAL_ANDROID" -eq 1 ]]; then
+    echo "  4. In parallel on this Mac, build Apple DMG/IPA (arm64_only=${ARM64_ONLY}, reuse=${REUSE_APPLE}) + signed Android APKs ($(has_local_android_signing && echo 'keystore=ready' || echo 'keystore=missing!')) and upload directly to ${TAG}."
+  else
+    echo "  4. In parallel on this Mac, build Apple DMG/IPA (arm64_only=${ARM64_ONLY}, reuse=${REUSE_APPLE}) and upload directly to ${TAG}."
+  fi
+  [[ "$NO_CI_TRIGGER" -eq 0 && "$WATCH_CI" -eq 1 ]] && echo "  5. Wait for Windows CI direct upload and finalize SHA256SUMS.txt."
+  rm -f "$GENERATED_NOTES_FILE"
   exit 0
 fi
+
+rm -rf "$STAGE_DIR" "$LOG_DIR" "$CHECKSUM_DIR"
+mkdir -p "$STAGE_DIR" "$LOG_DIR"
 
 if [[ "$DO_BUMP" -eq 1 ]]; then
   echo "==> Committing version bump, tagging ${TAG}, and pushing..."
@@ -324,7 +426,18 @@ if [[ "$DO_BUMP" -eq 1 ]]; then
   git -C "$ROOT_DIR" push origin main "$TAG"
 fi
 
-# Dispatch fast cloud Windows (+ Android) release BEFORE starting local Apple build so both run in parallel!
+# Create/update GitHub Release BEFORE dispatching release.yml so Windows CI can direct-upload immediately.
+echo "==> [GitHub] Preparing release ${TAG}..."
+(
+  cd "$ROOT_DIR"
+  if gh release view "$TAG" >/dev/null 2>&1; then
+    gh release edit "$TAG" --title "Musico ${TAG}" --notes-file "$NOTES_TO_USE" --latest
+  else
+    gh release create "$TAG" --title "Musico ${TAG}" --notes-file "$NOTES_TO_USE" --latest
+  fi
+)
+
+# Dispatch minimal Windows (+ optional Android) CI BEFORE starting local builds so cloud & Mac run in parallel.
 CI_RUN_ID=""
 if [[ "$NO_CI_TRIGGER" -eq 0 ]]; then
   BUILD_ANDROID_FLAG="true"
@@ -336,37 +449,45 @@ if [[ "$NO_CI_TRIGGER" -eq 0 ]]; then
     DEBUG_APK_FLAG="false"
   fi
 
-  PREV_LATEST_RUN_ID="$(gh run list -R "$(gh repo view --json nameWithOwner -q .nameWithOwner)" --workflow=release.yml --limit 1 --json databaseId -q '.[0].databaseId // ""' || true)"
+  REPO_SLUG="$(cd "$ROOT_DIR" && gh repo view --json nameWithOwner -q .nameWithOwner)"
+  PREV_LATEST_RUN_ID="$(gh run list -R "$REPO_SLUG" --workflow=release.yml --limit 1 --json databaseId -q '.[0].databaseId // ""' || true)"
   DISPATCH_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "==> [GitHub Actions] Dispatching release.yml in parallel (tag=${TAG}, build_android=${BUILD_ANDROID_FLAG}, build_debug_apk=${DEBUG_APK_FLAG}, include_apple=false)..."
+  echo "==> [GitHub Actions] Dispatching release.yml in parallel (tag=${TAG}, build_android=${BUILD_ANDROID_FLAG}, build_debug_apk=${DEBUG_APK_FLAG}, include_apple=false, direct_upload=true)..."
   (
     cd "$ROOT_DIR"
     gh workflow run release.yml --ref main \
       -f tag="$TAG" \
       -f build_android="$BUILD_ANDROID_FLAG" \
       -f build_debug_apk="$DEBUG_APK_FLAG" \
-      -f include_apple=false
+      -f include_apple=false \
+      -f direct_upload=true
   )
 
-  # Grab newly created run ID (brief non-blocking poll up to ~15s)
   for _ in 1 2 3 4 5; do
-    CANDIDATE_ID="$(cd "$ROOT_DIR" && gh run list --workflow=release.yml --limit 3 --json databaseId,event,createdAt --jq ".[] | select(.event==\"workflow_dispatch\" and .createdAt >= \"${DISPATCH_UTC}\") | .databaseId" | head -n1 || true)"
+    CANDIDATE_ID="$(gh run list -R "$REPO_SLUG" --workflow=release.yml --limit 3 --json databaseId,event,createdAt --jq ".[] | select(.event==\"workflow_dispatch\" and .createdAt >= \"${DISPATCH_UTC}\") | .databaseId" | head -n1 || true)"
     if [[ -n "$CANDIDATE_ID" && "$CANDIDATE_ID" != "$PREV_LATEST_RUN_ID" ]]; then
       CI_RUN_ID="$CANDIDATE_ID"
-      echo "==> [GitHub Actions] Running in background: https://github.com/$(cd "$ROOT_DIR" && gh repo view --json nameWithOwner -q .nameWithOwner)/actions/runs/${CI_RUN_ID}"
+      echo "==> [GitHub Actions] Running in background: https://github.com/${REPO_SLUG}/actions/runs/${CI_RUN_ID}"
       break
     fi
     sleep 3
   done
 fi
 
-# Build Apple locally (parallel Catalyst + iOS via build-release.sh)
+# Build Apple (DMG + IPA) AND Android (signed APK) in parallel locally!
 DMG_SRC="$ROOT_DIR/Musico/dist/Musico-${VERSION}-macOS.dmg"
 IPA_SRC="$ROOT_DIR/Musico/dist/Musico-${VERSION}-iOS-unsigned.ipa"
+APPLE_LOG="$LOG_DIR/apple-build.log"
+ANDROID_LOG="$LOG_DIR/android-build.log"
+APPLE_PID=""
+ANDROID_PID=""
+APPLE_RC=0
+ANDROID_RC=0
+
 if [[ "$REUSE_APPLE" -eq 1 && -f "$DMG_SRC" && -f "$IPA_SRC" ]]; then
   echo "==> [Apple] Reusing existing ${VERSION} artifacts in Musico/dist/..."
 else
-  echo "==> [Apple] Building ${VERSION} macOS DMG & unsigned iOS IPA locally..."
+  echo "==> [Apple] Building ${VERSION} macOS DMG & unsigned iOS IPA locally (parallel)..."
   (
     cd "$ROOT_DIR/Musico"
     chmod +x scripts/build-release.sh
@@ -375,61 +496,90 @@ else
     else
       ./scripts/build-release.sh "$VERSION"
     fi
-  )
+  ) >"$APPLE_LOG" 2>&1 &
+  APPLE_PID=$!
 fi
-cp "$DMG_SRC" "$IPA_SRC" "$STAGE_DIR/"
 
-# Optional local Android build
 if [[ "$LOCAL_ANDROID" -eq 1 ]]; then
-  echo "==> [Android] Building ${VERSION} APKs locally..."
+  if ! has_local_android_signing; then
+    echo "WARNING: Local Android keystore env vars missing; release APK will be unsigned unless configured in ~/.musico-signing/keystore-info.txt or ~/.musico-release.env." >&2
+  fi
   JAVA_17="$(detect_java_home)"
+  ANDROID_SDK_DIR="$(detect_android_home)"
+  echo "==> [Android] Building ${VERSION} APKs locally (parallel, signed=$(has_local_android_signing && echo 'yes' || echo 'no'))..."
   (
     cd "$ROOT_DIR/MusicoAndroid"
     export JAVA_HOME="$JAVA_17"
+    if [[ -n "$ANDROID_SDK_DIR" ]]; then
+      export ANDROID_HOME="$ANDROID_SDK_DIR"
+      export ANDROID_SDK_ROOT="$ANDROID_SDK_DIR"
+    fi
     chmod +x gradlew
     GRADLE_TASKS="assembleRelease"
     if [[ "$BUILD_DEBUG_APK" -eq 1 ]]; then
       GRADLE_TASKS="assembleDebug assembleRelease"
     fi
     ./gradlew $GRADLE_TASKS --parallel --build-cache --stacktrace
-    if [[ "$BUILD_DEBUG_APK" -eq 1 && -f app/build/outputs/apk/debug/app-debug.apk ]]; then
-      cp app/build/outputs/apk/debug/app-debug.apk "$STAGE_DIR/MusicoAndroid-${VERSION}-debug.apk"
+  ) >"$ANDROID_LOG" 2>&1 &
+  ANDROID_PID=$!
+fi
+
+if [[ -n "$APPLE_PID" ]]; then
+  wait "$APPLE_PID" || APPLE_RC=$?
+  if [[ "$APPLE_RC" -ne 0 ]]; then
+    echo "Apple local build failed (exit ${APPLE_RC}). Last 80 lines of ${APPLE_LOG}:" >&2
+    tail -n 80 "$APPLE_LOG" >&2 || true
+    [[ -n "$ANDROID_PID" ]] && wait "$ANDROID_PID" || true
+    exit "$APPLE_RC"
+  fi
+  echo "==> [Apple] Local build succeeded."
+fi
+cp "$DMG_SRC" "$IPA_SRC" "$STAGE_DIR/"
+
+if [[ -n "$ANDROID_PID" ]]; then
+  wait "$ANDROID_PID" || ANDROID_RC=$?
+  if [[ "$ANDROID_RC" -ne 0 ]]; then
+    echo "Android local build failed (exit ${ANDROID_RC}). Last 80 lines of ${ANDROID_LOG}:" >&2
+    tail -n 80 "$ANDROID_LOG" >&2 || true
+    exit "$ANDROID_RC"
+  fi
+  echo "==> [Android] Local build succeeded."
+  if [[ "$BUILD_DEBUG_APK" -eq 1 && -f "$ROOT_DIR/MusicoAndroid/app/build/outputs/apk/debug/app-debug.apk" ]]; then
+    cp "$ROOT_DIR/MusicoAndroid/app/build/outputs/apk/debug/app-debug.apk" "$STAGE_DIR/MusicoAndroid-${VERSION}-debug.apk"
+  fi
+  SIGNED_APK="$ROOT_DIR/MusicoAndroid/app/build/outputs/apk/release/app-release.apk"
+  UNSIGNED_APK="$ROOT_DIR/MusicoAndroid/app/build/outputs/apk/release/app-release-unsigned.apk"
+  if [[ -f "$SIGNED_APK" ]]; then
+    if has_local_android_signing; then
+      verify_signed_apk_fingerprint "$SIGNED_APK" "$JAVA_17"
     fi
-    if [[ -f app/build/outputs/apk/release/app-release.apk ]]; then
-      cp app/build/outputs/apk/release/app-release.apk "$STAGE_DIR/MusicoAndroid-${VERSION}-release.apk"
-    elif [[ -f app/build/outputs/apk/release/app-release-unsigned.apk ]]; then
-      cp app/build/outputs/apk/release/app-release-unsigned.apk "$STAGE_DIR/MusicoAndroid-${VERSION}-release-unsigned.apk"
-      echo "NOTE: Built unsigned release APK (set ANDROID_KEYSTORE_* in ~/.musico-release.env for signed APK)." >&2
-    else
-      echo "No Android release APK generated" >&2
-      exit 1
-    fi
-  )
+    cp "$SIGNED_APK" "$STAGE_DIR/MusicoAndroid-${VERSION}-release.apk"
+  elif has_local_android_signing; then
+    echo "ERROR: Expected signed release APK at ${SIGNED_APK}, but none was produced." >&2
+    exit 1
+  elif [[ -f "$UNSIGNED_APK" ]]; then
+    cp "$UNSIGNED_APK" "$STAGE_DIR/MusicoAndroid-${VERSION}-release-unsigned.apk"
+    echo "NOTE: Built unsigned release APK (configure ~/.musico-signing/keystore-info.txt for persistent release signing)." >&2
+  else
+    echo "No Android release APK generated" >&2
+    exit 1
+  fi
 fi
 
 shopt -s nullglob
 STAGE_FILES=("$STAGE_DIR"/*)
 shopt -u nullglob
 
-echo "==> [GitHub] Uploading local assets to release ${TAG}..."
+echo "==> [GitHub] Uploading ${#STAGE_FILES[@]} local asset(s) to release ${TAG}..."
 (
   cd "$ROOT_DIR"
-  if gh release view "$TAG" >/dev/null 2>&1; then
-    if [[ "${#STAGE_FILES[@]}" -gt 0 ]]; then
-      gh release upload "$TAG" "${STAGE_FILES[@]}" --clobber
-    fi
-    gh release edit "$TAG" --title "Musico ${TAG}" --notes-file "$NOTES_TO_USE" --latest
-  else
-    gh release create "$TAG" ${STAGE_FILES[@]+"${STAGE_FILES[@]}"} \
-      --title "Musico ${TAG}" \
-      --notes-file "$NOTES_TO_USE" \
-      --latest
+  if [[ "${#STAGE_FILES[@]}" -gt 0 ]]; then
+    gh release upload "$TAG" "${STAGE_FILES[@]}" --clobber
   fi
 )
 
-# Wait with HTTP 5xx-resilient polling if CI was triggered and --no-watch wasn't passed
 if [[ -n "$CI_RUN_ID" && "$WATCH_CI" -eq 1 ]]; then
-  echo "==> [GitHub Actions] Waiting for run ${CI_RUN_ID} to finish uploading Windows/Android assets..."
+  echo "==> [GitHub Actions] Waiting for run ${CI_RUN_ID} to finish direct Windows asset upload..."
   while true; do
     RUN_JSON="$(cd "$ROOT_DIR" && gh run view "$CI_RUN_ID" --json status,conclusion 2>/dev/null || true)"
     if [[ -n "$RUN_JSON" ]]; then
@@ -449,7 +599,7 @@ if [[ -n "$CI_RUN_ID" && "$WATCH_CI" -eq 1 ]]; then
 fi
 
 echo "==> Finalizing unified SHA256SUMS.txt on ${TAG}..."
-(cd "$ROOT_DIR" && regenerate_release_checksums "$TAG" "$STAGE_DIR/checksums")
+(cd "$ROOT_DIR" && regenerate_release_checksums "$TAG" "$CHECKSUM_DIR")
 
 END_EPOCH="$(date +%s)"
 ELAPSED="$((END_EPOCH - START_EPOCH))"

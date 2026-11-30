@@ -16,7 +16,7 @@ OutFile "../dist/MusicoWindows-${APP_VERSION}-win-x64-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\${APP_NAME}"
 InstallDirRegKey HKCU "${UNINSTALL_REG_KEY}" "InstallLocation"
 RequestExecutionLevel user
-SetCompressor /SOLID lzma
+SetCompressor zlib
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "../MusicoWindows/Assets/AppIcon.ico"
