@@ -1078,16 +1078,20 @@ final class LibraryStoreTests: XCTestCase {
         history.recordPlay(c1.id, at: Date(timeIntervalSince1970: 1_700_000_100))
         history.recordPlay(c2.id, at: Date(timeIntervalSince1970: 1_700_000_050))
 
-        // Export only r1 into a standalone folder outside docs (simulating partial export where r2 failed)
+        // Export both r1 and r2 into a standalone folder outside docs.
         let standaloneDest = makeTempDir().appendingPathComponent("Merge Mix A")
         try FileManager.default.createDirectory(at: standaloneDest, withIntermediateDirectories: true)
         touch("Alpha Song.m4a", in: standaloneDest)
+        touch("Beta Song.m4a", in: standaloneDest)
         let manifest = CloudFolderManifest(
             sourceURL: "https://music.youtube.com/playlist?list=PLmergeA",
             remoteID: "PLmergeA",
             cloudKind: .cloudExtension,
             lastSyncedEpochMs: 1_700_000_200_000,
-            tracks: ["r1": "Alpha Song.m4a"],
+            tracks: [
+                "r1": "Alpha Song.m4a",
+                "r2": "Beta Song.m4a"
+            ],
             providerID: "ext.youtube-search"
         )
         try CloudExporter.saveManifest(manifest, in: standaloneDest)
@@ -1105,22 +1109,207 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(store.mergedFolderRedirects[cloudA.id], FolderRef(root: mergedLocalRoot.id, path: ""))
 
         let local1 = try XCTUnwrap(store.tracks.first { $0.rootID == mergedLocalRoot.id && $0.relativePath == "Alpha Song.m4a" })
+        let local2 = try XCTUnwrap(store.tracks.first { $0.rootID == mergedLocalRoot.id && $0.relativePath == "Beta Song.m4a" })
         XCTAssertEqual(local1.title, "Alpha Custom")
         XCTAssertFalse(store.tracks.contains { $0.rootID == cloudA.id })
 
-        // User state remapped to local1, unmapped c2 cleaned up
-        XCTAssertEqual(store.playlists.first { $0.id == playlistID }?.trackIDs, [local1.id])
-        XCTAssertEqual(store.favourites, [local1.id])
-        XCTAssertEqual(store.favouritesOrder, [local1.id])
+        // User state remapped cleanly to local1 & local2 preserving custom folder order (c2, c1 -> local2, local1)
+        XCTAssertEqual(store.playlists.first { $0.id == playlistID }?.trackIDs, [local1.id, local2.id])
+        XCTAssertEqual(store.favourites, [local1.id, local2.id])
+        XCTAssertEqual(store.favouritesOrder, [local1.id, local2.id])
         XCTAssertEqual(store.metadataOverrides[local1.id]?.title, "Alpha Custom")
         XCTAssertNil(store.metadataOverrides[c1.id])
-        XCTAssertEqual(store.folderOrders[LibraryStore.folderKey(rootID: mergedLocalRoot.id, path: "")]?.customTrackIDs, [local1.id])
+        XCTAssertEqual(store.folderOrders[LibraryStore.folderKey(rootID: mergedLocalRoot.id, path: "")]?.customTrackIDs, [local2.id, local1.id])
         XCTAssertNil(store.folderOrders[LibraryStore.folderKey(rootID: cloudA.id, path: "")])
-        XCTAssertEqual(queues.active.trackIDs, [local1.id])
-        XCTAssertEqual(queues.queues.first { $0.id == secondaryQueue }?.trackIDs, [local1.id])
+        XCTAssertEqual(queues.active.trackIDs, [local1.id, local2.id])
+        XCTAssertEqual(queues.queues.first { $0.id == secondaryQueue }?.trackIDs, [local2.id, local1.id])
         XCTAssertEqual(history.count(for: local1.id), 2)
+        XCTAssertEqual(history.count(for: local2.id), 1)
         XCTAssertEqual(history.count(for: c1.id), 0)
         XCTAssertEqual(history.count(for: c2.id), 0)
+    }
+
+    func testPartialCloudExportPreservesCloudRootAndUserStateAndRetryCompletesMerge() async throws {
+        let fixture = try XCTUnwrap(Bundle(for: LibraryStoreTests.self).url(forResource: "sample", withExtension: "mp3"))
+        let sampleData = try Data(contentsOf: fixture)
+
+        let registry = CloudProviderRegistry()
+        registry.registerExtension(LibraryTestYouTubeExtension())
+
+        let fetcher = StubCloudFetcher(result: .success(CloudPlaylistResult(
+            kind: .cloudExtension,
+            remoteID: "PLpartialMerge",
+            title: "Partial Mix",
+            tracks: [
+                CloudTrackInfo(remoteTrackID: "r1", relativePath: "r1", title: "Alpha Song", artist: "Art A", album: "Partial Mix", trackNumber: 1, duration: 58, artworkURL: nil),
+                CloudTrackInfo(remoteTrackID: "r2", relativePath: "r2", title: "Beta Song", artist: "Art B", album: "Partial Mix", trackNumber: 2, duration: 58, artworkURL: nil)
+            ],
+            providerID: "ext.youtube-search"
+        )))
+        let store = LibraryStore(
+            directory: state,
+            documentsURL: docs,
+            reader: reader,
+            artwork: ArtworkCache(directory: state.appendingPathComponent("Artwork")),
+            cloudFetcher: fetcher,
+            providerRegistry: registry,
+            artworkDownloader: { _ in nil }
+        )
+
+        var removedIDs = Set<String>()
+        store.onTracksRemoved = { removedIDs.formUnion($0) }
+
+        try await store.addCloudRoot(sourceURL: "https://music.youtube.com/playlist?list=PLpartialMerge")
+        let cloudRoot = try XCTUnwrap(store.roots.last)
+        let c1 = try XCTUnwrap(store.tracks.first { $0.rootID == cloudRoot.id && $0.remoteTrackID == "r1" })
+        let c2 = try XCTUnwrap(store.tracks.first { $0.rootID == cloudRoot.id && $0.remoteTrackID == "r2" })
+
+        let playlistID = store.createPlaylist(name: "Partial List")
+        store.add([c1.id, c2.id], toPlaylist: playlistID)
+        store.toggleFavourite(c1.id)
+        store.toggleFavourite(c2.id)
+        _ = store.updateTrackMetadata(id: c1.id, title: "Alpha Custom", artist: "Art A", album: "Partial Mix", genre: "Pop")
+        store.moveFolderTracks(root: cloudRoot.id, path: "", currentTrackIDs: [c2.id, c1.id], from: IndexSet(integer: 0), to: 1)
+
+        let queues = QueueStore(directory: state)
+        let history = PlayHistoryStore(directory: state)
+        let player = PlayerController(
+            library: store,
+            queues: queues,
+            history: history,
+            engine: AudioEngine(),
+            settingsURL: state.appendingPathComponent("settings.json")
+        )
+        defer { player.shutdown() }
+
+        queues.updateActive { $0.replace(with: [c1.id, c2.id], startAt: 0) }
+        history.recordPlay(c1.id, at: Date(timeIntervalSince1970: 1_700_000_000))
+        history.recordPlay(c2.id, at: Date(timeIntervalSince1970: 1_700_000_050))
+
+        final class ExportDownloadState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _failR2 = true
+            private var _resolvedIDs: [String] = []
+            var failR2: Bool {
+                get { lock.withLock { _failR2 } }
+                set { lock.withLock { _failR2 = newValue } }
+            }
+            var resolvedIDs: [String] { lock.withLock { _resolvedIDs } }
+            func recordResolve(_ id: String) { lock.withLock { _resolvedIDs.append(id) } }
+            func clearResolves() { lock.withLock { _resolvedIDs.removeAll() } }
+        }
+        let dlState = ExportDownloadState()
+
+        struct ExportResolver: CloudStreamResolving {
+            let dlState: ExportDownloadState
+            func resolveStream(track: Track, root: LibraryRoot?, forceRefresh: Bool) async throws -> CloudStreamResult {
+                let rid = track.remoteTrackID ?? ""
+                dlState.recordResolve(rid)
+                if rid == "r2" && dlState.failR2 {
+                    throw CloudSourceError.networkError("Simulated CDN failure for r2")
+                }
+                return CloudStreamResult(
+                    url: URL(string: "https://cdn.example/\(rid).mp3")!,
+                    headers: [:],
+                    fileExtension: "mp3",
+                    expiresAt: Date().addingTimeInterval(600)
+                )
+            }
+        }
+
+        let tmpDir = makeTempDir()
+        let cache = CloudAudioCache(
+            directory: makeTempDir(),
+            maxBytes: 20_000_000,
+            resolver: ExportResolver(dlState: dlState),
+            downloader: { _, _ in
+                let f = tmpDir.appendingPathComponent(UUID().uuidString + ".mp3")
+                try sampleData.write(to: f)
+                return (f, 200, "audio/mpeg")
+            }
+        )
+        let manager = DownloadManager(cache: cache)
+
+        let exportParent = makeTempDir()
+        let job1 = manager.startPlaylistExport(
+            root: cloudRoot,
+            tracks: [c1, c2],
+            parentURL: exportParent,
+            folderName: "Partial Mix",
+            addToLibrary: true,
+            library: store,
+            isWholeRootExport: true
+        )
+        while job1.state == .running {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        XCTAssertEqual(job1.exportSummary?.savedCount, 1)
+        XCTAssertEqual(job1.exportSummary?.failedCount, 1)
+        XCTAssertTrue(job1.keptCloudRootOnPartialFailure)
+
+        // Partial local folder IS registered alongside the untouched cloud root.
+        let exportDest = try XCTUnwrap(job1.destinationURL)
+        XCTAssertNotNil(store.root(cloudRoot.id))
+        let partialLocalRoot = try XCTUnwrap(store.containingLocalRoot(for: exportDest)?.root)
+        XCTAssertNotEqual(partialLocalRoot.id, cloudRoot.id)
+        XCTAssertEqual(store.tracks.filter { $0.rootID == cloudRoot.id }.count, 2)
+        XCTAssertEqual(store.tracks.filter { $0.rootID == partialLocalRoot.id }.count, 1)
+
+        // All user state on cloud tracks c1 & c2 must remain 100% intact.
+        XCTAssertTrue(removedIDs.isEmpty)
+        XCTAssertEqual(store.playlists.first { $0.id == playlistID }?.trackIDs, [c1.id, c2.id])
+        XCTAssertEqual(store.favourites, [c1.id, c2.id])
+        XCTAssertEqual(store.metadataOverrides[c1.id]?.title, "Alpha Custom")
+        XCTAssertEqual(store.folderOrders[LibraryStore.folderKey(rootID: cloudRoot.id, path: "")]?.customTrackIDs, [c2.id, c1.id])
+        XCTAssertEqual(queues.active.trackIDs, [c1.id, c2.id])
+        XCTAssertEqual(history.count(for: c1.id), 1)
+        XCTAssertEqual(history.count(for: c2.id), 1)
+        XCTAssertNil(store.mergedFolderRedirects[cloudRoot.id])
+
+        // Even a direct merge call with an incomplete local folder must abort without dropping c2.
+        try await store.registerExportedCloudFolder(destinationURL: exportDest, from: cloudRoot, mergeCloudRoot: true)
+        XCTAssertNotNil(store.root(cloudRoot.id))
+        XCTAssertTrue(removedIDs.isEmpty)
+        XCTAssertEqual(store.playlists.first { $0.id == playlistID }?.trackIDs, [c1.id, c2.id])
+
+        // Retry into the same folder with r2 now succeeding: skips r1 via manifest and merges cleanly.
+        dlState.failR2 = false
+        dlState.clearResolves()
+        let job2 = manager.startPlaylistExport(
+            root: cloudRoot,
+            tracks: [c1, c2],
+            parentURL: exportParent,
+            folderName: "Partial Mix",
+            addToLibrary: true,
+            library: store,
+            isWholeRootExport: true
+        )
+        while job2.state == .running {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        XCTAssertEqual(job2.exportSummary?.savedCount, 2)
+        XCTAssertEqual(job2.exportSummary?.failedCount, 0)
+        XCTAssertFalse(job2.keptCloudRootOnPartialFailure)
+        // r1 was skipped cleanly; only r2 hit resolver.
+        XCTAssertEqual(dlState.resolvedIDs, ["r2"])
+
+        // Cloud root replaced cleanly by the existing partialLocalRoot with 0 duplicate files and 100% state migrated.
+        XCTAssertNil(store.root(cloudRoot.id))
+        XCTAssertFalse(store.tracks.contains { $0.rootID == cloudRoot.id })
+        let finalLocalTracks = store.tracks(under: partialLocalRoot.id, path: "")
+        XCTAssertEqual(finalLocalTracks.count, 2)
+        let local1 = try XCTUnwrap(finalLocalTracks.first { $0.fileName.hasPrefix("Alpha") })
+        let local2 = try XCTUnwrap(finalLocalTracks.first { $0.fileName.hasPrefix("Beta") })
+        XCTAssertEqual(store.playlists.first { $0.id == playlistID }?.trackIDs, [local1.id, local2.id])
+        XCTAssertEqual(store.favourites, [local1.id, local2.id])
+        XCTAssertEqual(store.metadataOverrides[local1.id]?.title, "Alpha Custom")
+        XCTAssertEqual(store.folderOrders[LibraryStore.folderKey(rootID: partialLocalRoot.id, path: "")]?.customTrackIDs, [local2.id, local1.id])
+        XCTAssertEqual(queues.active.trackIDs, [local1.id, local2.id])
+        XCTAssertEqual(history.count(for: local1.id), 1)
+        XCTAssertEqual(history.count(for: local2.id), 1)
+        XCTAssertEqual(store.mergedFolderRedirects[cloudRoot.id], FolderRef(root: partialLocalRoot.id, path: ""))
     }
 
     func testMergeCloudRootIntoExistingLocalSubfolderKeepsSingleRootAndRemapsState() async throws {

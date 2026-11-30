@@ -185,6 +185,29 @@ public sealed class CloudExporter
         }
     }
 
+    private static bool TryResolveExistingTrackedFile(string destinationFolder, string? trackedRelativePath)
+    {
+        if (string.IsNullOrWhiteSpace(trackedRelativePath)) return false;
+        string clean = trackedRelativePath.Replace('\\', '/').Trim('/');
+        if (clean.Length == 0) return false;
+        string[] parts = clean.Split('/');
+        if (parts.Length == 0 || parts.Any(p => p.Length == 0 || p == "." || p == ".."))
+        {
+            return false;
+        }
+
+        string baseFull = Path.GetFullPath(destinationFolder);
+        string candidateFull = Path.GetFullPath(Path.Combine(new[] { baseFull }.Concat(parts).ToArray()));
+        string baseWithSep = baseFull.EndsWith(Path.DirectorySeparatorChar)
+            ? baseFull
+            : baseFull + Path.DirectorySeparatorChar;
+        if (!candidateFull.StartsWith(baseWithSep, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        return File.Exists(candidateFull);
+    }
+
     public async Task<CloudExportResult> ExportPlaylistAsync(
         LibraryRoot root,
         IReadOnlyList<Track> tracks,
@@ -230,11 +253,19 @@ public sealed class CloudExporter
 
             try
             {
-                string targetDir = ResolveTargetSubdirectory(destinationFolder, track.FolderPath, isRelativeFilePath: false);
-                string destPath = await ExportTrackAsync(track, root, targetDir, trackProgress, ct).ConfigureAwait(false);
                 string trackKey = !string.IsNullOrWhiteSpace(track.RemoteTrackId)
                     ? track.RemoteTrackId!
                     : track.RelativePath;
+                if (!string.IsNullOrWhiteSpace(trackKey) &&
+                    trackedMap.TryGetValue(trackKey, out string? existingRel) &&
+                    TryResolveExistingTrackedFile(destinationFolder, existingRel))
+                {
+                    savedCount++;
+                    continue;
+                }
+
+                string targetDir = ResolveTargetSubdirectory(destinationFolder, track.FolderPath, isRelativeFilePath: false);
+                string destPath = await ExportTrackAsync(track, root, targetDir, trackProgress, ct).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(trackKey))
                 {
                     trackedMap[trackKey] = Path.GetRelativePath(destinationFolder, destPath).Replace('\\', '/');

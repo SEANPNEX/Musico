@@ -416,7 +416,10 @@ public sealed class DownloadManager
             string? libraryNote = null;
             Guid? resolvedTargetRootId = null;
             string? resolvedTargetRelPath = null;
-            bool shouldMergeCloudRoot = root.Kind.IsCloud() && isWholeRootExport;
+            int expectedCloudTracks = tracks.Count(t => t.IsCloud);
+            bool exportSucceededCompletely = result.FailedCount == 0 && result.SavedCount >= expectedCloudTracks;
+            bool shouldMergeCloudRoot = root.Kind.IsCloud() && isWholeRootExport && exportSucceededCompletely;
+            bool keptCloudRootOnPartial = root.Kind.IsCloud() && isWholeRootExport && !exportSucceededCompletely;
 
             if (addToLibrary && result.SavedCount > 0)
             {
@@ -435,6 +438,10 @@ public sealed class DownloadManager
                     libraryNote = wasAlreadyIndexed
                         ? L.Get("SaveCloud_LibraryRescanned")
                         : L.Get("SaveCloud_AddedToLibrary");
+                    if (keptCloudRootOnPartial)
+                    {
+                        libraryNote = $"{libraryNote} {L.Get("SaveCloud_PartialCloudKept")}";
+                    }
                 }
                 catch (Exception libEx)
                 {
@@ -455,6 +462,10 @@ public sealed class DownloadManager
                         resolvedTargetRelPath = loc.RelativePath;
                     }
                     libraryNote = L.Get("SaveCloud_LibraryRescanned");
+                    if (keptCloudRootOnPartial)
+                    {
+                        libraryNote = $"{libraryNote} {L.Get("SaveCloud_PartialCloudKept")}";
+                    }
                 }
                 catch
                 {

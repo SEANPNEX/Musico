@@ -446,7 +446,7 @@ class CloudExporter(
 
         override fun exists(fileName: String, subPath: String): Boolean {
             val target = resolveSubfolderFile(dir, subPath)
-            return File(target, fileName).exists()
+            return File(target, fileName).isFile
         }
 
         override fun loadManifest(): CloudFolderManifest? = Companion.loadManifest(dir)
@@ -606,6 +606,16 @@ class CloudExporter(
         }
     }
 
+    private fun parseSafeManifestRelativePath(raw: String): Pair<String, String>? {
+        val clean = raw.replace('\\', '/').trim('/')
+        if (clean.isEmpty()) return null
+        val parts = clean.split('/')
+        if (parts.any { it.isEmpty() || it == "." || it == ".." }) return null
+        val fileName = parts.last()
+        val subPath = if (parts.size > 1) parts.dropLast(1).joinToString("/") else ""
+        return subPath to fileName
+    }
+
     private suspend fun exportPlaylistToSink(
         tracks: List<Track>,
         root: LibraryRoot?,
@@ -632,6 +642,13 @@ class CloudExporter(
                 )
             )
             try {
+                val trackKey = track.remoteTrackId ?: track.relativePath
+                val existingRel = if (trackKey.isNotEmpty()) trackedMap[trackKey] else null
+                val existingParts = existingRel?.let(::parseSafeManifestRelativePath)
+                if (existingParts != null && sink.exists(existingParts.second, existingParts.first)) {
+                    savedCount += 1
+                    continue
+                }
                 val subPath = if (preserveSubfolders) {
                     sanitizeRelativeSubPath(track.folderPath)
                 } else {
@@ -656,7 +673,6 @@ class CloudExporter(
                     )
                 }
                 sink.existingNamesForSubfolder(subPath).add(savedName)
-                val trackKey = track.remoteTrackId ?: track.relativePath
                 if (trackKey.isNotEmpty()) {
                     trackedMap[trackKey] = if (subPath.isEmpty()) savedName else "$subPath/$savedName"
                 }

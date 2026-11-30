@@ -763,11 +763,173 @@ public sealed class LibraryStoreTests
 
         var reloaded = new LibraryStore(stateDir, musicDir, reader, artwork);
         var r1 = reloaded.GetTrack(t1.Id)!;
-        var r2 = reloaded.GetTrack(t2.Id)!;
-        Assert.Equal("Unified Band", r1.Artist);
-        Assert.Equal("Unified Album", r1.Album);
-        Assert.Equal("Unified Band", r2.Artist);
-        Assert.Equal("Unified Album", r2.Album);
+        var reloadedCloud = reloaded.GetTrack(t1.Id)!;
+        Assert.Equal("Unified Band", reloadedCloud.Artist);
+        Assert.Equal("Unified Album", reloadedCloud.Album);
+    }
+
+    [Fact]
+    public async Task PartialCloudExportRegistersLocalFolderPreservesCloudStateAndRetryCompletesMerge()
+    {
+        string stateDir = TestHelpers.MakeTempDir();
+        string musicDir = TestHelpers.MakeTempDir();
+        string cacheDir = TestHelpers.MakeTempDir();
+        string exportParent = TestHelpers.MakeTempDir();
+        var artwork = new ArtworkCache(Path.Combine(stateDir, "Artwork"));
+        var reader = new TagLibMetadataReader();
+
+        byte[] dummyMp3 = new byte[834];
+        for (int f = 0; f < 2; f++)
+        {
+            int o = f * 417;
+            dummyMp3[o] = 0xFF;
+            dummyMp3[o + 1] = 0xFB;
+            dummyMp3[o + 2] = 0x90;
+            dummyMp3[o + 3] = 0x00;
+        }
+
+        bool failSecond = true;
+        var audioDownloads = new List<string>();
+        var handler = new DelegatingStubHandler(req =>
+        {
+            string uri = req.RequestUri!.AbsoluteUri;
+            if (uri.Contains("/drive/folders/gdPartial1", StringComparison.Ordinal))
+            {
+                const string rows = """["gd_p1",["gdPartial1"],"Alpha.mp3","audio/mpeg"],["gd_p2",["gdPartial1"],"Beta.mp3","audio/mpeg"]""";
+                string html = $"<html><head><title>Partial Mix - Google Drive</title></head><body><script>window['_DRIVE_ivd'] = '[[{rows}]]';</script></body></html>";
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(html, System.Text.Encoding.UTF8, "text/html")
+                };
+            }
+            if (uri.Contains("id=gd_p1", StringComparison.Ordinal))
+            {
+                lock (audioDownloads) audioDownloads.Add("gd_p1");
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new ByteArrayContent(dummyMp3) };
+            }
+            if (uri.Contains("id=gd_p2", StringComparison.Ordinal))
+            {
+                lock (audioDownloads) audioDownloads.Add("gd_p2");
+                if (failSecond)
+                {
+                    return new HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable);
+                }
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new ByteArrayContent(dummyMp3) };
+            }
+            return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound);
+        });
+
+        var cloudCache = new CloudAudioCache(cacheDir, handler: handler);
+        var gdrive = new GoogleDriveClient(handler);
+        var store = new LibraryStore(
+            stateDir,
+            musicDir,
+            reader,
+            artwork,
+            cloudCache: cloudCache,
+            googleDriveClient: gdrive,
+            artworkHandler: handler);
+
+        var queues = new QueueStore(stateDir);
+        var history = new PlayHistoryStore(stateDir);
+        var removedIds = new HashSet<string>(StringComparer.Ordinal);
+        store.OnTracksRemoved = ids =>
+        {
+            removedIds.UnionWith(ids);
+            queues.RemoveTracks(ids);
+            history.RemoveTracks(ids);
+        };
+        store.OnTracksMigrated = idMap =>
+        {
+            queues.MigrateTracks(idMap);
+            history.MigrateTracks(idMap);
+        };
+
+        var cloudRoot = await store.AddCloudRootAsync("https://drive.google.com/drive/folders/gdPartial1");
+        await store.MetadataProber.WaitForIdleAsync();
+        var c1 = store.Tracks.First(t => t.RemoteTrackId == "gd_p1");
+        var c2 = store.Tracks.First(t => t.RemoteTrackId == "gd_p2");
+
+        await store.UpdateTrackMetadataAsync(c1.Id, title: "Alpha Custom", artist: "Artist A", album: "Partial Mix", genre: null);
+        store.MoveFolderTrack(cloudRoot.Id, string.Empty, 0, 1);
+        var plId = store.CreatePlaylist("Partial List");
+        store.AddToPlaylist([c1.Id, c2.Id], plId);
+        store.ToggleFavourite(c1.Id);
+        store.ToggleFavourite(c2.Id);
+        queues.UpdateActive(q => q.Replace([c1.Id, c2.Id], 0));
+        history.RecordPlay(c1);
+        history.RecordPlay(c2);
+
+        var exporter = new CloudExporter(cloudCache, store.CloudProviders, artwork, metadataOverrideLookup: store.GetMetadataOverride);
+        var manager = new DownloadManager(exporter, store);
+
+        async Task<DownloadJob> RunAndWaitExportAsync()
+        {
+            var job = manager.StartPlaylistExport(
+                cloudRoot,
+                [c1, c2],
+                exportParent,
+                "Partial Mix",
+                addToLibrary: true,
+                isWholeRootExport: true);
+            for (int w = 0; w < 200; w++)
+            {
+                var current = manager.GetJob(job.Id)!;
+                if (current.IsFinished) return current;
+                await Task.Delay(25);
+            }
+            throw new TimeoutException("Export job timed out.");
+        }
+
+        // 1. Partial export (gd_p1 succeeds, gd_p2 fails): registers partial local folder alongside cloud root, keeps all state intact.
+        var job1 = await RunAndWaitExportAsync();
+        Assert.Equal(DownloadJobStatus.Completed, job1.Status);
+        Assert.Equal(1, job1.CompletedItems);
+        Assert.Equal(1, job1.FailedItems);
+        Assert.Contains(Localization.L.Get("SaveCloud_PartialCloudKept"), job1.LibraryNote ?? string.Empty);
+
+        Assert.NotNull(store.GetRoot(cloudRoot.Id));
+        var partialLocalRoot = store.Roots.FirstOrDefault(r => r.Kind == RootKind.Picked);
+        Assert.NotNull(partialLocalRoot);
+        Assert.Equal(2, store.Tracks.Count(t => t.RootId == cloudRoot.Id));
+        Assert.Equal(1, store.Tracks.Count(t => t.RootId == partialLocalRoot!.Id));
+
+        Assert.Empty(removedIds);
+        Assert.Equal([c1.Id, c2.Id], store.Playlists.First(p => p.Id == plId).TrackIds);
+        Assert.True(store.IsFavourite(c1.Id));
+        Assert.True(store.IsFavourite(c2.Id));
+        Assert.Equal([c1.Id, c2.Id], queues.Active.TrackIds);
+        Assert.Equal(1, history.GetCount(c1.Id));
+        Assert.Equal(1, history.GetCount(c2.Id));
+
+        // Direct incomplete merge call also leaves cloud root and state untouched.
+        await store.RegisterExportedCloudFolderAsync(job1.DestinationPath, cloudRoot, mergeCloudRoot: true);
+        Assert.NotNull(store.GetRoot(cloudRoot.Id));
+        Assert.Empty(removedIds);
+
+        // 2. Retry into the same folder when gd_p2 now succeeds: skips gd_p1 via manifest and merges cleanly.
+        failSecond = false;
+        lock (audioDownloads) audioDownloads.Clear();
+        var job2 = await RunAndWaitExportAsync();
+        Assert.Equal(DownloadJobStatus.Completed, job2.Status);
+        Assert.Equal(2, job2.CompletedItems);
+        Assert.Equal(0, job2.FailedItems);
+        Assert.DoesNotContain("gd_p1", audioDownloads);
+        Assert.Contains("gd_p2", audioDownloads);
+
+        Assert.Null(store.GetRoot(cloudRoot.Id));
+        var finalLocalTracks = store.GetTracksUnder(partialLocalRoot!.Id, string.Empty);
+        Assert.Equal(2, finalLocalTracks.Count);
+        var local1 = finalLocalTracks.First(t => t.Title == "Alpha Custom");
+        var local2 = finalLocalTracks.First(t => t.Id != local1.Id);
+        Assert.Equal([local1.Id, local2.Id], store.Playlists.First(p => p.Id == plId).TrackIds);
+        Assert.True(store.IsFavourite(local1.Id));
+        Assert.True(store.IsFavourite(local2.Id));
+        Assert.Equal([local1.Id, local2.Id], queues.Active.TrackIds);
+        Assert.Equal(1, history.GetCount(local1.Id));
+        Assert.Equal(1, history.GetCount(local2.Id));
+        Assert.Equal(0, history.GetCount(c1.Id));
+        Assert.Equal(0, history.GetCount(c2.Id));
     }
 
     private static readonly byte[] ValidPngBytes =

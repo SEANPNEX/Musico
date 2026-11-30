@@ -741,6 +741,19 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         var manifest = CloudExporter.LoadManifest(target);
         var trackIdMap = BuildCloudToLocalTrackIdMap(oldCloudTracks, localTracks, targetRelPath, manifest);
 
+        var oldCloudTrackIds = new HashSet<string>(oldCloudTracks.Select(t => t.Id), StringComparer.Ordinal);
+        var unmappedCloudTrackIds = new HashSet<string>(
+            oldCloudTrackIds.Where(id => !trackIdMap.ContainsKey(id)),
+            StringComparer.Ordinal);
+        if (oldCloudTracks.Count == 0 || unmappedCloudTrackIds.Count > 0)
+        {
+            if (matchedExisting)
+            {
+                NotifyFolderAddedByPath(target);
+            }
+            return;
+        }
+
         MigrateCloudFolderPrefsToLocal(cloudRoot.Id, targetRootId, targetRelPath);
 
         if (trackIdMap.Count > 0)
@@ -791,11 +804,6 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         }
         _roots = nextRoots;
 
-        var oldCloudTrackIds = new HashSet<string>(oldCloudTracks.Select(t => t.Id), StringComparer.Ordinal);
-        var unmappedCloudTrackIds = new HashSet<string>(
-            oldCloudTrackIds.Where(id => !trackIdMap.ContainsKey(id)),
-            StringComparer.Ordinal);
-
         if (oldCloudTrackIds.Count > 0)
         {
             _tracks = _tracks.Where(t => t.RootId != cloudRoot.Id).ToList();
@@ -804,11 +812,6 @@ public sealed class LibraryStore : ObservableStore, IDisposable
 
         RemoveFolderPrefsForRoot(cloudRoot.Id);
         RebuildIndex();
-
-        if (unmappedCloudTrackIds.Count > 0)
-        {
-            Forget(unmappedCloudTrackIds);
-        }
 
         SaveLibrary();
         CloudRootMerged?.Invoke(cloudRoot.Id, targetRootId, targetRelPath);

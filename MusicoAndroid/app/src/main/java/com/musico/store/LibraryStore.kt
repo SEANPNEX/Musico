@@ -1005,10 +1005,10 @@ class LibraryStore(
             manifest = manifest,
         )
         val oldCloudTrackIds = oldCloudTracks.mapTo(HashSet()) { it.id }
-
-        activeCloudSyncJobs.remove(cloudRootId)?.cancel()
-        cloudPriorityPaths.remove(cloudRootId)
-        knownCloudSubfolders.remove(cloudRootId)
+        val preMergeUnmapped = oldCloudTrackIds - trackIdMap.keys
+        if (oldCloudTracks.isEmpty() || preMergeUnmapped.isNotEmpty()) {
+            return false
+        }
 
         var playlistsUpdated = false
         synchronized(stateLock) {
@@ -1016,6 +1016,14 @@ class LibraryStore(
             if (current.roots.none { it.id == cloudRootId } || current.roots.none { it.id == targetRootId }) {
                 return false
             }
+            val liveCloudIds = current.tracks.filter { it.rootId == cloudRootId }.mapTo(HashSet()) { it.id }
+            if (liveCloudIds.isEmpty() || liveCloudIds.any { it !in trackIdMap }) {
+                return false
+            }
+
+            activeCloudSyncJobs.remove(cloudRootId)?.cancel()
+            cloudPriorityPaths.remove(cloudRootId)
+            knownCloudSubfolders.remove(cloudRootId)
 
             val oldCloudById = oldCloudTracks.associateBy { it.id }
             for ((oldId, newId) in trackIdMap) {

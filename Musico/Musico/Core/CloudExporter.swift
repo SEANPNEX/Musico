@@ -141,6 +141,28 @@ enum CloudExporter {
         )
     }
 
+    private static func existingTrackedFileURL(relativePath: String, under destinationURL: URL) -> URL? {
+        let normalized = relativePath
+            .replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !normalized.isEmpty else { return nil }
+        let parts = normalized.split(separator: "/").map(String.init)
+        guard !parts.isEmpty, !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+            return nil
+        }
+        let baseStd = destinationURL.standardizedFileURL
+        let candidate = parts.reduce(baseStd) { partial, part in
+            partial.appendingPathComponent(part, isDirectory: false)
+        }.standardizedFileURL
+        let basePrefix = baseStd.path.hasSuffix("/") ? baseStd.path : (baseStd.path + "/")
+        guard candidate.path.hasPrefix(basePrefix) else { return nil }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir), !isDir.boolValue else {
+            return nil
+        }
+        return candidate
+    }
+
     static func exportPlaylist(
         root: LibraryRoot,
         tracks: [Track],
@@ -204,6 +226,13 @@ enum CloudExporter {
                 totalBytes: nil,
                 bytesPerSecond: 0
             ))
+            let trackKey = track.remoteTrackID ?? track.relativePath
+            if !trackKey.isEmpty,
+               let existingRel = trackedMap[trackKey],
+               existingTrackedFileURL(relativePath: existingRel, under: destinationURL) != nil {
+                savedCount += 1
+                continue
+            }
             do {
                 let cachedURL = try await cache.resolveAndCache(
                     track: track,

@@ -32,6 +32,7 @@ final class DownloadJob: Identifiable {
     var destinationURL: URL?
     var exportSummary: CloudExporter.ExportSummary?
     var updateSummary: CloudExporter.CloudUpdateSummary?
+    var keptCloudRootOnPartialFailure: Bool = false
 
     init(kind: Kind, title: String, totalTracks: Int = 0, currentTrackTitle: String = "") {
         self.kind = kind
@@ -151,14 +152,18 @@ final class DownloadManager {
                 let shouldRegister = result.savedCount > 0 && (library.map { lib in
                     addToLibrary || lib.containsLocalURL(result.destinationURL)
                 } ?? false)
+                let exportSucceededCompletely = result.failedCount == 0 && result.savedCount >= cloudTracks.count
                 if shouldRegister, let library, FileManager.default.fileExists(atPath: result.destinationURL.path) {
-                    let shouldMergeCloudRoot = root.kind.isCloud && isWholeRootExport
+                    let shouldMergeCloudRoot = root.kind.isCloud && isWholeRootExport && exportSucceededCompletely
                     do {
                         try await library.registerExportedCloudFolder(
                             destinationURL: result.destinationURL,
                             from: root,
                             mergeCloudRoot: shouldMergeCloudRoot
                         )
+                        if root.kind.isCloud && isWholeRootExport && !exportSucceededCompletely {
+                            job.keptCloudRootOnPartialFailure = true
+                        }
                     } catch {
                         job.errors.append(L10n.tr("Saved songs, but couldn’t add folder to library: %@", error.localizedDescription))
                     }

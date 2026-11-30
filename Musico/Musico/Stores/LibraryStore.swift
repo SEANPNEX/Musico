@@ -677,6 +677,15 @@ final class LibraryStore {
                 manifest: manifest
             )
 
+            let unmappedIDs = Set(cloudTracksSnapshot.map(\.id)).subtracting(trackIDMap.keys)
+            guard !cloudTracksSnapshot.isEmpty, unmappedIDs.isEmpty else {
+                // Keep the cloud root and user state intact when any cloud track is missing locally.
+                if createdStandaloneRootID == nil {
+                    onFolderAdded?(folderName, tracks(under: targetRootID, path: targetRelPath).map(\.id))
+                }
+                return
+            }
+
             let oldFolderKey = Self.folderKey(rootID: cloudRoot.id, path: "")
             let newFolderKey = Self.folderKey(rootID: targetRootID, path: targetRelPath)
             if oldFolderKey != newFolderKey, var oldOrder = folderOrders.removeValue(forKey: oldFolderKey) {
@@ -712,12 +721,8 @@ final class LibraryStore {
                 roots.insert(standaloneRoot, at: insertIdx)
             }
 
-            let unmappedIDs = Set(cloudTracksSnapshot.map(\.id)).subtracting(trackIDMap.keys)
             let remainingTracks = tracks.filter { $0.rootID != cloudRoot.id }
             publish(remainingTracks)
-            if !unmappedIDs.isEmpty {
-                forget(unmappedIDs)
-            }
             mergedFolderRedirects[cloudRoot.id] = FolderRef(root: targetRootID, path: targetRelPath)
             onFolderAdded?(folderName, tracks(under: targetRootID, path: targetRelPath).map(\.id))
         } else if createdStandaloneRootID == nil {

@@ -481,6 +481,7 @@ enum L10n {
         "Summary": "完成摘要",
         "Saved %@ to “%@”": "已保存 %@到“%@”",
         "%@ failed to download.": "有 %@下载失败。",
+        "Original cloud folder was kept so playlists and history stay intact. Retry export to finish merging.": "原云端文件夹已保留以保护歌单和播放记录，重试导出即可完成合并。",
         "Save Cloud Playlist": "保存云端歌单",
         "Saved songs, but couldn’t add folder to library: %@": "歌曲已保存，但无法将文件夹添加到资料库：%@",
         "Export cancelled.": "已取消导出。",

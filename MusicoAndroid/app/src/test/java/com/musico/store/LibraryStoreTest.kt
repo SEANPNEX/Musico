@@ -2010,6 +2010,177 @@ class LibraryStoreTest {
         assertEquals("Unified Album", reloadedCloud.album)
     }
 
+    @Test
+    fun partialCloudExportRegistersLocalFolderPreservesCloudStateAndRetryCompletesMerge() = runBlocking {
+        val registry = CloudProviderRegistry()
+        registry.registerExtensionProvider(
+            object : CloudSourceProvider {
+                override val providerId: String = "ext.partial-merge"
+                override val rootKind: RootKind = RootKind.CLOUD_EXTENSION
+                override val cloudSourceSlug: String = providerId
+                override val displayName: String = "PartialMerge"
+                override val badgeLabel: String = "PM"
+                override val isBuiltin: Boolean = false
+                override val supportsTree: Boolean = false
+                override val supportsCookie: Boolean = false
+                override val usesFlatCloudListing: Boolean = true
+                override fun canHandle(rawInput: String): CloudUrlMatch? =
+                    if (rawInput.startsWith("https://pm.test/")) CloudUrlMatch(rawInput.trim(), rawInput.substringAfterLast('/')) else null
+
+                override suspend fun fetchCollection(sourceUrl: String, cookie: String?): CloudPlaylistResult =
+                    CloudPlaylistResult(
+                        source = providerId,
+                        remoteId = sourceUrl.substringAfterLast('/'),
+                        title = "Partial Mix",
+                        tracks = listOf(
+                            CloudTrackMetadata("r_1", "Alpha", "Art A", "Partial Mix", 80.0),
+                            CloudTrackMetadata("r_2", "Beta", "Art B", "Partial Mix", 90.0),
+                        ),
+                    )
+
+                override suspend fun resolveStream(
+                    remoteTrackId: String,
+                    relativePath: String?,
+                    cookie: String?,
+                    forceRefresh: Boolean,
+                    quality: String?,
+                    purpose: CloudStreamPurpose,
+                ): ResolvedStream = ResolvedStream("https://cdn.pm.test/$remoteTrackId.m4a", mimeType = "audio/mp4")
+            }
+        )
+
+        val store = LibraryStore(
+            directory = stateDir,
+            appFolderDir = docsDir,
+            reader = reader,
+            artwork = ArtworkCache(File(stateDir, "artwork")),
+            context = null,
+            providerRegistry = registry,
+        )
+        val queueStore = QueueStore(stateDir)
+        val historyStore = PlayHistoryStore(stateDir)
+        val removedIds = mutableSetOf<String>()
+        store.onTracksRemoved = { removedIds.addAll(it) }
+        store.onTracksRemapped = { idMap ->
+            queueStore.remapTracks(idMap)
+            historyStore.remapTracks(idMap)
+        }
+
+        assertTrue(store.addCloudRoot("https://pm.test/mix1").isSuccess)
+        val cloudRoot = store.state.value.roots.first { it.kind.isCloud }
+        val cTracks = store.tracksUnder(cloudRoot.id, "")
+        val cAlpha = cTracks.first { it.title == "Alpha" }
+        val cBeta = cTracks.first { it.title == "Beta" }
+
+        store.setFolderTrackOrder(cloudRoot.id, "", listOf(cBeta.id, cAlpha.id))
+        store.updateTrackMetadata(cAlpha.id, title = "Alpha Custom", artist = "Art A", album = "Partial Mix", genre = null)
+        val plId = store.createPlaylist("Partial Playlist")
+        store.addToPlaylist(listOf(cAlpha.id, cBeta.id), plId)
+        store.toggleFavourite(cAlpha.id)
+        store.toggleFavourite(cBeta.id)
+        queueStore.update(queueStore.active.id) { it.replace(listOf(cAlpha.id, cBeta.id), 0) }
+        historyStore.recordPlay(cAlpha.id, 1_000L)
+        historyStore.recordPlay(cBeta.id, 2_000L)
+
+        var failBeta = true
+        val downloadedUrls = mutableListOf<String>()
+        val exporter = CloudExporter(
+            context = null,
+            cloudResolver = CloudStreamResolver(registry),
+            downloader = CloudStreamDownloader { url, _, out ->
+                downloadedUrls.add(url)
+                if (failBeta && url.contains("r_2")) error("Simulated download failure for r_2")
+                out.write("audio:$url".toByteArray())
+            },
+            providerRegistry = registry,
+        )
+        val dm = CloudDownloadManager(libraryStore = store, cloudExporter = exporter)
+        suspend fun awaitJob(id: String) {
+            withTimeout(5_000L) {
+                while (dm.job(id)?.isActive != false) delay(15L)
+            }
+        }
+
+        val exportParent = tempFolder.newFolder("partial_exports")
+        val job1 = dm.startPlaylistExport(
+            tracks = listOf(cAlpha, cBeta),
+            root = cloudRoot,
+            parentDir = exportParent,
+            folderName = "Partial Mix",
+            addToLibrary = true,
+            isWholeRootExport = true,
+        )
+        awaitJob(job1)
+
+        val finished1 = dm.job(job1)!!
+        assertEquals(1, finished1.exportSummary?.savedCount)
+        assertEquals(1, finished1.exportSummary?.failedCount)
+        assertTrue(finished1.keptCloudRootOnPartialFailure)
+
+        // Partial local root IS registered alongside the untouched cloud root.
+        assertTrue(store.state.value.roots.any { it.id == cloudRoot.id })
+        val partialLocalRoot = store.state.value.roots.firstOrNull { it.kind == RootKind.PICKED }
+        assertNotNull(partialLocalRoot)
+        assertEquals(1, store.tracksUnder(partialLocalRoot!!.id, "").size)
+        assertEquals(2, store.tracksUnder(cloudRoot.id, "").size)
+
+        // Zero user state lost across playlists, favourites, queues, overrides, folder order, and history.
+        assertTrue(removedIds.isEmpty())
+        assertEquals(listOf(cAlpha.id, cBeta.id), store.state.value.playlists.first { it.id == plId }.trackIds)
+        assertEquals(setOf(cAlpha.id, cBeta.id), store.state.value.favourites)
+        assertEquals("Alpha Custom", store.track(cAlpha.id)?.title)
+        assertEquals(listOf(cBeta.id, cAlpha.id), store.state.value.folderTrackOrders["${cloudRoot.id}\u001F"])
+        assertEquals(listOf(cAlpha.id, cBeta.id), queueStore.active.trackIds)
+        assertEquals(1, historyStore.count(cAlpha.id))
+        assertEquals(1, historyStore.count(cBeta.id))
+        assertNull(store.lastCloudMerge.value)
+
+        // Direct merge with an incomplete local folder returns false and preserves everything.
+        assertFalse(
+            store.finalizeCloudRootMergeAfterExport(
+                cloudRootId = cloudRoot.id,
+                targetRootId = partialLocalRoot.id,
+                targetRelPath = "",
+                placeTargetRootAtCloudIndex = true,
+            )
+        )
+        assertTrue(store.state.value.roots.any { it.id == cloudRoot.id })
+        assertTrue(removedIds.isEmpty())
+
+        // Retry into the same folder with r_2 now succeeding: skips r_1 via manifest and completes merge cleanly.
+        failBeta = false
+        downloadedUrls.clear()
+        val job2 = dm.startPlaylistExport(
+            tracks = listOf(cAlpha, cBeta),
+            root = cloudRoot,
+            parentDir = exportParent,
+            folderName = "Partial Mix",
+            addToLibrary = true,
+            isWholeRootExport = true,
+        )
+        awaitJob(job2)
+
+        val finished2 = dm.job(job2)!!
+        assertEquals(2, finished2.exportSummary?.savedCount)
+        assertEquals(0, finished2.exportSummary?.failedCount)
+        assertFalse(finished2.keptCloudRootOnPartialFailure)
+        assertEquals(listOf("https://cdn.pm.test/r_2.m4a"), downloadedUrls)
+
+        assertFalse(store.state.value.roots.any { it.id == cloudRoot.id })
+        val mergedTracks = store.tracksUnder(partialLocalRoot.id, "")
+        assertEquals(2, mergedTracks.size)
+        val lBeta = mergedTracks[0]
+        val lAlpha = mergedTracks[1]
+        assertEquals("Alpha Custom", lAlpha.title)
+        assertEquals(listOf(lAlpha.id, lBeta.id), store.state.value.playlists.first { it.id == plId }.trackIds)
+        assertEquals(setOf(lAlpha.id, lBeta.id), store.state.value.favourites)
+        assertEquals(listOf(lAlpha.id, lBeta.id), queueStore.active.trackIds)
+        assertEquals(1, historyStore.count(lAlpha.id))
+        assertEquals(1, historyStore.count(lBeta.id))
+        assertEquals(cloudRoot.id, store.lastCloudMerge.value?.cloudRootId)
+        assertEquals(partialLocalRoot.id, store.lastCloudMerge.value?.targetRootId)
+    }
+
     private fun createValidPngBytes(): ByteArray = byteArrayOf(
         0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
     )

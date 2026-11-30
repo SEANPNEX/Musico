@@ -1805,6 +1805,13 @@ private fun SaveCloudPlaylistDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                    if (activeJob.keptCloudRootOnPartialFailure) {
+                        Text(
+                            text = strings.partialExportKeptCloudFolder,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     if (summary.errors.isNotEmpty()) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             summary.errors.take(5).forEach { msg ->

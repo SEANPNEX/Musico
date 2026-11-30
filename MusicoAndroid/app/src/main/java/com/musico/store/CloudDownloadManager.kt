@@ -55,6 +55,7 @@ data class CloudDownloadJob(
     val libraryAddAttempted: Boolean = false,
     val libraryUpdated: Boolean = false,
     val libraryAddError: Throwable? = null,
+    val keptCloudRootOnPartialFailure: Boolean = false,
     val errorMessage: String? = null,
     val locationUnavailable: Boolean = false,
     val createdAtEpochMs: Long = System.currentTimeMillis(),
@@ -95,6 +96,7 @@ class CloudDownloadManager(
         root = root,
         folderName = folderName,
         addToLibrary = addToLibrary,
+        isWholeRootExport = isWholeRootExport,
         onSavedWithoutLibrary = onSavedWithoutLibrary,
         runExport = { onProgress ->
             cloudExporter.exportPlaylist(
@@ -112,8 +114,7 @@ class CloudDownloadManager(
                 libraryStore.isUriInsideIndexedRoot(parentUri)
             }
         },
-        addTargetToLibrary = { res ->
-            val mergeCloudRoot = isWholeRootExport && root?.kind?.isCloud == true
+        addTargetToLibrary = { res, mergeCloudRoot ->
             val isDirectFileDir = parentUri.scheme == "file" && res.targetDir != null
             if (isDirectFileDir) {
                 libraryStore.addLocalFolder(
@@ -146,6 +147,7 @@ class CloudDownloadManager(
         root = root,
         folderName = folderName,
         addToLibrary = addToLibrary,
+        isWholeRootExport = isWholeRootExport,
         onSavedWithoutLibrary = onSavedWithoutLibrary,
         runExport = { onProgress ->
             cloudExporter.exportPlaylist(
@@ -160,8 +162,7 @@ class CloudDownloadManager(
             val dir = res.targetDir ?: File(parentDir, res.savedFolderName ?: folderName)
             libraryStore.isDirectoryInsideIndexedRoot(dir)
         },
-        addTargetToLibrary = { res ->
-            val mergeCloudRoot = isWholeRootExport && root?.kind?.isCloud == true
+        addTargetToLibrary = { res, mergeCloudRoot ->
             val dir = res.targetDir ?: File(parentDir, res.savedFolderName ?: folderName)
             libraryStore.addLocalFolder(
                 dir = dir,
@@ -177,10 +178,11 @@ class CloudDownloadManager(
         root: LibraryRoot?,
         folderName: String,
         addToLibrary: Boolean,
+        isWholeRootExport: Boolean,
         onSavedWithoutLibrary: ((String) -> Unit)?,
         runExport: suspend (onProgress: (CloudExportProgress) -> Unit) -> CloudExportSummary,
         isTargetAlreadyIndexed: (CloudExportSummary) -> Boolean,
-        addTargetToLibrary: suspend (CloudExportSummary) -> Result<Unit>,
+        addTargetToLibrary: suspend (CloudExportSummary, Boolean) -> Result<Unit>,
     ): String {
         val jobId = UUID.randomUUID().toString()
         val displayTitle = folderName.trim().ifEmpty { root?.name ?: "Cloud Playlist" }
@@ -194,18 +196,27 @@ class CloudDownloadManager(
         )
         prependJob(initial)
 
+        val expectedCloudCount = tracks.count { it.isCloud }
         val coroutineJob = scope.launch {
             try {
                 val res = runExport { progress -> applyProgress(jobId, progress) }
                 var addAttempted = false
                 var libUpdated = false
                 var addErr: Throwable? = null
+                val exportSucceededCompletely = res.failedCount == 0 && res.savedCount >= expectedCloudCount
+                val shouldMergeCloudRoot = isWholeRootExport &&
+                    root?.kind?.isCloud == true &&
+                    exportSucceededCompletely
+                var keptCloudRootOnPartial = false
                 val targetIndexed = res.savedCount > 0 && isTargetAlreadyIndexed(res)
                 if (res.savedCount > 0 && (addToLibrary || targetIndexed)) {
                     addAttempted = addToLibrary
-                    val addResult = addTargetToLibrary(res)
+                    val addResult = addTargetToLibrary(res, shouldMergeCloudRoot)
                     libUpdated = addResult.isSuccess
                     addErr = addResult.exceptionOrNull()
+                    if (libUpdated && isWholeRootExport && root?.kind?.isCloud == true && !exportSucceededCompletely) {
+                        keptCloudRootOnPartial = true
+                    }
                 } else if (!addToLibrary && res.savedCount > 0) {
                     val savedName = res.savedFolderName?.trim()?.takeIf { it.isNotEmpty() }
                     if (savedName != null) {
@@ -224,6 +235,7 @@ class CloudDownloadManager(
                         libraryAddAttempted = addAttempted,
                         libraryUpdated = libUpdated,
                         libraryAddError = addErr,
+                        keptCloudRootOnPartialFailure = keptCloudRootOnPartial,
                     )
                 }
             } catch (cancel: CancellationException) {

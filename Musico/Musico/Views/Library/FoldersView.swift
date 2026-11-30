@@ -1277,6 +1277,11 @@ struct SaveCloudPlaylistSheet: View {
                             Text(L10n.tr("%@ failed to download.", L10n.songCount(summary.failedCount)))
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
+                            if activeJob?.keptCloudRootOnPartialFailure == true {
+                                Text(L10n.tr("Original cloud folder was kept so playlists and history stay intact. Retry export to finish merging."))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                             ForEach(Array(summary.errors.prefix(5).enumerated()), id: \.offset) { _, errorText in
                                 Text(errorText)
                                     .font(.caption)

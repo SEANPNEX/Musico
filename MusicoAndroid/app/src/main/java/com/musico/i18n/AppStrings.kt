@@ -518,6 +518,7 @@ interface AppStrings {
     val couldNotSaveSongFallback: String
     val unknownError: String
     val libraryUpdated: String
+    val partialExportKeptCloudFolder: String
 
     // Updater
     val checkingForUpdates: String
@@ -1279,6 +1280,8 @@ object EnStrings : AppStrings {
     override val couldNotSaveSongFallback = "Could not save song."
     override val unknownError = "Unknown error"
     override val libraryUpdated = "Library updated."
+    override val partialExportKeptCloudFolder =
+        "Original cloud folder was kept so playlists and history stay intact. Retry export to finish merging."
 
     override val checkingForUpdates = "Checking for Updates"
     override val youreUpToDate = "You’re Up to Date"
@@ -2028,6 +2031,8 @@ object ZhHansStrings : AppStrings {
     override val couldNotSaveSongFallback = "无法保存歌曲。"
     override val unknownError = "未知错误"
     override val libraryUpdated = "音乐库已更新。"
+    override val partialExportKeptCloudFolder =
+        "原云端文件夹已保留以保护歌单和播放记录，重试导出即可完成合并。"
 
     override val checkingForUpdates = "正在检查更新"
     override val youreUpToDate = "已是最新版本"
