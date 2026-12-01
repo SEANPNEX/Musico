@@ -225,6 +225,8 @@
     <sys:String x:Key="Str_Extensions_Subtitle">Install JavaScript source extensions (.musicoext, .musico.js, or .zip packs) to add custom cloud sources</sys:String>
     <sys:String x:Key="Str_Extensions_ImportFile">Import File...</sys:String>
     <sys:String x:Key="Str_Extensions_UrlPlaceholder">https://example.com/extension.musicoext</sys:String>
+    <sys:String x:Key="Str_Extensions_UrlTokenLabel">Token (optional):</sys:String>
+    <sys:String x:Key="Str_Extensions_UrlTokenPlaceholder">Optional Bearer token for private hosts (saved for same-host updates)</sys:String>
     <sys:String x:Key="Str_Extensions_ImportUrl">Import URL</sys:String>
     <sys:String x:Key="Str_Extensions_EmptyTitle">No Extensions Installed</sys:String>
     <sys:String x:Key="Str_Extensions_EmptyDesc">Import a .musicoext bundle, .musico.js script, or multi-plugin .zip pack from local files or an HTTPS URL to add custom cloud sources.</sys:String>
@@ -278,13 +280,13 @@
     <sys:String x:Key="Str_Settings_ThemeLight">Light</sys:String>
     <sys:String x:Key="Str_Settings_ThemeDark">Dark</sys:String>
     <sys:String x:Key="Str_Settings_BackgroundColor">Background Color</sys:String>
-    <sys:String x:Key="Str_Settings_BackgroundColorDesc">Preset window tint or custom hex/RGB color with adaptive text contrast</sys:String>
+    <sys:String x:Key="Str_Settings_BackgroundColorDesc">Preset window tint or custom HSB/hex color with adaptive text contrast</sys:String>
     <sys:String x:Key="Str_Settings_SidebarColor">Sidebar Background Color</sys:String>
     <sys:String x:Key="Str_Settings_SidebarColorDesc">Customize navigation and side panel color independently from main content</sys:String>
     <sys:String x:Key="Str_Settings_CustomColorHex">Hex Color</sys:String>
-    <sys:String x:Key="Str_Settings_ColorRed">R</sys:String>
-    <sys:String x:Key="Str_Settings_ColorGreen">G</sys:String>
-    <sys:String x:Key="Str_Settings_ColorBlue">B</sys:String>
+    <sys:String x:Key="Str_Settings_ColorHue">H</sys:String>
+    <sys:String x:Key="Str_Settings_ColorSaturation">S</sys:String>
+    <sys:String x:Key="Str_Settings_ColorBrightness">B</sys:String>
     <sys:String x:Key="Str_Settings_ForegroundAccent">Foreground &amp; Accent Color</sys:String>
     <sys:String x:Key="Str_Settings_ForegroundAccentDesc">Accent color for active highlights, sliders, and optional text color override</sys:String>
     <sys:String x:Key="Str_Settings_CustomAccentColor">Custom Accent</sys:String>

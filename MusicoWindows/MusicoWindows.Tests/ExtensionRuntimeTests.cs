@@ -1436,4 +1436,102 @@ public sealed class ExtensionRuntimeTests
         Assert.Equal("WinAccountUser", qrPoll.AccountName);
         Assert.Equal("WinAccountUser", store.GetAccountName(stagedQrFallback.Id));
     }
+
+    [Fact]
+    public async Task UrlImport_BearerTokenPersistsAndScopesUpdatesToHost()
+    {
+        string tempDir = TestHelpers.MakeTempDir();
+        string stateDir = TestHelpers.MakeTempDir();
+
+        byte[] BuildBundle(string fileTag, string id, string name, string version, string updateUrl)
+        {
+            string manifestJson = $$"""
+                {
+                  "apiVersion": 1,
+                  "id": "{{id}}",
+                  "name": "{{name}}",
+                  "version": "{{version}}",
+                  "updateUrl": "{{updateUrl}}",
+                  "capabilities": ["search"],
+                  "permissions": { "hosts": ["fixture.test"] }
+                }
+                """;
+            const string script = """
+                async function search() { return { items: [], hasMore: false }; }
+                module.exports = { search: search };
+                """;
+            string zipPath = CreateZipArchive(
+                Path.Combine(tempDir, $"{fileTag}.musicoext"),
+                ("manifest.json", System.Text.Encoding.UTF8.GetBytes(manifestJson)),
+                ("index.js", System.Text.Encoding.UTF8.GetBytes(script)));
+            return File.ReadAllBytes(zipPath);
+        }
+
+        byte[] sameHostV1 = BuildBundle("same_v1", "com.test.tok.samehost", "SameHost", "1.0.0", "https://plugins.private.test/samehost.musicoext");
+        byte[] sameHostV2 = BuildBundle("same_v2", "com.test.tok.samehost", "SameHost", "1.1.0", "https://plugins.private.test/samehost.musicoext");
+        byte[] crossHostV1 = BuildBundle("cross_v1", "com.test.tok.crosshost", "CrossHost", "1.0.0", "https://cdn.other.test/crosshost.musicoext");
+        byte[] crossHostV2 = BuildBundle("cross_v2", "com.test.tok.crosshost", "CrossHost", "1.1.0", "https://cdn.other.test/crosshost.musicoext");
+        byte[] packZip = File.ReadAllBytes(CreateZipArchive(
+            Path.Combine(tempDir, "musico-plugins-all.zip"),
+            ("samehost.musicoext", sameHostV1),
+            ("crosshost.musicoext", crossHostV1)));
+
+        var seenAuth = new List<(string Url, string? Auth)>();
+        var handler = new AsyncStubHttpHandler((req, _) =>
+        {
+            string url = req.RequestUri!.AbsoluteUri;
+            string? auth = req.Headers.Authorization?.ToString();
+            lock (seenAuth)
+            {
+                seenAuth.Add((url, auth));
+            }
+
+            if (url == "https://plugins.private.test/musico-plugins-all.zip")
+            {
+                return Task.FromResult(auth == "Bearer tok_win_1"
+                    ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(packZip) }
+                    : new HttpResponseMessage(HttpStatusCode.Unauthorized));
+            }
+            if (url == "https://plugins.private.test/samehost.musicoext")
+            {
+                return Task.FromResult(auth == "Bearer tok_win_1"
+                    ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(sameHostV2) }
+                    : new HttpResponseMessage(HttpStatusCode.Unauthorized));
+            }
+            if (url == "https://cdn.other.test/crosshost.musicoext")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(crossHostV2) });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+
+        var store = new ExtensionStore(stateDir, handler);
+        var imported = await store.ImportPackagesFromUrlAsync(
+            "https://plugins.private.test/musico-plugins-all.zip",
+            authToken: "Bearer tok_win_1");
+        Assert.Equal(2, imported.Count);
+        foreach (var ext in imported)
+        {
+            Assert.Equal("tok_win_1", ext.State.SourceAuthToken);
+            Assert.Equal("plugins.private.test", ext.State.SourceAuthHost);
+            store.ApproveAndEnable(ext.Id);
+        }
+
+        var summary = await store.CheckForUpdatesAsync();
+        Assert.Equal(2, summary.Results.Count);
+        Assert.All(summary.Results, r => Assert.Equal(ExtensionUpdateOutcome.AppliedSilently, r.Outcome));
+        Assert.Equal("1.1.0", store.GetById("com.test.tok.samehost")!.Manifest.Version);
+        Assert.Equal("1.1.0", store.GetById("com.test.tok.crosshost")!.Manifest.Version);
+
+        // Reload from disk and verify token + host persisted
+        var reloaded = new ExtensionStore(stateDir, handler);
+        var reloadedSame = reloaded.GetById("com.test.tok.samehost");
+        Assert.NotNull(reloadedSame);
+        Assert.Equal("tok_win_1", reloadedSame!.State.SourceAuthToken);
+        Assert.Equal("plugins.private.test", reloadedSame.State.SourceAuthHost);
+
+        Assert.Equal("Bearer tok_win_1", seenAuth.First(x => x.Url == "https://plugins.private.test/musico-plugins-all.zip").Auth);
+        Assert.Equal("Bearer tok_win_1", seenAuth.First(x => x.Url == "https://plugins.private.test/samehost.musicoext").Auth);
+        Assert.Null(seenAuth.First(x => x.Url == "https://cdn.other.test/crosshost.musicoext").Auth);
+    }
 }

@@ -122,10 +122,9 @@ struct SettingsView: View {
             .padding(.vertical, 4)
 
             if themeManager.settings.backgroundPreset == .custom {
-                ColorPicker(
-                    L10n.tr("Custom Background Color"),
-                    selection: customBackgroundColorBinding,
-                    supportsOpacity: false
+                HSBColorPickerView(
+                    title: L10n.tr("Custom Background Color"),
+                    hex: customBackgroundHexBinding
                 )
             }
 
@@ -137,32 +136,23 @@ struct SettingsView: View {
             .padding(.vertical, 4)
 
             if themeManager.settings.foregroundPreset == .custom {
-                ColorPicker(
-                    L10n.tr("Custom Accent Color"),
-                    selection: customAccentColorBinding,
-                    supportsOpacity: false
+                HSBColorPickerView(
+                    title: L10n.tr("Custom Accent Color"),
+                    hex: customAccentHexBinding
                 )
             }
 
             Toggle(L10n.tr("Custom Text Color"), isOn: customTextColorEnabledBinding)
 
             if themeManager.settings.customForegroundHex != nil {
-                HStack {
-                    ColorPicker(
-                        L10n.tr("Text Color"),
-                        selection: customTextColorBinding,
-                        supportsOpacity: false
-                    )
-                    Button {
+                HSBColorPickerView(
+                    title: L10n.tr("Text Color"),
+                    hex: customTextHexBinding,
+                    clearActionLabel: L10n.tr("Clear"),
+                    onClear: {
                         themeManager.setCustomForegroundHex(nil)
-                    } label: {
-                        Text(L10n.tr("Clear"))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
                     }
-                    .buttonStyle(.borderless)
-                    .font(.subheadline)
-                }
+                )
             }
 
             if themeManager.hasLowContrast(fallbackScheme: effectiveScheme) {
@@ -220,10 +210,9 @@ struct SettingsView: View {
             .padding(.vertical, 4)
 
             if themeManager.settings.sidebarBackgroundPreset == .custom {
-                ColorPicker(
-                    L10n.tr("Custom Sidebar Color"),
-                    selection: customSidebarBackgroundColorBinding,
-                    supportsOpacity: false
+                HSBColorPickerView(
+                    title: L10n.tr("Custom Sidebar Color"),
+                    hex: customSidebarBackgroundHexBinding
                 )
             }
             #endif
@@ -779,44 +768,35 @@ struct SettingsView: View {
             .opacity(themeManager.translucentSurfaceOpacity)
     }
 
-    private var customBackgroundColorBinding: Binding<Color> {
+    private var customBackgroundHexBinding: Binding<String> {
         Binding(
             get: {
-                themeManager.settings.customBackgroundHex.flatMap { Color(hex: $0) }
-                    ?? Color(hex: "#1E293B")!
+                themeManager.settings.customBackgroundHex ?? "#1E293B"
             },
-            set: { newColor in
-                if let hex = newColor.toHexString() {
-                    themeManager.setCustomBackgroundHex(hex)
-                }
+            set: { newHex in
+                themeManager.setCustomBackgroundHex(newHex)
             }
         )
     }
 
-    private var customSidebarBackgroundColorBinding: Binding<Color> {
+    private var customSidebarBackgroundHexBinding: Binding<String> {
         Binding(
             get: {
-                themeManager.settings.customSidebarBackgroundHex.flatMap { Color(hex: $0) }
-                    ?? Color(hex: "#1E293B")!
+                themeManager.settings.customSidebarBackgroundHex ?? "#1E293B"
             },
-            set: { newColor in
-                if let hex = newColor.toHexString() {
-                    themeManager.setCustomSidebarBackgroundHex(hex)
-                }
+            set: { newHex in
+                themeManager.setCustomSidebarBackgroundHex(newHex)
             }
         )
     }
 
-    private var customAccentColorBinding: Binding<Color> {
+    private var customAccentHexBinding: Binding<String> {
         Binding(
             get: {
-                themeManager.settings.customAccentHex.flatMap { Color(hex: $0) }
-                    ?? Color(hex: AppearanceSettings.defaultAccentHex)!
+                themeManager.settings.customAccentHex ?? AppearanceSettings.defaultAccentHex
             },
-            set: { newColor in
-                if let hex = newColor.toHexString() {
-                    themeManager.setCustomAccentHex(hex)
-                }
+            set: { newHex in
+                themeManager.setCustomAccentHex(newHex)
             }
         )
     }
@@ -835,17 +815,15 @@ struct SettingsView: View {
         )
     }
 
-    private var customTextColorBinding: Binding<Color> {
+    private var customTextHexBinding: Binding<String> {
         Binding(
             get: {
-                themeManager.settings.customForegroundHex.flatMap { Color(hex: $0) }
-                    ?? themeManager.primaryForegroundColor
-                    ?? Color.primary
+                themeManager.settings.customForegroundHex
+                    ?? themeManager.resolvedForegroundHex
+                    ?? AppearanceSettings.lightForegroundHex
             },
-            set: { newColor in
-                if let hex = newColor.toHexString() {
-                    themeManager.setCustomForegroundHex(hex)
-                }
+            set: { newHex in
+                themeManager.setCustomForegroundHex(newHex)
             }
         )
     }

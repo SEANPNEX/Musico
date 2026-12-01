@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -792,8 +793,28 @@ public sealed class ExtensionStore : IExtensionHostServices
         return orderedIds.Select(id => byId[id]).ToList();
     }
 
+    public static string? NormalizeAuthToken(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string trimmed = raw.Trim();
+        if (trimmed.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed[7..].Trim();
+        }
+        return string.IsNullOrWhiteSpace(trimmed) ? null : trimmed;
+    }
+
+    private static string? ExtractNormalizedHost(string? rawUrl)
+    {
+        if (string.IsNullOrWhiteSpace(rawUrl)) return null;
+        return Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var uri) && !string.IsNullOrWhiteSpace(uri.Host)
+            ? uri.Host.Trim().ToLowerInvariant()
+            : null;
+    }
+
     public async Task<InstalledExtension> ImportFromUrlAsync(
         string url,
+        string? authToken = null,
         string? proxyUrl = null,
         CancellationToken ct = default)
     {
@@ -802,12 +823,15 @@ public sealed class ExtensionStore : IExtensionHostServices
             throw new ArgumentException("Extension URL must be a valid https:// URL.", nameof(url));
         }
 
-        LoadedExtensionPackage pkg = await DownloadPackageAsync(normalizedUrl, proxyUrl, ct).ConfigureAwait(false);
-        return StageImportedPackage(pkg, sourceLocation: normalizedUrl, sourceUrl: normalizedUrl);
+        string? cleanToken = NormalizeAuthToken(authToken);
+        string? authHost = cleanToken is null ? null : ExtractNormalizedHost(normalizedUrl);
+        LoadedExtensionPackage pkg = await DownloadPackageAsync(normalizedUrl, proxyUrl, cleanToken, ct).ConfigureAwait(false);
+        return StageImportedPackage(pkg, sourceLocation: normalizedUrl, sourceUrl: normalizedUrl, sourceAuthToken: cleanToken, sourceAuthHost: authHost);
     }
 
     public async Task<IReadOnlyList<InstalledExtension>> ImportPackagesFromUrlAsync(
         string url,
+        string? authToken = null,
         string? proxyUrl = null,
         CancellationToken ct = default)
     {
@@ -816,12 +840,14 @@ public sealed class ExtensionStore : IExtensionHostServices
             throw new ArgumentException("Extension URL must be a valid https:// URL.", nameof(url));
         }
 
-        IReadOnlyList<LoadedExtensionPackage> packages = await DownloadPackagesAsync(normalizedUrl, proxyUrl, ct).ConfigureAwait(false);
+        string? cleanToken = NormalizeAuthToken(authToken);
+        string? authHost = cleanToken is null ? null : ExtractNormalizedHost(normalizedUrl);
+        IReadOnlyList<LoadedExtensionPackage> packages = await DownloadPackagesAsync(normalizedUrl, proxyUrl, cleanToken, ct).ConfigureAwait(false);
         string? singleSourceUrl = packages.Count == 1 ? normalizedUrl : null;
         var installed = new List<InstalledExtension>(packages.Count);
         foreach (LoadedExtensionPackage pkg in packages)
         {
-            installed.Add(StageImportedPackage(pkg, sourceLocation: normalizedUrl, sourceUrl: singleSourceUrl));
+            installed.Add(StageImportedPackage(pkg, sourceLocation: normalizedUrl, sourceUrl: singleSourceUrl, sourceAuthToken: cleanToken, sourceAuthHost: authHost));
         }
         return installed;
     }
@@ -974,7 +1000,14 @@ public sealed class ExtensionStore : IExtensionHostServices
 
         try
         {
-            LoadedExtensionPackage remotePkg = await DownloadPackageAsync(updateUrl, proxyUrl, ct).ConfigureAwait(false);
+            string? updateHost = ExtractNormalizedHost(updateUrl);
+            string? savedToken = NormalizeAuthToken(installed.State.SourceAuthToken);
+            string? savedHost = installed.State.SourceAuthHost?.Trim().ToLowerInvariant();
+            string? matchedToken = savedToken is not null && !string.IsNullOrEmpty(savedHost) &&
+                                   string.Equals(updateHost, savedHost, StringComparison.OrdinalIgnoreCase)
+                ? savedToken
+                : null;
+            LoadedExtensionPackage remotePkg = await DownloadPackageAsync(updateUrl, proxyUrl, matchedToken, ct).ConfigureAwait(false);
 
             if (!string.Equals(remotePkg.Manifest.Id, installed.Manifest.Id, StringComparison.Ordinal))
             {
@@ -1062,9 +1095,10 @@ public sealed class ExtensionStore : IExtensionHostServices
     private async Task<LoadedExtensionPackage> DownloadPackageAsync(
         string httpsUrl,
         string? proxyUrl,
+        string? authToken,
         CancellationToken ct)
     {
-        IReadOnlyList<LoadedExtensionPackage> packages = await DownloadPackagesAsync(httpsUrl, proxyUrl, ct).ConfigureAwait(false);
+        IReadOnlyList<LoadedExtensionPackage> packages = await DownloadPackagesAsync(httpsUrl, proxyUrl, authToken, ct).ConfigureAwait(false);
         if (packages.Count != 1)
         {
             throw new InvalidDataException($"Downloaded archive contains {packages.Count} extensions; expected a single extension package.");
@@ -1075,6 +1109,7 @@ public sealed class ExtensionStore : IExtensionHostServices
     private async Task<IReadOnlyList<LoadedExtensionPackage>> DownloadPackagesAsync(
         string httpsUrl,
         string? proxyUrl,
+        string? authToken,
         CancellationToken ct)
     {
         if (!TryNormalizeHttpsUrl(httpsUrl, out string? normalized) || normalized is null ||
@@ -1083,8 +1118,14 @@ public sealed class ExtensionStore : IExtensionHostServices
             throw new ArgumentException("Extension URL must be a valid https:// URL.", nameof(httpsUrl));
         }
 
+        string? cleanToken = NormalizeAuthToken(authToken);
         using var http = CloudHttpHelper.CreateClient(proxyUrl, _httpHandler, TimeSpan.FromSeconds(30));
-        using var resp = await http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        using var req = new HttpRequestMessage(HttpMethod.Get, uri);
+        if (cleanToken is not null)
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", cleanToken);
+        }
+        using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
 
         if (resp.RequestMessage?.RequestUri is Uri finalUri &&
@@ -1145,6 +1186,8 @@ public sealed class ExtensionStore : IExtensionHostServices
             Format = pkg.Format,
             SourceLocation = existing.State.SourceLocation,
             SourceUrl = existing.State.SourceUrl,
+            SourceAuthToken = existing.State.SourceAuthToken,
+            SourceAuthHost = existing.State.SourceAuthHost,
             InstalledUtc = DateTimeOffset.UtcNow,
             Cookie = pkg.Manifest.SupportsCookieAuth ? existing.State.Cookie : null,
             AccountName = (pkg.Manifest.SupportsCookieAuth && !string.IsNullOrWhiteSpace(existing.State.Cookie))
@@ -1164,7 +1207,9 @@ public sealed class ExtensionStore : IExtensionHostServices
     public InstalledExtension StageImportedPackage(
         LoadedExtensionPackage pkg,
         string? sourceLocation = null,
-        string? sourceUrl = null)
+        string? sourceUrl = null,
+        string? sourceAuthToken = null,
+        string? sourceAuthHost = null)
     {
         ArgumentNullException.ThrowIfNull(pkg);
         string extDir = GetExtensionDirectory(pkg.Manifest.Id);
@@ -1172,6 +1217,10 @@ public sealed class ExtensionStore : IExtensionHostServices
 
         string? normalizedSourceUrl = TryNormalizeHttpsUrl(sourceUrl, out string? su)
             ? su
+            : null;
+        string? normalizedToken = NormalizeAuthToken(sourceAuthToken);
+        string? normalizedHost = normalizedToken is not null
+            ? (sourceAuthHost?.Trim().ToLowerInvariant() ?? ExtractNormalizedHost(normalizedSourceUrl ?? sourceLocation))
             : null;
 
         InstalledExtension installed;
@@ -1192,6 +1241,8 @@ public sealed class ExtensionStore : IExtensionHostServices
                 Format = pkg.Format,
                 SourceLocation = sourceLocation,
                 SourceUrl = normalizedSourceUrl,
+                SourceAuthToken = normalizedToken ?? existing?.State.SourceAuthToken,
+                SourceAuthHost = normalizedToken is not null ? normalizedHost : existing?.State.SourceAuthHost,
                 InstalledUtc = DateTimeOffset.UtcNow,
                 Cookie = pkg.Manifest.SupportsCookieAuth ? existing?.State.Cookie : null,
                 AccountName = (pkg.Manifest.SupportsCookieAuth && !string.IsNullOrWhiteSpace(existing?.State.Cookie))

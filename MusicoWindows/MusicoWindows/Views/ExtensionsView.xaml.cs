@@ -1339,11 +1339,13 @@ public partial class ExtensionsView : UserControl
         if (_ctx is null || _isBusy) return;
         string url = UrlImportBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(url)) return;
+        string? token = UrlTokenBox.Password;
 
-        var imported = await RunImportAsync(() => _ctx.Services.Extensions.ImportPackagesFromUrlAsync(url));
+        var imported = await RunImportAsync(() => _ctx.Services.Extensions.ImportPackagesFromUrlAsync(url, authToken: token));
         if (imported is { Count: > 0 })
         {
             UrlImportBox.Text = string.Empty;
+            UrlTokenBox.Password = string.Empty;
         }
     }
 
@@ -1383,6 +1385,7 @@ public partial class ExtensionsView : UserControl
         BusyBanner.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
         ImportFileButton.IsEnabled = !busy;
         UrlImportBox.IsEnabled = !busy;
+        UrlTokenBox.IsEnabled = !busy;
         ImportUrlButton.IsEnabled = !busy && !string.IsNullOrWhiteSpace(UrlImportBox.Text);
         AutoUpdateToggle.IsEnabled = !busy;
         CheckUpdatesButton.IsEnabled = !busy && (_ctx?.Services.Extensions.Extensions.Count ?? 0) > 0;

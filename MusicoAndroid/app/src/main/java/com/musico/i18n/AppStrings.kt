@@ -167,6 +167,9 @@ interface AppStrings {
     val extensionUrlLabel: String
     val extensionUrlPlaceholder: String
     val extensionUrlSupportingText: String
+    val extensionUrlTokenLabel: String
+    val extensionUrlTokenPlaceholder: String
+    val extensionUrlTokenSupportingText: String
     val noExtensionsTitle: String
     val noExtensionsDesc: String
     val extensionImportSuccess: String
@@ -675,9 +678,9 @@ interface AppStrings {
     val useAutoTextColor: String
     val hexColorLabel: String
     val invalidHexColorError: String
-    val colorRedLabel: String
-    val colorGreenLabel: String
-    val colorBlueLabel: String
+    val colorHueLabel: String
+    val colorSaturationLabel: String
+    val colorBrightnessLabel: String
     val colorPreviewSample: String
     val backgroundImageLabel: String
     val chooseImageAction: String
@@ -922,6 +925,9 @@ object EnStrings : AppStrings {
     override val extensionUrlLabel = "Extension HTTPS URL"
     override val extensionUrlPlaceholder = "https://example.com/source.musicoext"
     override val extensionUrlSupportingText = "Supports .musicoext bundles, .musico.js scripts, or .zip packs over HTTPS."
+    override val extensionUrlTokenLabel = "Access Token (Optional)"
+    override val extensionUrlTokenPlaceholder = "Bearer token for private hosts"
+    override val extensionUrlTokenSupportingText = "Sent as Authorization: Bearer during import and future updates from this host."
     override val noExtensionsTitle = "No Extensions Installed"
     override val noExtensionsDesc = "Import .musicoext bundles, .musico.js scripts, or a multi-plugin .zip pack to add custom cloud music sources."
     override val extensionImportSuccess = "Extension installed and enabled."
@@ -1452,9 +1458,9 @@ object EnStrings : AppStrings {
     override val useAutoTextColor = "Use Auto"
     override val hexColorLabel = "Hex Color (#RRGGBB)"
     override val invalidHexColorError = "Enter a valid 6-digit hex color like #E85440"
-    override val colorRedLabel = "Red"
-    override val colorGreenLabel = "Green"
-    override val colorBlueLabel = "Blue"
+    override val colorHueLabel = "Hue"
+    override val colorSaturationLabel = "Saturation"
+    override val colorBrightnessLabel = "Brightness"
     override val colorPreviewSample = "Sample Text"
     override val backgroundImageLabel = "Background Image"
     override val chooseImageAction = "Choose Image"
@@ -1678,6 +1684,9 @@ object ZhHansStrings : AppStrings {
     override val extensionUrlLabel = "扩展 HTTPS 链接"
     override val extensionUrlPlaceholder = "输入 .musicoext、.musico.js 或 .zip 下载链接"
     override val extensionUrlSupportingText = "支持通过 HTTPS 导入 .musicoext 扩展包、.musico.js 单文件脚本或多扩展 .zip 合集。"
+    override val extensionUrlTokenLabel = "访问令牌（可选）"
+    override val extensionUrlTokenPlaceholder = "用于私有托管站点的 Bearer 令牌"
+    override val extensionUrlTokenSupportingText = "在访问私有链接时作为 Authorization: Bearer 请求头发送，并保存在本地用于同主机的自动更新。"
     override val noExtensionsTitle = "尚未安装扩展"
     override val noExtensionsDesc = "导入 .musicoext 扩展包、.musico.js 脚本或多扩展 .zip 合集即可添加自定义云端音乐来源。"
     override val extensionImportSuccess = "扩展已安装并启用。"
@@ -2199,9 +2208,9 @@ object ZhHansStrings : AppStrings {
     override val useAutoTextColor = "恢复自动"
     override val hexColorLabel = "十六进制颜色 (#RRGGBB)"
     override val invalidHexColorError = "请输入有效的 6 位十六进制颜色，例如 #E85440"
-    override val colorRedLabel = "红色"
-    override val colorGreenLabel = "绿色"
-    override val colorBlueLabel = "蓝色"
+    override val colorHueLabel = "色相"
+    override val colorSaturationLabel = "饱和度"
+    override val colorBrightnessLabel = "亮度"
     override val colorPreviewSample = "示例文本"
     override val backgroundImageLabel = "背景图片"
     override val chooseImageAction = "选择图片"

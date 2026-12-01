@@ -1214,6 +1214,7 @@ private struct ImportExtensionURLSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var urlText = ""
+    @State private var tokenText = ""
     @State private var isLoading = false
     @State private var errorMessage: String?
 
@@ -1229,6 +1230,16 @@ private struct ImportExtensionURLSheet: View {
                     Text(L10n.tr("Extension Package URL"))
                 } footer: {
                     Text(L10n.tr("Enter an HTTPS link to a .musicoext bundle, .musico.js script, or multi-extension .zip pack."))
+                }
+
+                Section {
+                    SecureField(L10n.tr("Bearer token (optional)"), text: $tokenText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } header: {
+                    Text(L10n.tr("Access Token (Optional)"))
+                } footer: {
+                    Text(L10n.tr("Sent as Authorization: Bearer for private links and saved locally for updates from this host."))
                 }
 
                 if let errorMessage {
@@ -1263,9 +1274,10 @@ private struct ImportExtensionURLSheet: View {
         errorMessage = nil
         isLoading = true
         let target = urlText
+        let token = tokenText
         Task {
             do {
-                let installed = try await extensionStore.importPackagesFromURL(target)
+                let installed = try await extensionStore.importPackagesFromURL(target, authToken: token)
                 dismiss()
                 onImported(installed)
             } catch {

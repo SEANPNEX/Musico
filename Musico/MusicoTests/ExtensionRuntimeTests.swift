@@ -1858,6 +1858,151 @@ final class ExtensionRuntimeTests: XCTestCase {
         await reloadedStore.refreshMissingAccountInfos()
         XCTAssertEqual(reloadedStore.extension(forID: installedLegacy.id)?.state.accountName, "WebUser")
     }
+
+    @MainActor
+    func testURLImportBearerTokenScopedToHostAndStrippedOnRedirect() async throws {
+        func buildBundle(id: String, name: String, version: String, updateURL: String) throws -> Data {
+            let manifestJSON = """
+            {
+              "apiVersion": 1,
+              "id": "\(id)",
+              "name": "\(name)",
+              "version": "\(version)",
+              "updateUrl": "\(updateURL)",
+              "capabilities": ["search"],
+              "permissions": { "hosts": ["fixture.test"] }
+            }
+            """
+            let script = """
+            async function search() { return { items: [], hasMore: false }; }
+            module.exports = { search: search };
+            """
+            return try TestZipBuilder.buildArchive(entries: [
+                .init(name: "manifest.json", data: Data(manifestJSON.utf8)),
+                .init(name: "index.js", data: Data(script.utf8))
+            ])
+        }
+
+        let sameHostV1 = try buildBundle(
+            id: "com.test.tok.samehost",
+            name: "SameHost",
+            version: "1.0.0",
+            updateURL: "https://plugins.private.test/samehost.musicoext"
+        )
+        let sameHostV2 = try buildBundle(
+            id: "com.test.tok.samehost",
+            name: "SameHost",
+            version: "1.1.0",
+            updateURL: "https://plugins.private.test/samehost.musicoext"
+        )
+        let crossHostV1 = try buildBundle(
+            id: "com.test.tok.crosshost",
+            name: "CrossHost",
+            version: "1.0.0",
+            updateURL: "https://cdn.other.test/crosshost.musicoext"
+        )
+        let crossHostV2 = try buildBundle(
+            id: "com.test.tok.crosshost",
+            name: "CrossHost",
+            version: "1.1.0",
+            updateURL: "https://cdn.other.test/crosshost.musicoext"
+        )
+        let packZip = try TestZipBuilder.buildArchive(entries: [
+            .init(name: "samehost.musicoext", data: sameHostV1),
+            .init(name: "crosshost.musicoext", data: crossHostV1)
+        ])
+        let redirectBundle = try buildBundle(
+            id: "com.test.tok.redir",
+            name: "Redir",
+            version: "1.0.0",
+            updateURL: "https://plugins.private.test/redir.musicoext"
+        )
+
+        let authLog = NSLockBox<[(url: String, auth: String?)]>([])
+        let transport = FixtureTransport { req in
+            let url = req.url!
+            let auth = req.value(forHTTPHeaderField: "Authorization")
+            authLog.withLock { $0.append((url.absoluteString, auth)) }
+
+            switch url.absoluteString {
+            case "https://plugins.private.test/musico-plugins-all.zip":
+                guard auth == "Bearer tok_secret_1" else {
+                    return HTTPResponseData(statusCode: 401, headers: [:], data: Data(), finalURL: url)
+                }
+                return HTTPResponseData(statusCode: 200, headers: [:], data: packZip, finalURL: url)
+            case "https://plugins.private.test/samehost.musicoext":
+                guard auth == "Bearer tok_secret_1" else {
+                    return HTTPResponseData(statusCode: 401, headers: [:], data: Data(), finalURL: url)
+                }
+                return HTTPResponseData(statusCode: 200, headers: [:], data: sameHostV2, finalURL: url)
+            case "https://cdn.other.test/crosshost.musicoext":
+                return HTTPResponseData(statusCode: 200, headers: [:], data: crossHostV2, finalURL: url)
+            case "https://plugins.private.test/redirect.musicoext":
+                return HTTPResponseData(
+                    statusCode: 302,
+                    headers: ["Location": "https://cdn.other.test/final.musicoext"],
+                    data: Data(),
+                    finalURL: url
+                )
+            case "https://cdn.other.test/final.musicoext":
+                return HTTPResponseData(statusCode: 200, headers: [:], data: redirectBundle, finalURL: url)
+            default:
+                return HTTPResponseData(statusCode: 404, headers: [:], data: Data(), finalURL: url)
+            }
+        }
+
+        let baseDir = makeTempDir()
+        let store = ExtensionStore(baseDirectory: baseDir, registry: CloudProviderRegistry(), transport: transport)
+
+        // 1. Passing "Bearer <token>" normalizes away the redundant prefix and propagates to all pack plugins
+        let installedPack = try await store.importPackagesFromURL(
+            "https://plugins.private.test/musico-plugins-all.zip",
+            authToken: "Bearer tok_secret_1"
+        )
+        XCTAssertEqual(installedPack.count, 2)
+        for ext in installedPack {
+            store.approvePermissionsAndEnable(id: ext.id)
+            XCTAssertEqual(ext.state.sourceAuthToken, "tok_secret_1")
+            XCTAssertEqual(ext.state.sourceAuthHost, "plugins.private.test")
+        }
+
+        // 2. Same-host update receives Bearer token; cross-host updateUrl does NOT receive token
+        await store.checkForUpdate(extensionID: "com.test.tok.samehost")
+        await store.checkForUpdate(extensionID: "com.test.tok.crosshost")
+        XCTAssertEqual(store.extension(forID: "com.test.tok.samehost")?.manifest.version, "1.1.0")
+        XCTAssertEqual(store.extension(forID: "com.test.tok.crosshost")?.manifest.version, "1.1.0")
+
+        // Reload from disk and verify token + host persist
+        let reloaded = ExtensionStore(baseDirectory: baseDir, registry: CloudProviderRegistry(), transport: transport)
+        XCTAssertEqual(reloaded.extension(forID: "com.test.tok.samehost")?.state.sourceAuthToken, "tok_secret_1")
+        XCTAssertEqual(reloaded.extension(forID: "com.test.tok.samehost")?.state.sourceAuthHost, "plugins.private.test")
+
+        // 3. Cross-host HTTP redirect strips Authorization on the redirected hop
+        _ = try await reloaded.importPackagesFromURL(
+            "https://plugins.private.test/redirect.musicoext",
+            authToken: "tok_secret_1"
+        )
+
+        let captured = authLog.value
+        XCTAssertEqual(
+            captured.first(where: { $0.url == "https://plugins.private.test/musico-plugins-all.zip" })?.auth,
+            "Bearer tok_secret_1"
+        )
+        XCTAssertEqual(
+            captured.first(where: { $0.url == "https://plugins.private.test/samehost.musicoext" })?.auth,
+            "Bearer tok_secret_1"
+        )
+        XCTAssertNil(
+            captured.first(where: { $0.url == "https://cdn.other.test/crosshost.musicoext" })?.auth
+        )
+        XCTAssertEqual(
+            captured.first(where: { $0.url == "https://plugins.private.test/redirect.musicoext" })?.auth,
+            "Bearer tok_secret_1"
+        )
+        XCTAssertNil(
+            captured.first(where: { $0.url == "https://cdn.other.test/final.musicoext" })?.auth
+        )
+    }
 }
 
 private final class NSLockBox<Value>: @unchecked Sendable {

@@ -26,12 +26,17 @@
                 </StackPanel>
 
                 <Grid Margin="0,12,0,0">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <TextBox x:Name="UrlImportBox"
+                             Grid.Row="0"
                              Grid.Column="0"
                              Style="{StaticResource Win10TextBoxStyle}"
                              MinWidth="180"
@@ -41,6 +46,7 @@
                              KeyDown="UrlImportBox_KeyDown"
                              TextChanged="UrlImportBox_TextChanged" />
                     <Button x:Name="ImportUrlButton"
+                            Grid.Row="0"
                             Grid.Column="1"
                             Style="{StaticResource Win10ButtonStyle}"
                             Height="34"
@@ -53,6 +59,7 @@
                         </StackPanel>
                     </Button>
                     <Button x:Name="ImportFileButton"
+                            Grid.Row="0"
                             Grid.Column="2"
                             Style="{StaticResource Win10PrimaryButtonStyle}"
                             Height="34"
@@ -62,6 +69,27 @@
                             <TextBlock Text="{DynamicResource Str_Extensions_ImportFile}" VerticalAlignment="Center" />
                         </StackPanel>
                     </Button>
+                    <Grid Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3" Margin="0,8,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0"
+                                   Text="{DynamicResource Str_Extensions_UrlTokenLabel}"
+                                   FontFamily="{StaticResource Win10Font}"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource TextSecondaryBrush}"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,8,0" />
+                        <PasswordBox x:Name="UrlTokenBox"
+                                     Grid.Column="1"
+                                     Style="{StaticResource Win10PasswordBoxStyle}"
+                                     MaxWidth="380"
+                                     HorizontalAlignment="Left"
+                                     Height="30"
+                                     ToolTip="{DynamicResource Str_Extensions_UrlTokenPlaceholder}"
+                                     KeyDown="UrlImportBox_KeyDown" />
+                    </Grid>
                 </Grid>
             </StackPanel>
         </Border>

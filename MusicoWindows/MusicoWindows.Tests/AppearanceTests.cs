@@ -475,4 +475,68 @@ public sealed class AppearanceTests : IDisposable
             WindowsBackdropKind.BlurBehind,
             WindowsVersionHelper.ResolveBackdropKind(win10Pre1803, 1.0, hasCustomBackgroundColor: false, hasBackgroundImage: false));
     }
+
+    [Fact]
+    public void HsbColorConversionsRoundTripPreserveFallbackAndComputeWheelGeometry()
+    {
+        Assert.Equal("#FF0000", ColorMath.HsbToHex(new HsbColor(0, 1, 1)));
+        Assert.Equal("#FFFF00", ColorMath.HsbToHex(new HsbColor(60, 1, 1)));
+        Assert.Equal("#00FF00", ColorMath.HsbToHex(new HsbColor(120, 1, 1)));
+        Assert.Equal("#00FFFF", ColorMath.HsbToHex(new HsbColor(180, 1, 1)));
+        Assert.Equal("#0000FF", ColorMath.HsbToHex(new HsbColor(240, 1, 1)));
+        Assert.Equal("#FF00FF", ColorMath.HsbToHex(new HsbColor(300, 1, 1)));
+        Assert.Equal("#FF0000", ColorMath.HsbToHex(new HsbColor(360, 1, 1)));
+
+        Assert.Equal(300.0, ColorMath.NormalizeHue(-60.0), 4);
+        Assert.Equal(60.0, ColorMath.NormalizeHue(420.0), 4);
+        Assert.Equal(0.0, ColorMath.NormalizeHue(double.NaN), 4);
+
+        foreach (BackgroundColorPreset preset in AppearancePresets.AllBackgroundPresets)
+        {
+            string? hex = AppearancePresets.GetBackgroundHex(preset);
+            if (hex is null) continue;
+            Assert.True(ColorMath.TryParseHexToHsb(hex, out HsbColor hsb), $"Failed for {hex}");
+            Assert.Equal(hex, ColorMath.HsbToHex(hsb));
+        }
+
+        foreach (ForegroundColorPreset preset in AppearancePresets.AllForegroundPresets)
+        {
+            string hex = AppearancePresets.GetForegroundAccentHex(preset);
+            Assert.True(ColorMath.TryParseHexToHsb(hex, out HsbColor hsb), $"Failed for {hex}");
+            Assert.Equal(hex, ColorMath.HsbToHex(hsb));
+        }
+
+        Assert.True(ColorMath.TryParseHexToHsb("#000000", out HsbColor blackDefault));
+        Assert.Equal(new HsbColor(0, 0, 0), blackDefault);
+        Assert.True(ColorMath.TryParseHexToHsb("#FFFFFF", out HsbColor whiteDefault));
+        Assert.Equal(new HsbColor(0, 0, 1), whiteDefault);
+
+        Assert.True(ColorMath.TryParseHexToHsb("#000000", out HsbColor blackPreserved, fallbackHue: 215, fallbackSaturation: 0.72));
+        Assert.Equal(215.0, blackPreserved.Hue, 4);
+        Assert.Equal(0.72, blackPreserved.Saturation, 4);
+        Assert.Equal(0.0, blackPreserved.Brightness, 4);
+
+        Assert.True(ColorMath.TryParseHexToHsb("#808080", out HsbColor grayPreserved, fallbackHue: 145, fallbackSaturation: 0.6));
+        Assert.Equal(145.0, grayPreserved.Hue, 4);
+        Assert.Equal(0.0, grayPreserved.Saturation, 4);
+        Assert.Equal(128.0 / 255.0, grayPreserved.Brightness, 2);
+
+        // Wheel & SB square geometry helpers
+        Assert.Equal(0.0, ColorMath.PointToHueDegrees(150, 100, 100, 100), 3);
+        Assert.Equal(90.0, ColorMath.PointToHueDegrees(100, 150, 100, 100), 3);
+        Assert.Equal(180.0, ColorMath.PointToHueDegrees(50, 100, 100, 100), 3);
+        Assert.Equal(270.0, ColorMath.PointToHueDegrees(100, 50, 100, 100), 3);
+
+        (double rx, double ry) = ColorMath.HueDegreesToRingPoint(90.0, 92.0, 92.0, 76.0);
+        Assert.Equal(92.0, rx, 3);
+        Assert.Equal(168.0, ry, 3);
+
+        (double satTopRight, double briTopRight) = ColorMath.PointToSaturationBrightness(133.0, 51.0, 51.0, 51.0, 82.0);
+        Assert.Equal(1.0, satTopRight, 4);
+        Assert.Equal(1.0, briTopRight, 4);
+
+        (double satOut, double briOut) = ColorMath.PointToSaturationBrightness(10.0, 200.0, 51.0, 51.0, 82.0);
+        Assert.Equal(0.0, satOut, 4);
+        Assert.Equal(0.0, briOut, 4);
+    }
 }

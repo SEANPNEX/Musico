@@ -56,6 +56,8 @@ namespace MusicoWindows.Models
 
     public readonly record struct RgbColor(byte R, byte G, byte B);
 
+    public readonly record struct HsbColor(double Hue, double Saturation, double Brightness);
+
     public readonly record struct ArgbColor(byte A, byte R, byte G, byte B);
 
     public sealed record AppearanceSettings
@@ -368,6 +370,133 @@ namespace MusicoWindows.Models
 
         public static string? NormalizeHexOrNull(string? hex) =>
             TryParseHex(hex, out var parsed) ? ToHex(parsed) : null;
+
+        public static double NormalizeHue(double hue)
+        {
+            if (double.IsNaN(hue) || double.IsInfinity(hue))
+                return 0.0;
+            double mod = hue % 360.0;
+            return mod < 0.0 ? mod + 360.0 : mod;
+        }
+
+        public static HsbColor RgbToHsb(
+            RgbColor rgb,
+            double fallbackHue = 0.0,
+            double fallbackSaturation = 0.0)
+        {
+            double r = rgb.R / 255.0;
+            double g = rgb.G / 255.0;
+            double b = rgb.B / 255.0;
+
+            double maxC = Math.Max(r, Math.Max(g, b));
+            double minC = Math.Min(r, Math.Min(g, b));
+            double delta = maxC - minC;
+
+            double safeFallbackSat = double.IsNaN(fallbackSaturation) || double.IsInfinity(fallbackSaturation)
+                ? 0.0
+                : Math.Clamp(fallbackSaturation, 0.0, 1.0);
+            double saturation = maxC <= 1e-9 ? safeFallbackSat : Math.Clamp(delta / maxC, 0.0, 1.0);
+
+            double hue;
+            if (delta <= 1e-9)
+            {
+                hue = NormalizeHue(fallbackHue);
+            }
+            else if (Math.Abs(maxC - r) <= 1e-12)
+            {
+                hue = NormalizeHue(60.0 * ((g - b) / delta));
+            }
+            else if (Math.Abs(maxC - g) <= 1e-12)
+            {
+                hue = NormalizeHue(60.0 * (((b - r) / delta) + 2.0));
+            }
+            else
+            {
+                hue = NormalizeHue(60.0 * (((r - g) / delta) + 4.0));
+            }
+
+            return new HsbColor(hue, saturation, Math.Clamp(maxC, 0.0, 1.0));
+        }
+
+        public static RgbColor HsbToRgb(HsbColor hsb) =>
+            HsbToRgb(hsb.Hue, hsb.Saturation, hsb.Brightness);
+
+        public static RgbColor HsbToRgb(double hue, double saturation, double brightness)
+        {
+            double hNorm = NormalizeHue(hue);
+            double s = double.IsNaN(saturation) || double.IsInfinity(saturation)
+                ? 0.0
+                : Math.Clamp(saturation, 0.0, 1.0);
+            double b = double.IsNaN(brightness) || double.IsInfinity(brightness)
+                ? 0.0
+                : Math.Clamp(brightness, 0.0, 1.0);
+
+            double c = b * s;
+            double sector = hNorm / 60.0;
+            double x = c * (1.0 - Math.Abs((sector % 2.0) - 1.0));
+            double m = b - c;
+
+            double r1, g1, b1;
+            if (sector < 1.0) (r1, g1, b1) = (c, x, 0.0);
+            else if (sector < 2.0) (r1, g1, b1) = (x, c, 0.0);
+            else if (sector < 3.0) (r1, g1, b1) = (0.0, c, x);
+            else if (sector < 4.0) (r1, g1, b1) = (0.0, x, c);
+            else if (sector < 5.0) (r1, g1, b1) = (x, 0.0, c);
+            else (r1, g1, b1) = (c, 0.0, x);
+
+            byte cr = (byte)Math.Clamp((int)Math.Round((r1 + m) * 255.0), 0, 255);
+            byte cg = (byte)Math.Clamp((int)Math.Round((g1 + m) * 255.0), 0, 255);
+            byte cb = (byte)Math.Clamp((int)Math.Round((b1 + m) * 255.0), 0, 255);
+            return new RgbColor(cr, cg, cb);
+        }
+
+        public static string HsbToHex(HsbColor hsb) =>
+            ToHex(HsbToRgb(hsb));
+
+        public static bool TryParseHexToHsb(
+            string? hex,
+            out HsbColor hsb,
+            double fallbackHue = 0.0,
+            double fallbackSaturation = 0.0)
+        {
+            if (TryParseHex(hex, out var rgb))
+            {
+                hsb = RgbToHsb(rgb, fallbackHue, fallbackSaturation);
+                return true;
+            }
+            hsb = default;
+            return false;
+        }
+
+        public static double PointToHueDegrees(double x, double y, double centerX, double centerY)
+        {
+            double deg = Math.Atan2(y - centerY, x - centerX) * 180.0 / Math.PI;
+            return deg < 0.0 ? deg + 360.0 : deg;
+        }
+
+        public static (double X, double Y) HueDegreesToRingPoint(
+            double hueDegrees,
+            double centerX,
+            double centerY,
+            double radius)
+        {
+            double rad = hueDegrees * Math.PI / 180.0;
+            return (centerX + radius * Math.Cos(rad), centerY + radius * Math.Sin(rad));
+        }
+
+        public static (double Saturation, double Brightness) PointToSaturationBrightness(
+            double x,
+            double y,
+            double squareLeft,
+            double squareTop,
+            double squareSize)
+        {
+            if (squareSize <= 0.0)
+                return (0.0, 0.0);
+            double s = Math.Clamp((x - squareLeft) / squareSize, 0.0, 1.0);
+            double b = Math.Clamp(1.0 - ((y - squareTop) / squareSize), 0.0, 1.0);
+            return (s, b);
+        }
 
         public static double RelativeLuminance(RgbColor color) =>
             (0.2126 * color.R + 0.7152 * color.G + 0.0722 * color.B) / 255.0;

@@ -121,7 +121,7 @@ public partial class SettingsView : UserControl
             RgbColor customBg = ColorMath.TryParseHex(settings.CustomBackgroundHex, out var parsedBg)
                 ? parsedBg
                 : (ThemeManager.IsDark ? new RgbColor(0x17, 0x17, 0x17) : new RgbColor(0xF8, 0xF6, 0xF1));
-            SyncColorPicker(customBg, CustomBgPreviewSwatch, CustomBgHexBox, CustomBgRSlider, CustomBgGSlider, CustomBgBSlider, CustomBgRText, CustomBgGText, CustomBgBText);
+            CustomBgColorPicker.SetColor(customBg);
 
             // Custom sidebar background picker
             CustomSidebarPanel.Visibility = settings.SidebarBackgroundPreset == BackgroundColorPreset.Custom
@@ -130,7 +130,7 @@ public partial class SettingsView : UserControl
             RgbColor customSidebarBg = ColorMath.TryParseHex(settings.CustomSidebarBackgroundHex, out var parsedSidebarBg)
                 ? parsedSidebarBg
                 : (ThemeManager.IsDark ? new RgbColor(0x18, 0x18, 0x18) : new RgbColor(0xEF, 0xEF, 0xEF));
-            SyncColorPicker(customSidebarBg, CustomSidebarPreviewSwatch, CustomSidebarHexBox, CustomSidebarRSlider, CustomSidebarGSlider, CustomSidebarBSlider, CustomSidebarRText, CustomSidebarGText, CustomSidebarBText);
+            CustomSidebarColorPicker.SetColor(customSidebarBg);
 
             // Custom foreground & accent picker
             CustomForegroundPanel.Visibility = settings.ForegroundPreset == ForegroundColorPreset.Custom
@@ -139,7 +139,7 @@ public partial class SettingsView : UserControl
             RgbColor customAccent = ColorMath.TryParseHex(settings.CustomAccentHex, out var parsedAccent)
                 ? parsedAccent
                 : AppearancePresets.ResolveAccentColor(settings);
-            SyncColorPicker(customAccent, CustomAccentPreviewSwatch, CustomAccentHexBox, CustomAccentRSlider, CustomAccentGSlider, CustomAccentBSlider, CustomAccentRText, CustomAccentGText, CustomAccentBText);
+            CustomAccentColorPicker.SetColor(customAccent);
 
             bool hasCustomText = ColorMath.TryParseHex(settings.CustomForegroundHex, out var parsedFg);
             CustomTextToggle.IsChecked = hasCustomText;
@@ -147,7 +147,7 @@ public partial class SettingsView : UserControl
             RgbColor customFg = hasCustomText
                 ? parsedFg
                 : (ThemeManager.IsDark ? AppearancePresets.LightTextOnDark : AppearancePresets.DarkTextOnLight);
-            SyncColorPicker(customFg, CustomFgPreviewSwatch, CustomFgHexBox, CustomFgRSlider, CustomFgGSlider, CustomFgBSlider, CustomFgRText, CustomFgGText, CustomFgBText);
+            CustomFgColorPicker.SetColor(customFg);
 
             // Opacity sliders + live preview content backdrop opacity
             double clampedBgOpacity = AppearanceSettings.ClampBackgroundOpacity(settings.BackgroundOpacity);
@@ -390,31 +390,6 @@ public partial class SettingsView : UserControl
         return btn;
     }
 
-    private static void SyncColorPicker(
-        RgbColor rgb,
-        Border previewSwatch,
-        TextBox hexBox,
-        Slider rSlider,
-        Slider gSlider,
-        Slider bSlider,
-        TextBlock rText,
-        TextBlock gText,
-        TextBlock bText)
-    {
-        previewSwatch.Background = new SolidColorBrush(Color.FromRgb(rgb.R, rgb.G, rgb.B));
-        string hex = ColorMath.ToHex(rgb);
-        if (!hexBox.IsKeyboardFocusWithin || !string.Equals(hexBox.Text, hex, StringComparison.OrdinalIgnoreCase))
-        {
-            hexBox.Text = hex;
-        }
-        rSlider.Value = rgb.R;
-        gSlider.Value = rgb.G;
-        bSlider.Value = rgb.B;
-        rText.Text = rgb.R.ToString();
-        gText.Text = rgb.G.ToString();
-        bText.Text = rgb.B.ToString();
-    }
-
     private void RefreshLanguageSection()
     {
         _isUpdatingUi = true;
@@ -486,69 +461,21 @@ public partial class SettingsView : UserControl
     private void ThemeDark_Click(object sender, RoutedEventArgs e) =>
         ThemeManager.SetMode(Application.Current, AppThemeMode.Dark);
 
-    private void CustomBgHexBox_TextChanged(object sender, TextChangedEventArgs e)
+    private void CustomBgColorPicker_ColorChanged(object? sender, RgbColor rgb)
     {
         if (_isUpdatingUi || !IsLoaded) return;
-        if (ColorMath.TryParseHex(CustomBgHexBox.Text, out var rgb))
-        {
-            ThemeManager.SetCustomBackgroundHex(Application.Current, ColorMath.ToHex(rgb));
-        }
-    }
-
-    private void CustomBgHexBox_LostFocus(object sender, RoutedEventArgs e)
-    {
-        if (!IsLoaded) return;
-        RefreshAppearanceSection();
-    }
-
-    private void CustomBgRgbSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
-    {
-        if (_isUpdatingUi || !IsLoaded) return;
-        var rgb = new RgbColor((byte)CustomBgRSlider.Value, (byte)CustomBgGSlider.Value, (byte)CustomBgBSlider.Value);
         ThemeManager.SetCustomBackgroundHex(Application.Current, ColorMath.ToHex(rgb));
     }
 
-    private void CustomSidebarHexBox_TextChanged(object sender, TextChangedEventArgs e)
+    private void CustomSidebarColorPicker_ColorChanged(object? sender, RgbColor rgb)
     {
         if (_isUpdatingUi || !IsLoaded) return;
-        if (ColorMath.TryParseHex(CustomSidebarHexBox.Text, out var rgb))
-        {
-            ThemeManager.SetCustomSidebarBackgroundHex(Application.Current, ColorMath.ToHex(rgb));
-        }
-    }
-
-    private void CustomSidebarHexBox_LostFocus(object sender, RoutedEventArgs e)
-    {
-        if (!IsLoaded) return;
-        RefreshAppearanceSection();
-    }
-
-    private void CustomSidebarRgbSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
-    {
-        if (_isUpdatingUi || !IsLoaded) return;
-        var rgb = new RgbColor((byte)CustomSidebarRSlider.Value, (byte)CustomSidebarGSlider.Value, (byte)CustomSidebarBSlider.Value);
         ThemeManager.SetCustomSidebarBackgroundHex(Application.Current, ColorMath.ToHex(rgb));
     }
 
-    private void CustomAccentHexBox_TextChanged(object sender, TextChangedEventArgs e)
+    private void CustomAccentColorPicker_ColorChanged(object? sender, RgbColor rgb)
     {
         if (_isUpdatingUi || !IsLoaded) return;
-        if (ColorMath.TryParseHex(CustomAccentHexBox.Text, out var rgb))
-        {
-            ThemeManager.SetCustomAccentHex(Application.Current, ColorMath.ToHex(rgb));
-        }
-    }
-
-    private void CustomAccentHexBox_LostFocus(object sender, RoutedEventArgs e)
-    {
-        if (!IsLoaded) return;
-        RefreshAppearanceSection();
-    }
-
-    private void CustomAccentRgbSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
-    {
-        if (_isUpdatingUi || !IsLoaded) return;
-        var rgb = new RgbColor((byte)CustomAccentRSlider.Value, (byte)CustomAccentGSlider.Value, (byte)CustomAccentBSlider.Value);
         ThemeManager.SetCustomAccentHex(Application.Current, ColorMath.ToHex(rgb));
     }
 
@@ -568,25 +495,9 @@ public partial class SettingsView : UserControl
         }
     }
 
-    private void CustomFgHexBox_TextChanged(object sender, TextChangedEventArgs e)
+    private void CustomFgColorPicker_ColorChanged(object? sender, RgbColor rgb)
     {
         if (_isUpdatingUi || !IsLoaded) return;
-        if (ColorMath.TryParseHex(CustomFgHexBox.Text, out var rgb))
-        {
-            ThemeManager.SetCustomForegroundHex(Application.Current, ColorMath.ToHex(rgb));
-        }
-    }
-
-    private void CustomFgHexBox_LostFocus(object sender, RoutedEventArgs e)
-    {
-        if (!IsLoaded) return;
-        RefreshAppearanceSection();
-    }
-
-    private void CustomFgRgbSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
-    {
-        if (_isUpdatingUi || !IsLoaded) return;
-        var rgb = new RgbColor((byte)CustomFgRSlider.Value, (byte)CustomFgGSlider.Value, (byte)CustomFgBSlider.Value);
         ThemeManager.SetCustomForegroundHex(Application.Current, ColorMath.ToHex(rgb));
     }
 

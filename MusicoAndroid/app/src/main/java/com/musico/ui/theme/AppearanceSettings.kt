@@ -3,6 +3,7 @@ package com.musico.ui.theme
 import androidx.compose.ui.graphics.Color
 import kotlinx.serialization.Serializable
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
@@ -73,6 +74,85 @@ data class RgbColor(
 
     fun toComposeColor(): Color = Color(red = r.coerceIn(0, 255), green = g.coerceIn(0, 255), blue = b.coerceIn(0, 255))
 }
+
+data class HsbColor(
+    val hue: Float,
+    val saturation: Float,
+    val brightness: Float,
+) {
+    fun toRgb(): RgbColor = hsbToRgb(hue, saturation, brightness)
+
+    fun toHex(): String = toRgb().toHex()
+
+    fun toComposeColor(): Color = toRgb().toComposeColor()
+}
+
+fun normalizeHue(hue: Float): Float {
+    if (!hue.isFinite()) return 0f
+    val mod = hue % 360f
+    return if (mod < 0f) mod + 360f else mod
+}
+
+fun hsbToRgb(hue: Float, saturation: Float, brightness: Float): RgbColor {
+    val hNorm = normalizeHue(hue)
+    val s = if (saturation.isFinite()) saturation.coerceIn(0f, 1f) else 0f
+    val b = if (brightness.isFinite()) brightness.coerceIn(0f, 1f) else 0f
+
+    val c = b * s
+    val sector = hNorm / 60f
+    val x = c * (1f - abs((sector % 2f) - 1f))
+    val m = b - c
+
+    val (r1, g1, b1) = when {
+        sector < 1f -> Triple(c, x, 0f)
+        sector < 2f -> Triple(x, c, 0f)
+        sector < 3f -> Triple(0f, c, x)
+        sector < 4f -> Triple(0f, x, c)
+        sector < 5f -> Triple(x, 0f, c)
+        else -> Triple(c, 0f, x)
+    }
+
+    return RgbColor(
+        r = ((r1 + m) * 255f).roundToInt().coerceIn(0, 255),
+        g = ((g1 + m) * 255f).roundToInt().coerceIn(0, 255),
+        b = ((b1 + m) * 255f).roundToInt().coerceIn(0, 255),
+    )
+}
+
+fun rgbToHsb(
+    rgb: RgbColor,
+    fallbackHue: Float = 0f,
+    fallbackSaturation: Float = 0f,
+): HsbColor {
+    val r = rgb.r.coerceIn(0, 255) / 255f
+    val g = rgb.g.coerceIn(0, 255) / 255f
+    val b = rgb.b.coerceIn(0, 255) / 255f
+
+    val maxC = maxOf(r, g, b)
+    val minC = minOf(r, g, b)
+    val delta = maxC - minC
+
+    val safeFallbackSat = if (fallbackSaturation.isFinite()) fallbackSaturation.coerceIn(0f, 1f) else 0f
+    val saturation = if (maxC <= 1e-6f) safeFallbackSat else (delta / maxC).coerceIn(0f, 1f)
+
+    val hue = if (delta <= 1e-6f) {
+        normalizeHue(fallbackHue)
+    } else {
+        when (maxC) {
+            r -> normalizeHue(60f * ((g - b) / delta))
+            g -> normalizeHue(60f * (((b - r) / delta) + 2f))
+            else -> normalizeHue(60f * (((r - g) / delta) + 4f))
+        }
+    }
+
+    return HsbColor(hue = hue, saturation = saturation, brightness = maxC.coerceIn(0f, 1f))
+}
+
+fun parseHexHsb(
+    raw: String?,
+    fallbackHue: Float = 0f,
+    fallbackSaturation: Float = 0f,
+): HsbColor? = parseHexRgb(raw)?.let { rgbToHsb(it, fallbackHue, fallbackSaturation) }
 
 const val LIGHT_FOREGROUND_HEX = "#F5F5F7"
 const val DARK_FOREGROUND_HEX = "#141416"

@@ -1015,13 +1015,15 @@ struct ExtensionState: Codable, Equatable, Sendable {
     var installedAt: Date = Date()
     var updatedAt: Date = Date()
     var sourceURL: String? = nil
+    var sourceAuthToken: String? = nil
+    var sourceAuthHost: String? = nil
     var cookie: String? = nil
     var accountName: String? = nil
     var streamQualityID: String? = nil
     var downloadQualityID: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case isEnabled, permissionApproved, settings, installedAt, updatedAt, sourceURL, cookie, accountName, streamQualityID, downloadQualityID
+        case isEnabled, permissionApproved, settings, installedAt, updatedAt, sourceURL, sourceAuthToken, sourceAuthHost, cookie, accountName, streamQualityID, downloadQualityID
     }
 
     init(
@@ -1031,6 +1033,8 @@ struct ExtensionState: Codable, Equatable, Sendable {
         installedAt: Date = Date(),
         updatedAt: Date = Date(),
         sourceURL: String? = nil,
+        sourceAuthToken: String? = nil,
+        sourceAuthHost: String? = nil,
         cookie: String? = nil,
         accountName: String? = nil,
         streamQualityID: String? = nil,
@@ -1042,6 +1046,8 @@ struct ExtensionState: Codable, Equatable, Sendable {
         self.installedAt = installedAt
         self.updatedAt = updatedAt
         self.sourceURL = sourceURL
+        self.sourceAuthToken = sourceAuthToken
+        self.sourceAuthHost = sourceAuthHost
         self.cookie = cookie
         self.accountName = accountName
         self.streamQualityID = streamQualityID
@@ -1056,6 +1062,8 @@ struct ExtensionState: Codable, Equatable, Sendable {
         self.installedAt = try c.decodeIfPresent(Date.self, forKey: .installedAt) ?? Date()
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
         self.sourceURL = try c.decodeIfPresent(String.self, forKey: .sourceURL)
+        self.sourceAuthToken = try c.decodeIfPresent(String.self, forKey: .sourceAuthToken)
+        self.sourceAuthHost = try c.decodeIfPresent(String.self, forKey: .sourceAuthHost)
         self.cookie = try c.decodeIfPresent(String.self, forKey: .cookie)
         self.accountName = try c.decodeIfPresent(String.self, forKey: .accountName)
         self.streamQualityID = try c.decodeIfPresent(String.self, forKey: .streamQualityID)

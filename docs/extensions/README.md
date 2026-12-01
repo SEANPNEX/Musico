@@ -376,6 +376,8 @@ Package the included starter directory into a `.musicoext` bundle:
 ```
 
 > **Install locations inside Musico:** `<AppData>/Extensions/<id>/` (`.\Data\Extensions\<id>\` in Windows Portable mode). ZIP bundles are validated for path traversal (`../`, absolute paths), max 256 entries, and max 16 MB uncompressed size.
+>
+> **Private HTTPS link distribution:** **Import from Link** accepts an optional Bearer access token (send `Authorization: Bearer <token>` on download). When provided, Musico persists the token scoped strictly to the exact normalized hostname of the import URL and automatically attaches it on manual/background `updateUrl` checks targeting that same HTTPS host (stripping it on any cross-host redirect or non-HTTPS URL). Multi-plugin `.zip` packs propagate the same host-scoped token to every installed extension in the archive.
 
 ---
 
@@ -391,7 +393,7 @@ Package the included starter directory into a `.musicoext` bundle:
 | `description` | `string` | No | Short description shown in Extension Manager. |
 | `badgeLabel` | `string` | No | Short pill badge in **Folders**, **Songs** search chips, and lyrics badges (defaults to `name`, max 16 chars). |
 | `entry` | `string` | No | Relative script path inside `.musicoext` (defaults to `"index.js"`). |
-| `updateUrl` | `string` | No | Optional HTTPS URL to a `.musicoext` package used for automatic and manual extension updates (falls back to the link import URL if omitted). |
+| `updateUrl` | `string` | No | Optional HTTPS URL to a `.musicoext` package used for automatic and manual extension updates (falls back to the link import URL if omitted). Reuses the stored import Bearer token only when the host matches the original import host. |
 | `capabilities` | `string[]` | Yes | Non-empty subset of `"playlist"`, `"tree"`, `"stream"`, `"cookie"`, `"proxy"`, `"lyrics"`, `"search"`, `"qr_login"`, `"web_login"`. |
 | `webLogin` | `object` | Conditional | **Required** when `"web_login"` is declared: `{ loginUrl, cookieDomains, requiredCookies?, userAgent? }`. `loginUrl` must be `https://`; `cookieDomains` lists 1–16 domains whose cookies are captured; `requiredCookies` highlights/auto-completes login when matched. |
 | `urlPatterns` | `string[]` | Conditional | Native regex strings tested before starting a JS VM. **Required** when `"playlist"` or `"tree"` is declared; optional/empty allowed otherwise. |

@@ -413,7 +413,7 @@ fun ExtensionsScreen(
     if (showImportUrlDialog) {
         ImportExtensionUrlDialog(
             onDismiss = { showImportUrlDialog = false },
-            onImport = { url -> extensionStore.stagePackagesFromUrl(url) },
+            onImport = { url, token -> extensionStore.stagePackagesFromUrl(url, authToken = token) },
             onStaged = { staged ->
                 showImportUrlDialog = false
                 presentStagedPackages(staged)
@@ -1049,12 +1049,14 @@ internal fun ReviewExtensionUpdateDialog(
 @Composable
 private fun ImportExtensionUrlDialog(
     onDismiss: () -> Unit,
-    onImport: suspend (String) -> Result<List<StagedExtensionPackage>>,
+    onImport: suspend (String, String?) -> Result<List<StagedExtensionPackage>>,
     onStaged: (List<StagedExtensionPackage>) -> Unit,
 ) {
     val strings = LocalStrings.current
     val scope = rememberCoroutineScope()
     var url by remember { mutableStateOf("") }
+    var token by remember { mutableStateOf("") }
+    var showToken by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
@@ -1080,6 +1082,29 @@ private fun ImportExtensionUrlDialog(
                     enabled = !isLoading,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                OutlinedTextField(
+                    value = token,
+                    onValueChange = {
+                        token = it
+                        errorText = null
+                    },
+                    label = { Text(strings.extensionUrlTokenLabel) },
+                    placeholder = { Text(strings.extensionUrlTokenPlaceholder) },
+                    supportingText = { Text(strings.extensionUrlTokenSupportingText) },
+                    singleLine = true,
+                    enabled = !isLoading,
+                    visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    trailingIcon = {
+                        IconButton(onClick = { showToken = !showToken }) {
+                            Icon(
+                                imageVector = if (showToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (showToken) strings.hideCookie else strings.showCookie,
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 if (isLoading) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
@@ -1099,7 +1124,7 @@ private fun ImportExtensionUrlDialog(
                     isLoading = true
                     errorText = null
                     scope.launch {
-                        val res = onImport(url)
+                        val res = onImport(url, token)
                         isLoading = false
                         res.onSuccess(onStaged).onFailure { err ->
                             errorText = err.message ?: strings.extensionImportFailedFallback

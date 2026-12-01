@@ -1222,4 +1222,116 @@ class ExtensionRuntimeTest {
         assertNull(extStore.findById(stagedAcct.manifest.id)?.state?.cookie)
         assertNull(extStore.findById(stagedAcct.manifest.id)?.state?.accountName)
     }
+
+    @Test
+    fun urlImportBearerTokenPersistsAndScopesUpdatesToHost() = runBlocking {
+        fun buildBundle(id: String, name: String, version: String, updateUrl: String): ByteArray {
+            val manifest = """
+                {
+                  "apiVersion": 1,
+                  "id": "$id",
+                  "name": "$name",
+                  "version": "$version",
+                  "updateUrl": "$updateUrl",
+                  "capabilities": ["search"],
+                  "permissions": { "hosts": ["fixture.test"] }
+                }
+            """.trimIndent()
+            val script = """
+                async function search() { return { items: [], hasMore: false }; }
+                module.exports = { search: search };
+            """.trimIndent()
+            return zipEntriesToBytes(
+                mapOf(
+                    "manifest.json" to manifest.toByteArray(Charsets.UTF_8),
+                    "index.js" to script.toByteArray(Charsets.UTF_8),
+                )
+            )
+        }
+
+        val sameHostV1 = buildBundle("com.test.tok.samehost", "SameHost", "1.0.0", "https://plugins.private.test/samehost.musicoext")
+        val sameHostV2 = buildBundle("com.test.tok.samehost", "SameHost", "1.1.0", "https://plugins.private.test/samehost.musicoext")
+        val crossHostV1 = buildBundle("com.test.tok.crosshost", "CrossHost", "1.0.0", "https://cdn.other.test/crosshost.musicoext")
+        val crossHostV2 = buildBundle("com.test.tok.crosshost", "CrossHost", "1.1.0", "https://cdn.other.test/crosshost.musicoext")
+        val packZip = zipEntriesToBytes(
+            mapOf(
+                "samehost.musicoext" to sameHostV1,
+                "crosshost.musicoext" to crossHostV1,
+            )
+        )
+
+        val redirectBundle = buildBundle("com.test.tok.redir", "Redir", "1.0.0", "https://plugins.private.test/redirect.musicoext")
+
+        val http = MockHttpTransport { call ->
+            val auth = call.headers["Authorization"]
+            when (call.url) {
+                "https://plugins.private.test/musico-plugins-all.zip" ->
+                    if (auth == "Bearer tok_android_1") MockHttpReply(200, bodyBytes = packZip) else MockHttpReply(401)
+                "https://plugins.private.test/samehost.musicoext" ->
+                    if (auth == "Bearer tok_android_1") MockHttpReply(200, bodyBytes = sameHostV2) else MockHttpReply(401)
+                "https://cdn.other.test/crosshost.musicoext" ->
+                    MockHttpReply(200, bodyBytes = crossHostV2)
+                "https://plugins.private.test/redirect.musicoext" ->
+                    MockHttpReply(302, headers = mapOf("Location" to listOf("https://cdn.other.test/final.musicoext")))
+                "https://cdn.other.test/final.musicoext" ->
+                    MockHttpReply(200, bodyBytes = redirectBundle)
+                else -> MockHttpReply(404)
+            }
+        }
+
+        val stateDir = tempFolder.newFolder("ext_tok_state")
+        val (extStore, _, _) = createHarness(httpClient = http, stateDir = stateDir)
+
+        val stagedList = extStore.stagePackagesFromUrl(
+            "https://plugins.private.test/musico-plugins-all.zip",
+            authToken = "Bearer tok_android_1",
+        ).getOrThrow()
+        assertEquals(2, stagedList.size)
+        stagedList.forEach { staged ->
+            assertEquals("tok_android_1", staged.sourceAuthToken)
+            assertEquals("plugins.private.test", staged.sourceAuthHost)
+            extStore.installStaged(staged, enableImmediately = true)
+        }
+
+        val sameOutcome = extStore.checkForUpdate("com.test.tok.samehost")
+        assertTrue(sameOutcome is ExtensionUpdateCheckOutcome.Applied)
+        assertEquals("1.1.0", extStore.findById("com.test.tok.samehost")?.manifest?.version)
+
+        val crossOutcome = extStore.checkForUpdate("com.test.tok.crosshost")
+        assertTrue(crossOutcome is ExtensionUpdateCheckOutcome.Applied)
+        assertEquals("1.1.0", extStore.findById("com.test.tok.crosshost")?.manifest?.version)
+
+        // Reload from disk and verify sourceAuthToken + sourceAuthHost persisted
+        val reloadedStore = ExtensionStore(stateDir, http, CloudProviderRegistry(), "1.2.0-test")
+        val reloadedSame = reloadedStore.findById("com.test.tok.samehost")
+        assertEquals("tok_android_1", reloadedSame?.state?.sourceAuthToken)
+        assertEquals("plugins.private.test", reloadedSame?.state?.sourceAuthHost)
+
+        // Cross-host 302 redirect strips Authorization on the redirected hop
+        val redirected = reloadedStore.stagePackagesFromUrl(
+            "https://plugins.private.test/redirect.musicoext",
+            authToken = "tok_android_1",
+        ).getOrThrow()
+        assertEquals(1, redirected.size)
+
+        // Verify Authorization sent only to plugins.private.test, never to cdn.other.test
+        assertEquals(
+            "Bearer tok_android_1",
+            http.calls.first { it.url == "https://plugins.private.test/musico-plugins-all.zip" }.headers["Authorization"],
+        )
+        assertEquals(
+            "Bearer tok_android_1",
+            http.calls.first { it.url == "https://plugins.private.test/samehost.musicoext" }.headers["Authorization"],
+        )
+        assertNull(
+            http.calls.first { it.url == "https://cdn.other.test/crosshost.musicoext" }.headers["Authorization"],
+        )
+        assertEquals(
+            "Bearer tok_android_1",
+            http.calls.first { it.url == "https://plugins.private.test/redirect.musicoext" }.headers["Authorization"],
+        )
+        assertNull(
+            http.calls.first { it.url == "https://cdn.other.test/final.musicoext" }.headers["Authorization"],
+        )
+    }
 }

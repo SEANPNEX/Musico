@@ -385,9 +385,26 @@ final class ExtensionStore {
         return orderedIDs.compactMap { byID[$0] }
     }
 
+    static func normalizeAuthToken(_ raw: String?) -> String? {
+        guard var trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.count >= 7, trimmed.prefix(7).caseInsensitiveCompare("Bearer ") == .orderedSame {
+            trimmed = String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func normalizedHost(for url: URL) -> String? {
+        guard let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty else {
+            return nil
+        }
+        return host.lowercased()
+    }
+
     @discardableResult
-    func importFromURL(_ rawURLString: String) async throws -> InstalledExtension {
-        let installed = try await importPackagesFromURL(rawURLString)
+    func importFromURL(_ rawURLString: String, authToken: String? = nil) async throws -> InstalledExtension {
+        let installed = try await importPackagesFromURL(rawURLString, authToken: authToken)
         guard installed.count == 1, let single = installed.first else {
             throw ExtensionImportError.invalidPackage(
                 "Archive contains \(installed.count) extensions; expected a single extension package."
@@ -397,7 +414,7 @@ final class ExtensionStore {
     }
 
     @discardableResult
-    func importPackagesFromURL(_ rawURLString: String) async throws -> [InstalledExtension] {
+    func importPackagesFromURL(_ rawURLString: String, authToken: String? = nil) async throws -> [InstalledExtension] {
         let trimmed = rawURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased() else {
             throw ExtensionImportError.invalidURL
@@ -405,22 +422,72 @@ final class ExtensionStore {
         guard scheme == "https" else {
             throw ExtensionImportError.insecureImportURL
         }
-        guard let host = url.host, !host.isEmpty else {
+        guard let host = Self.normalizedHost(for: url) else {
             throw ExtensionImportError.invalidURL
         }
 
-        let data = try await downloadPackageData(from: url)
-        return try await importPackagesData(data, fileName: url.lastPathComponent, sourceURL: url.absoluteString)
+        let normalizedToken = Self.normalizeAuthToken(authToken)
+        let data = try await downloadPackageData(from: url, authToken: normalizedToken)
+        return try await importPackagesData(
+            data,
+            fileName: url.lastPathComponent,
+            sourceURL: url.absoluteString,
+            sourceAuthToken: normalizedToken,
+            sourceAuthHost: normalizedToken != nil ? host : nil
+        )
     }
 
-    private func downloadPackageData(from url: URL) async throws -> Data {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 30
-        let response: HTTPResponseData
-        do {
-            response = try await transport.send(request)
-        } catch {
-            throw ExtensionImportError.downloadFailed(error.localizedDescription)
+    private func downloadPackageData(from url: URL, authToken: String? = nil) async throws -> Data {
+        var currentURL = url
+        var currentToken = Self.normalizeAuthToken(authToken)
+        var lastResponse: HTTPResponseData?
+
+        for hop in 0...5 {
+            guard currentURL.scheme?.lowercased() == "https" else {
+                throw ExtensionImportError.insecureImportURL
+            }
+            var request = URLRequest(url: currentURL)
+            request.timeoutInterval = 30
+            if let currentToken {
+                request.setValue("Bearer \(currentToken)", forHTTPHeaderField: "Authorization")
+            }
+
+            let response: HTTPResponseData
+            do {
+                response = try await transport.rawRequest(request)
+            } catch {
+                throw ExtensionImportError.downloadFailed(error.localizedDescription)
+            }
+            lastResponse = response
+
+            let isRedirect = (301...303).contains(response.statusCode) ||
+                response.statusCode == 307 ||
+                response.statusCode == 308
+            if isRedirect {
+                let locationHeader = response.headers.first {
+                    $0.key.caseInsensitiveCompare("Location") == .orderedSame
+                }?.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let locationHeader, !locationHeader.isEmpty,
+                      let nextURL = URL(string: locationHeader, relativeTo: currentURL)?.absoluteURL else {
+                    break
+                }
+                guard hop < 5 else {
+                    throw ExtensionImportError.downloadFailed("Too many HTTP redirects.")
+                }
+                guard nextURL.scheme?.lowercased() == "https" else {
+                    throw ExtensionImportError.insecureImportURL
+                }
+                if Self.normalizedHost(for: nextURL) != Self.normalizedHost(for: currentURL) {
+                    currentToken = nil
+                }
+                currentURL = nextURL
+                continue
+            }
+            break
+        }
+
+        guard let response = lastResponse else {
+            throw ExtensionImportError.downloadFailed("Empty response.")
         }
         guard (200..<300).contains(response.statusCode) else {
             throw ExtensionImportError.downloadFailed("HTTP \(response.statusCode)")
@@ -605,7 +672,13 @@ final class ExtensionStore {
     }
 
     @discardableResult
-    func importPackagesData(_ data: Data, fileName: String, sourceURL: String?) async throws -> [InstalledExtension] {
+    func importPackagesData(
+        _ data: Data,
+        fileName: String,
+        sourceURL: String?,
+        sourceAuthToken: String? = nil,
+        sourceAuthHost: String? = nil
+    ) async throws -> [InstalledExtension] {
         let parsedPackages = try await parsePackagesData(data, fileName: fileName)
         // Multi-plugin packs should not overwrite individual extension update URLs with the pack archive URL.
         let effectiveSourceURL = parsedPackages.count > 1 ? nil : sourceURL
@@ -618,6 +691,8 @@ final class ExtensionStore {
                 scriptSource: parsed.scriptSource,
                 iconData: parsed.iconData,
                 sourceURL: effectiveSourceURL,
+                sourceAuthToken: sourceAuthToken,
+                sourceAuthHost: sourceAuthHost,
                 isEnabled: false,
                 permissionApproved: false,
                 now: now
@@ -635,6 +710,8 @@ final class ExtensionStore {
         scriptSource: String,
         iconData: Data?,
         sourceURL: String?,
+        sourceAuthToken: String? = nil,
+        sourceAuthHost: String? = nil,
         isEnabled: Bool,
         permissionApproved: Bool,
         now: Date
@@ -646,6 +723,8 @@ final class ExtensionStore {
         let mergedSettings = filterCompatibleSettings(existingState?.settings ?? [:], manifest: manifest)
         let preservedCookie = manifest.supportsCookieAuth ? existingState?.cookie : nil
         let preservedAccountName = (preservedCookie != nil) ? existingState?.accountName : nil
+        let preservedAuthToken = sourceAuthToken ?? existingState?.sourceAuthToken
+        let preservedAuthHost = (sourceAuthToken != nil) ? sourceAuthHost : existingState?.sourceAuthHost
         let validQualityIDs = Set(manifest.effectiveQualities.map(\.id))
         let preservedStreamQuality = existingState?.streamQualityID.flatMap { validQualityIDs.contains($0) ? $0 : nil }
         let preservedDownloadQuality = existingState?.downloadQualityID.flatMap { validQualityIDs.contains($0) ? $0 : nil }
@@ -656,6 +735,8 @@ final class ExtensionStore {
             installedAt: existingState?.installedAt ?? now,
             updatedAt: now,
             sourceURL: sourceURL ?? existingState?.sourceURL,
+            sourceAuthToken: preservedAuthToken,
+            sourceAuthHost: preservedAuthHost,
             cookie: preservedCookie,
             accountName: preservedAccountName,
             streamQualityID: preservedStreamQuality,
@@ -773,7 +854,17 @@ final class ExtensionStore {
 
         updateStatusByID[ext.id] = .checking
         do {
-            let data = try await downloadPackageData(from: updateURL)
+            let matchedToken: String? = {
+                guard let savedToken = Self.normalizeAuthToken(ext.state.sourceAuthToken),
+                      let savedHost = ext.state.sourceAuthHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                      !savedHost.isEmpty,
+                      let updateHost = Self.normalizedHost(for: updateURL),
+                      updateHost == savedHost else {
+                    return nil
+                }
+                return savedToken
+            }()
+            let data = try await downloadPackageData(from: updateURL, authToken: matchedToken)
             let parsed = try await parsePackageData(data, fileName: updateURL.lastPathComponent)
 
             guard parsed.manifest.id == ext.id else {

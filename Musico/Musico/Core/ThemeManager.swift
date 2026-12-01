@@ -263,6 +263,12 @@ struct AppearanceSettings: Codable, Equatable, Sendable {
     }
 }
 
+struct HSBColor: Equatable, Sendable {
+    var hue: Double
+    var saturation: Double
+    var brightness: Double
+}
+
 enum ThemeColorHex {
     static func normalize(_ raw: String) -> String? {
         var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -295,6 +301,84 @@ enum ThemeColorHex {
         let cg = Int((min(max(g, 0), 1) * 255).rounded())
         let cb = Int((min(max(b, 0), 1) * 255).rounded())
         return String(format: "#%02X%02X%02X", cr, cg, cb)
+    }
+
+    static func normalizeHue(_ hue: Double) -> Double {
+        guard hue.isFinite else { return 0 }
+        let mod = hue.truncatingRemainder(dividingBy: 360.0)
+        return mod < 0 ? mod + 360.0 : mod
+    }
+
+    static func rgbToHSB(
+        r: Double,
+        g: Double,
+        b: Double,
+        fallbackHue: Double = 0,
+        fallbackSaturation: Double = 0
+    ) -> HSBColor {
+        let cr = min(max(r.isFinite ? r : 0, 0), 1)
+        let cg = min(max(g.isFinite ? g : 0, 0), 1)
+        let cb = min(max(b.isFinite ? b : 0, 0), 1)
+        let maxC = max(cr, max(cg, cb))
+        let minC = min(cr, min(cg, cb))
+        let delta = maxC - minC
+
+        let safeFallbackSat = min(max(fallbackSaturation.isFinite ? fallbackSaturation : 0, 0), 1)
+        let saturation = maxC <= 1e-9 ? safeFallbackSat : delta / maxC
+
+        let hue: Double
+        if delta <= 1e-9 {
+            hue = normalizeHue(fallbackHue)
+        } else if maxC == cr {
+            hue = normalizeHue(60.0 * ((cg - cb) / delta))
+        } else if maxC == cg {
+            hue = normalizeHue(60.0 * (((cb - cr) / delta) + 2.0))
+        } else {
+            hue = normalizeHue(60.0 * (((cr - cg) / delta) + 4.0))
+        }
+
+        return HSBColor(hue: hue, saturation: saturation, brightness: maxC)
+    }
+
+    static func hsbToRGB(_ hsb: HSBColor) -> (r: Double, g: Double, b: Double) {
+        let hNorm = normalizeHue(hsb.hue)
+        let s = min(max(hsb.saturation.isFinite ? hsb.saturation : 0, 0), 1)
+        let b = min(max(hsb.brightness.isFinite ? hsb.brightness : 0, 0), 1)
+        let c = b * s
+        let sector = hNorm / 60.0
+        let x = c * (1.0 - abs(sector.truncatingRemainder(dividingBy: 2.0) - 1.0))
+        let m = b - c
+
+        let r1, g1, b1: Double
+        switch sector {
+        case 0..<1: (r1, g1, b1) = (c, x, 0)
+        case 1..<2: (r1, g1, b1) = (x, c, 0)
+        case 2..<3: (r1, g1, b1) = (0, c, x)
+        case 3..<4: (r1, g1, b1) = (0, x, c)
+        case 4..<5: (r1, g1, b1) = (x, 0, c)
+        default: (r1, g1, b1) = (c, 0, x)
+        }
+        return (r1 + m, g1 + m, b1 + m)
+    }
+
+    static func hsbToHex(_ hsb: HSBColor) -> String {
+        let rgb = hsbToRGB(hsb)
+        return formatRGB(r: rgb.r, g: rgb.g, b: rgb.b)
+    }
+
+    static func hexToHSB(
+        _ raw: String,
+        fallbackHue: Double = 0,
+        fallbackSaturation: Double = 0
+    ) -> HSBColor? {
+        guard let rgb = parseRGB(raw) else { return nil }
+        return rgbToHSB(
+            r: rgb.r,
+            g: rgb.g,
+            b: rgb.b,
+            fallbackHue: fallbackHue,
+            fallbackSaturation: fallbackSaturation
+        )
     }
 
     static func linearizeSRGB(_ component: Double) -> Double {
@@ -372,6 +456,11 @@ extension UIColor {
 extension Color {
     init?(hex: String) {
         guard let rgb = ThemeColorHex.parseRGB(hex) else { return nil }
+        self.init(.sRGB, red: rgb.r, green: rgb.g, blue: rgb.b, opacity: 1.0)
+    }
+
+    init(hsb: HSBColor) {
+        let rgb = ThemeColorHex.hsbToRGB(hsb)
         self.init(.sRGB, red: rgb.r, green: rgb.g, blue: rgb.b, opacity: 1.0)
     }
 

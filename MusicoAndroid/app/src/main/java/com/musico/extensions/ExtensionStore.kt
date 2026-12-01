@@ -442,14 +442,35 @@ class ExtensionStore(
         }
     }
 
-    suspend fun stageFromUrl(rawUrl: String): Result<StagedExtensionPackage> = withContext(Dispatchers.IO) {
+    fun normalizeAuthToken(raw: String?): String? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val stripped = if (trimmed.length >= 7 && trimmed.substring(0, 7).equals("Bearer ", ignoreCase = true)) {
+            trimmed.substring(7).trim()
+        } else {
+            trimmed
+        }
+        return stripped.takeIf { it.isNotEmpty() }
+    }
+
+    private fun extractNormalizedHost(rawUrl: String?): String? {
+        val clean = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return runCatching { URL(clean).host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } }.getOrNull()
+    }
+
+    suspend fun stageFromUrl(
+        rawUrl: String,
+        authToken: String? = null,
+    ): Result<StagedExtensionPackage> = withContext(Dispatchers.IO) {
         try {
             val cleanUrl = rawUrl.trim()
             requireHttpsUrl(cleanUrl)
+            val cleanToken = normalizeAuthToken(authToken)
+            val host = extractNormalizedHost(cleanUrl)
             val resp = httpClient.request(
                 request = CloudHttpRequest(
                     method = "GET",
                     url = cleanUrl,
+                    headers = if (cleanToken != null) mapOf("Authorization" to "Bearer $cleanToken") else emptyMap(),
                     followRedirects = true,
                     timeoutMs = 20_000,
                     returnBytes = true,
@@ -465,7 +486,12 @@ class ExtensionStore(
             val bytes = resp.bytesBase64?.let { Base64.getDecoder().decode(it) }
                 ?: resp.text.toByteArray(Charsets.UTF_8)
             val hint = extractFileNameHint(resp.headers["content-disposition"], resp.finalUrl.ifBlank { cleanUrl })
-            Result.success(packageLoader.loadFromBytes(bytes, fileNameHint = hint, sourceUrl = cleanUrl))
+            Result.success(
+                packageLoader.loadFromBytes(bytes, fileNameHint = hint, sourceUrl = cleanUrl).copy(
+                    sourceAuthToken = cleanToken,
+                    sourceAuthHost = if (cleanToken != null) host else null,
+                )
+            )
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (err: Exception) {
@@ -473,14 +499,20 @@ class ExtensionStore(
         }
     }
 
-    suspend fun stagePackagesFromUrl(rawUrl: String): Result<List<StagedExtensionPackage>> = withContext(Dispatchers.IO) {
+    suspend fun stagePackagesFromUrl(
+        rawUrl: String,
+        authToken: String? = null,
+    ): Result<List<StagedExtensionPackage>> = withContext(Dispatchers.IO) {
         try {
             val cleanUrl = rawUrl.trim()
             requireHttpsUrl(cleanUrl)
+            val cleanToken = normalizeAuthToken(authToken)
+            val host = extractNormalizedHost(cleanUrl)
             val resp = httpClient.request(
                 request = CloudHttpRequest(
                     method = "GET",
                     url = cleanUrl,
+                    headers = if (cleanToken != null) mapOf("Authorization" to "Bearer $cleanToken") else emptyMap(),
                     followRedirects = true,
                     timeoutMs = 20_000,
                     returnBytes = true,
@@ -498,7 +530,14 @@ class ExtensionStore(
             val hint = extractFileNameHint(resp.headers["content-disposition"], resp.finalUrl.ifBlank { cleanUrl })
             val loaded = packageLoader.loadPackagesFromBytes(bytes, fileNameHint = hint, sourceUrl = cleanUrl)
             Result.success(
-                if (loaded.size > 1) loaded.map { it.copy(sourceUrl = null) } else loaded
+                loaded.map { pkg ->
+                    val resolvedSource = if (loaded.size > 1) null else pkg.sourceUrl
+                    pkg.copy(
+                        sourceUrl = resolvedSource,
+                        sourceAuthToken = cleanToken,
+                        sourceAuthHost = if (cleanToken != null) host else null,
+                    )
+                }
             )
         } catch (cancel: CancellationException) {
             throw cancel
@@ -565,6 +604,8 @@ class ExtensionStore(
                 installedAtMs = existing?.state?.installedAtMs?.takeIf { it > 0L } ?: now,
                 updatedAtMs = now,
                 sourceUrl = staged.sourceUrl ?: existing?.state?.sourceUrl,
+                sourceAuthToken = staged.sourceAuthToken ?: existing?.state?.sourceAuthToken,
+                sourceAuthHost = if (staged.sourceAuthToken != null) staged.sourceAuthHost else existing?.state?.sourceAuthHost,
                 hasIcon = hasIcon,
                 settings = preservedSettings,
                 cookie = preservedCookie,
@@ -681,7 +722,15 @@ class ExtensionStore(
         _updateOutcomes.value = _updateOutcomes.value + (ext.id to ExtensionUpdateCheckOutcome.Checking)
         val outcome = try {
             requireHttpsUrl(updateUrl)
-            val staged = stageFromUrl(updateUrl).getOrElse { throw it }
+            val updateHost = extractNormalizedHost(updateUrl)
+            val savedToken = normalizeAuthToken(ext.state.sourceAuthToken)
+            val savedHost = ext.state.sourceAuthHost?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            val matchedToken = if (savedToken != null && savedHost != null && updateHost == savedHost) {
+                savedToken
+            } else {
+                null
+            }
+            val staged = stageFromUrl(updateUrl, authToken = matchedToken).getOrElse { throw it }
             if (staged.manifest.id != ext.id) {
                 throw IllegalArgumentException(
                     "Extension ID mismatch: expected '${ext.id}', got '${staged.manifest.id}'."

@@ -376,6 +376,8 @@ module.exports = {
 ```
 
 > **安装目录：** 各平台均存放在应用数据目录下的 `Extensions/<id>/`（Windows 便携版为 `.\Data\Extensions\<id>\`）。ZIP 导入时会严格拦截 `../` 或绝对路径穿越、限制最多 256 个文件及 16 MB 解压总大小。
+>
+> **私有 HTTPS 链接分发：** 通过 **从链接导入（Import from Link）** 导入 `.musico.js`、`.musicoext` 或多插件 `.zip` 合集包时，可填写可选的访问令牌（自动附带 `Authorization: Bearer <token>` 请求头）。宿主会将该令牌严格绑定到导入链接的精确规范化主机名（HTTPS），在后续自动/手动检查同域名 `updateUrl` 更新时自动附带，并在跨域重定向或非 HTTPS 地址时剥离，合集包中的每个扩展都会继承这一绑定。
 
 ---
 
@@ -391,7 +393,7 @@ module.exports = {
 | `description` | `string` | 否 | 一句话简介。 |
 | `badgeLabel` | `string` | 否 | 在 **Folders**、搜索切换标签及歌词来源胶囊上展示的短标签（默认取 `name`，最多 16 个字符）。 |
 | `entry` | `string` | 否 | `.musicoext` 包内的入口 JS 路径（默认为 `"index.js"`）。 |
-| `updateUrl` | `string` | 否 | 可选的 HTTPS `.musicoext` 更新包地址，用于自动与手动检查更新（省略时回退至链接导入时记录的原 URL）。 |
+| `updateUrl` | `string` | 否 | 可选的 HTTPS `.musicoext` 更新包地址，用于自动与手动检查更新（省略时回退至链接导入时记录的原 URL）；仅当主机名与原导入域名一致时附带已保存的 Bearer 令牌。 |
 | `capabilities` | `string[]` | 是 | 非空数组，支持声明 `"playlist"`、`"tree"`、`"stream"`、`"cookie"`、`"proxy"`、`"lyrics"`、`"search"`、`"qr_login"`、`"web_login"`。 |
 | `webLogin` | `object` | 条件必填 | 声明 `"web_login"` 时**必填**：`{ loginUrl, cookieDomains, requiredCookies?, userAgent? }`。`loginUrl` 须为 `https://`，`cookieDomains` 列出要捕获的 1–16 个 Cookie 域名，`requiredCookies` 可选指定用于识别登录成功的 Cookie 名称。 |
 | `urlPatterns` | `string[]` | 条件必填 | 原生端先做预筛选的正则表达式列表。声明 `"playlist"` 或 `"tree"` 时**必填**；其余扩展（如纯 `"lyrics"`、纯 `"search"` 或 `"search" + "stream"`）可省略或留空。 |

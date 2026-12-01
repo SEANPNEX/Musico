@@ -692,6 +692,8 @@ data class ExtensionState(
     val installedAtMs: Long = 0L,
     val updatedAtMs: Long = 0L,
     val sourceUrl: String? = null,
+    val sourceAuthToken: String? = null,
+    val sourceAuthHost: String? = null,
     val hasIcon: Boolean = false,
     val settings: Map<String, JsonPrimitive> = emptyMap(),
     val cookie: String? = null,
@@ -717,6 +719,8 @@ data class StagedExtensionPackage(
     val iconBytes: ByteArray? = null,
     val format: ExtensionPackageFormat,
     val sourceUrl: String? = null,
+    val sourceAuthToken: String? = null,
+    val sourceAuthHost: String? = null,
 )
 
 @Serializable

@@ -275,4 +275,40 @@ class ThemeStoreTest {
         assertEquals(LyricsFontSize.MEDIUM, store.settings.value.lyricsFontSize)
         assertEquals(LyricsAlignment.START, store.settings.value.lyricsAlignment)
     }
+
+    @Test
+    fun hsbColorConversionsRoundTripAndPreserveFallbackHueOnGrays() {
+        assertEquals("#FF0000", hsbToRgb(0f, 1f, 1f).toHex())
+        assertEquals("#FFFF00", hsbToRgb(60f, 1f, 1f).toHex())
+        assertEquals("#00FF00", hsbToRgb(120f, 1f, 1f).toHex())
+        assertEquals("#00FFFF", hsbToRgb(180f, 1f, 1f).toHex())
+        assertEquals("#0000FF", hsbToRgb(240f, 1f, 1f).toHex())
+        assertEquals("#FF00FF", hsbToRgb(300f, 1f, 1f).toHex())
+        assertEquals("#FF0000", hsbToRgb(360f, 1f, 1f).toHex())
+
+        assertEquals(300f, normalizeHue(-60f), 0.001f)
+        assertEquals(60f, normalizeHue(420f), 0.001f)
+        assertEquals(0f, normalizeHue(Float.NaN), 0.001f)
+
+        val presetHexes = BackgroundColorPreset.entries.mapNotNull { it.hex } +
+            ForegroundColorPreset.entries.mapNotNull { it.hex }
+        for (hex in presetHexes) {
+            val hsb = parseHexHsb(hex)
+            assertNotNull("Expected valid HSB for $hex", hsb)
+            assertEquals(hex, hsb!!.toHex())
+        }
+
+        assertEquals(HsbColor(0f, 0f, 0f), parseHexHsb("#000000"))
+        assertEquals(HsbColor(0f, 0f, 1f), parseHexHsb("#FFFFFF"))
+
+        val blackPreserved = parseHexHsb("#000000", fallbackHue = 215f, fallbackSaturation = 0.72f)!!
+        assertEquals(215f, blackPreserved.hue, 0.001f)
+        assertEquals(0.72f, blackPreserved.saturation, 0.001f)
+        assertEquals(0f, blackPreserved.brightness, 0.001f)
+
+        val grayPreserved = parseHexHsb("#808080", fallbackHue = 145f, fallbackSaturation = 0.6f)!!
+        assertEquals(145f, grayPreserved.hue, 0.001f)
+        assertEquals(0f, grayPreserved.saturation, 0.001f)
+        assertEquals(128f / 255f, grayPreserved.brightness, 0.01f)
+    }
 }

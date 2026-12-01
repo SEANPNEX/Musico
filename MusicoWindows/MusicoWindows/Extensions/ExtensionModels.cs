@@ -951,6 +951,8 @@ public sealed class ExtensionStateRecord
     public ExtensionPackageFormat Format { get; set; }
     public string? SourceLocation { get; set; }
     public string? SourceUrl { get; set; }
+    public string? SourceAuthToken { get; set; }
+    public string? SourceAuthHost { get; set; }
     public DateTimeOffset InstalledUtc { get; set; }
     public string? Cookie { get; set; }
     public string? AccountName { get; set; }

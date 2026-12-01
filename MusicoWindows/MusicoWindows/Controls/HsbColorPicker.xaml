@@ -1,0 +1,251 @@
+<UserControl x:Class="MusicoWindows.Controls.HsbColorPicker"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="196" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <!-- Color Ring + Inscribed Saturation/Brightness Square -->
+        <Canvas x:Name="WheelCanvas"
+                Grid.Column="0"
+                Width="184"
+                Height="184"
+                HorizontalAlignment="Left"
+                VerticalAlignment="Center"
+                Background="Transparent"
+                Cursor="Hand"
+                MouseLeftButtonDown="WheelCanvas_MouseLeftButtonDown"
+                MouseMove="WheelCanvas_MouseMove"
+                MouseLeftButtonUp="WheelCanvas_MouseLeftButtonUp"
+                LostMouseCapture="WheelCanvas_LostMouseCapture">
+            <Image x:Name="HueRingImage"
+                   Width="184"
+                   Height="184"
+                   IsHitTestVisible="False"
+                   RenderOptions.BitmapScalingMode="HighQuality" />
+
+            <Border x:Name="SbSquareBorder"
+                    Canvas.Left="51"
+                    Canvas.Top="51"
+                    Width="82"
+                    Height="82"
+                    BorderBrush="{DynamicResource ControlBorderBrush}"
+                    BorderThickness="1"
+                    IsHitTestVisible="False">
+                <Grid>
+                    <Border x:Name="SbHueLayer" />
+                    <Border>
+                        <Border.Background>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                <GradientStop Color="#00000000" Offset="0" />
+                                <GradientStop Color="#FF000000" Offset="1" />
+                            </LinearGradientBrush>
+                        </Border.Background>
+                    </Border>
+                </Grid>
+            </Border>
+
+            <Grid x:Name="RingThumb"
+                  Width="14"
+                  Height="14"
+                  IsHitTestVisible="False">
+                <Ellipse x:Name="RingThumbFill" Margin="2" />
+                <Ellipse Stroke="White" StrokeThickness="2" Margin="1" />
+                <Ellipse Stroke="#73000000" StrokeThickness="1" />
+            </Grid>
+
+            <Grid x:Name="SbThumb"
+                  Width="14"
+                  Height="14"
+                  IsHitTestVisible="False">
+                <Ellipse x:Name="SbThumbFill" Margin="2" />
+                <Ellipse Stroke="White" StrokeThickness="2" Margin="1" />
+                <Ellipse Stroke="#73000000" StrokeThickness="1" />
+            </Grid>
+        </Canvas>
+
+        <!-- Right Controls: Preview + Hex Input + H/S/B Gradient Sliders -->
+        <StackPanel Grid.Column="1"
+                    Margin="12,0,0,0"
+                    VerticalAlignment="Center">
+            <Grid Margin="0,0,0,10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="120" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Border x:Name="PreviewSwatch"
+                        Grid.Column="0"
+                        Width="28"
+                        Height="28"
+                        BorderBrush="{DynamicResource ControlBorderBrush}"
+                        BorderThickness="1"
+                        VerticalAlignment="Center"
+                        Margin="0,0,12,0" />
+                <TextBlock Grid.Column="1"
+                           Text="{DynamicResource Str_Settings_CustomColorHex}"
+                           FontFamily="{StaticResource Win10Font}"
+                           FontSize="12"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
+                           VerticalAlignment="Center"
+                           Margin="0,0,10,0" />
+                <TextBox x:Name="HexBox"
+                         Grid.Column="2"
+                         Style="{StaticResource Win10TextBoxStyle}"
+                         Height="30"
+                         MaxLength="7"
+                         TextChanged="HexBox_TextChanged"
+                         LostFocus="HexBox_LostFocus" />
+            </Grid>
+
+            <!-- Hue -->
+            <Grid Margin="0,0,0,6">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="46" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="44" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0"
+                           Text="{DynamicResource Str_Settings_ColorHue}"
+                           FontSize="12"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
+                           VerticalAlignment="Center" />
+                <Grid x:Name="HueSliderArea"
+                      Grid.Column="1"
+                      Height="22"
+                      Background="Transparent"
+                      Cursor="Hand"
+                      MouseLeftButtonDown="HueSlider_MouseLeftButtonDown"
+                      MouseMove="HueSlider_MouseMove"
+                      MouseLeftButtonUp="Slider_MouseLeftButtonUp"
+                      LostMouseCapture="Slider_LostMouseCapture"
+                      SizeChanged="SliderArea_SizeChanged">
+                    <Border Height="10"
+                            VerticalAlignment="Center"
+                            CornerRadius="5"
+                            BorderBrush="{DynamicResource ControlBorderBrush}"
+                            BorderThickness="1"
+                            IsHitTestVisible="False">
+                        <Border.Background>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                <GradientStop Color="#FFFF0000" Offset="0.000" />
+                                <GradientStop Color="#FFFFFF00" Offset="0.167" />
+                                <GradientStop Color="#FF00FF00" Offset="0.333" />
+                                <GradientStop Color="#FF00FFFF" Offset="0.500" />
+                                <GradientStop Color="#FF0000FF" Offset="0.667" />
+                                <GradientStop Color="#FFFF00FF" Offset="0.833" />
+                                <GradientStop Color="#FFFF0000" Offset="1.000" />
+                            </LinearGradientBrush>
+                        </Border.Background>
+                    </Border>
+                    <Canvas x:Name="HueThumbCanvas" IsHitTestVisible="False">
+                        <Grid x:Name="HueThumb" Width="14" Height="14">
+                            <Ellipse x:Name="HueThumbFill" Margin="2" />
+                            <Ellipse Stroke="White" StrokeThickness="2" Margin="1" />
+                            <Ellipse Stroke="#73000000" StrokeThickness="1" />
+                        </Grid>
+                    </Canvas>
+                </Grid>
+                <TextBlock x:Name="HueValueText"
+                           Grid.Column="2"
+                           FontSize="12"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
+                           HorizontalAlignment="Right"
+                           VerticalAlignment="Center" />
+            </Grid>
+
+            <!-- Saturation -->
+            <Grid Margin="0,0,0,6">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="46" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="44" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0"
+                           Text="{DynamicResource Str_Settings_ColorSaturation}"
+                           FontSize="12"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
+                           VerticalAlignment="Center" />
+                <Grid x:Name="SatSliderArea"
+                      Grid.Column="1"
+                      Height="22"
+                      Background="Transparent"
+                      Cursor="Hand"
+                      MouseLeftButtonDown="SatSlider_MouseLeftButtonDown"
+                      MouseMove="SatSlider_MouseMove"
+                      MouseLeftButtonUp="Slider_MouseLeftButtonUp"
+                      LostMouseCapture="Slider_LostMouseCapture"
+                      SizeChanged="SliderArea_SizeChanged">
+                    <Border x:Name="SatTrackBorder"
+                            Height="10"
+                            VerticalAlignment="Center"
+                            CornerRadius="5"
+                            BorderBrush="{DynamicResource ControlBorderBrush}"
+                            BorderThickness="1"
+                            IsHitTestVisible="False" />
+                    <Canvas x:Name="SatThumbCanvas" IsHitTestVisible="False">
+                        <Grid x:Name="SatThumb" Width="14" Height="14">
+                            <Ellipse x:Name="SatThumbFill" Margin="2" />
+                            <Ellipse Stroke="White" StrokeThickness="2" Margin="1" />
+                            <Ellipse Stroke="#73000000" StrokeThickness="1" />
+                        </Grid>
+                    </Canvas>
+                </Grid>
+                <TextBlock x:Name="SatValueText"
+                           Grid.Column="2"
+                           FontSize="12"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
+                           HorizontalAlignment="Right"
+                           VerticalAlignment="Center" />
+            </Grid>
+
+            <!-- Brightness -->
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="46" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="44" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0"
+                           Text="{DynamicResource Str_Settings_ColorBrightness}"
+                           FontSize="12"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
+                           VerticalAlignment="Center" />
+                <Grid x:Name="BriSliderArea"
+                      Grid.Column="1"
+                      Height="22"
+                      Background="Transparent"
+                      Cursor="Hand"
+                      MouseLeftButtonDown="BriSlider_MouseLeftButtonDown"
+                      MouseMove="BriSlider_MouseMove"
+                      MouseLeftButtonUp="Slider_MouseLeftButtonUp"
+                      LostMouseCapture="Slider_LostMouseCapture"
+                      SizeChanged="SliderArea_SizeChanged">
+                    <Border x:Name="BriTrackBorder"
+                            Height="10"
+                            VerticalAlignment="Center"
+                            CornerRadius="5"
+                            BorderBrush="{DynamicResource ControlBorderBrush}"
+                            BorderThickness="1"
+                            IsHitTestVisible="False" />
+                    <Canvas x:Name="BriThumbCanvas" IsHitTestVisible="False">
+                        <Grid x:Name="BriThumb" Width="14" Height="14">
+                            <Ellipse x:Name="BriThumbFill" Margin="2" />
+                            <Ellipse Stroke="White" StrokeThickness="2" Margin="1" />
+                            <Ellipse Stroke="#73000000" StrokeThickness="1" />
+                        </Grid>
+                    </Canvas>
+                </Grid>
+                <TextBlock x:Name="BriValueText"
+                           Grid.Column="2"
+                           FontSize="12"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
+                           HorizontalAlignment="Right"
+                           VerticalAlignment="Center" />
+            </Grid>
+        </StackPanel>
+    </Grid>
+</UserControl>

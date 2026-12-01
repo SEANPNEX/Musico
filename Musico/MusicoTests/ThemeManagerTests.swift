@@ -321,4 +321,46 @@ final class ThemeManagerTests: XCTestCase {
         XCTAssertEqual(reloaded.effectiveSidebarOpacity, 1.0, accuracy: 0.0001)
         XCTAssertEqual(reloaded.sidebarColorSchemeOverride, .dark)
     }
+
+    func testHSBColorConversionsAndFallbacks() {
+        XCTAssertEqual(ThemeColorHex.hsbToHex(HSBColor(hue: 0, saturation: 1, brightness: 1)), "#FF0000")
+        XCTAssertEqual(ThemeColorHex.hsbToHex(HSBColor(hue: 60, saturation: 1, brightness: 1)), "#FFFF00")
+        XCTAssertEqual(ThemeColorHex.hsbToHex(HSBColor(hue: 120, saturation: 1, brightness: 1)), "#00FF00")
+        XCTAssertEqual(ThemeColorHex.hsbToHex(HSBColor(hue: 180, saturation: 1, brightness: 1)), "#00FFFF")
+        XCTAssertEqual(ThemeColorHex.hsbToHex(HSBColor(hue: 240, saturation: 1, brightness: 1)), "#0000FF")
+        XCTAssertEqual(ThemeColorHex.hsbToHex(HSBColor(hue: 300, saturation: 1, brightness: 1)), "#FF00FF")
+        XCTAssertEqual(ThemeColorHex.hsbToHex(HSBColor(hue: 360, saturation: 1, brightness: 1)), "#FF0000")
+
+        // Hue normalization handles negative, wrap-around, and non-finite inputs
+        XCTAssertEqual(ThemeColorHex.normalizeHue(-60), 300, accuracy: 0.0001)
+        XCTAssertEqual(ThemeColorHex.normalizeHue(420), 60, accuracy: 0.0001)
+        XCTAssertEqual(ThemeColorHex.normalizeHue(.nan), 0, accuracy: 0.0001)
+
+        // All background & foreground presets round-trip through HSB cleanly
+        let presetHexes = BackgroundColorPreset.allCases.compactMap(\.hexString)
+            + ForegroundColorPreset.allCases.compactMap(\.accentHex)
+        for hex in presetHexes {
+            let hsb = ThemeColorHex.hexToHSB(hex)
+            XCTAssertNotNil(hsb, "Expected valid HSB conversion for \(hex)")
+            if let hsb {
+                XCTAssertEqual(ThemeColorHex.hsbToHex(hsb), hex)
+            }
+        }
+
+        // Neutral colors preserve fallback hue/saturation when requested
+        let blackDefault = ThemeColorHex.hexToHSB("#000000")!
+        XCTAssertEqual(blackDefault, HSBColor(hue: 0, saturation: 0, brightness: 0))
+        let whiteDefault = ThemeColorHex.hexToHSB("#FFFFFF")!
+        XCTAssertEqual(whiteDefault, HSBColor(hue: 0, saturation: 0, brightness: 1))
+
+        let blackPreserved = ThemeColorHex.hexToHSB("#000000", fallbackHue: 215, fallbackSaturation: 0.72)!
+        XCTAssertEqual(blackPreserved.hue, 215, accuracy: 0.0001)
+        XCTAssertEqual(blackPreserved.saturation, 0.72, accuracy: 0.0001)
+        XCTAssertEqual(blackPreserved.brightness, 0, accuracy: 0.0001)
+
+        let grayPreserved = ThemeColorHex.hexToHSB("#808080", fallbackHue: 145, fallbackSaturation: 0.6)!
+        XCTAssertEqual(grayPreserved.hue, 145, accuracy: 0.0001)
+        XCTAssertEqual(grayPreserved.saturation, 0, accuracy: 0.0001)
+        XCTAssertEqual(grayPreserved.brightness, 128.0 / 255.0, accuracy: 0.005)
+    }
 }

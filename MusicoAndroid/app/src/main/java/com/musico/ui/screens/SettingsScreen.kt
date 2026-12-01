@@ -98,6 +98,8 @@ import com.musico.i18n.LanguageStore
 import com.musico.i18n.LocalStrings
 import com.musico.store.LibraryStore
 import com.musico.store.LibraryUiState
+import com.musico.ui.components.ColorRingSbPicker
+import com.musico.ui.components.HsbGradientSlider
 import com.musico.ui.components.LanguageDialog
 import com.musico.ui.components.UpdateDialog
 import com.musico.ui.theme.AppThemeMode
@@ -110,11 +112,13 @@ import com.musico.ui.theme.ThemeStore
 import com.musico.ui.theme.clampBackgroundImageBlurDp
 import com.musico.ui.theme.clampBackgroundImageOpacity
 import com.musico.ui.theme.contrastRatio
+import com.musico.ui.theme.hsbToRgb
 import com.musico.ui.theme.isLightColor
 import com.musico.ui.theme.musicoScaffoldContainerColor
 import com.musico.ui.theme.musicoScaffoldContentColor
 import com.musico.ui.theme.musicoTopAppBarColors
 import com.musico.ui.theme.normalizeHexOrNull
+import com.musico.ui.theme.parseHexHsb
 import com.musico.ui.theme.parseHexRgb
 import com.musico.ui.theme.rememberSampledBitmap
 import com.musico.ui.theme.toComposeColorOrNull
@@ -1367,16 +1371,28 @@ private fun ColorPickerDialog(
     onConfirm: (String) -> Unit,
 ) {
     val strings = LocalStrings.current
-    val initialRgb = remember(initialHex) {
-        parseHexRgb(initialHex) ?: RgbColor(232, 84, 64)
+    val initialHsb = remember(initialHex) {
+        parseHexHsb(initialHex) ?: parseHexHsb("#E85440")!!
     }
-    var rgb by remember(initialHex) { mutableStateOf(initialRgb) }
-    var hexInput by remember(initialHex) { mutableStateOf(initialRgb.toHex()) }
+    var hsb by remember(initialHex) { mutableStateOf(initialHsb) }
+    var hexInput by remember(initialHex) { mutableStateOf(initialHsb.toHex()) }
 
     val parsedHex = normalizeHexOrNull(hexInput)
-    val previewRgb = parsedHex?.let(::parseHexRgb) ?: rgb
+    val previewRgb = parsedHex?.let(::parseHexRgb) ?: hsb.toRgb()
     val previewColor = previewRgb.toComposeColor()
     val previewTextColor = if (isLightColor(previewRgb)) Color(0xFF141416) else Color(0xFFF5F5F7)
+
+    val hueTrackColors = remember {
+        listOf(
+            hsbToRgb(0f, 1f, 1f).toComposeColor(),
+            hsbToRgb(60f, 1f, 1f).toComposeColor(),
+            hsbToRgb(120f, 1f, 1f).toComposeColor(),
+            hsbToRgb(180f, 1f, 1f).toComposeColor(),
+            hsbToRgb(240f, 1f, 1f).toComposeColor(),
+            hsbToRgb(300f, 1f, 1f).toComposeColor(),
+            hsbToRgb(360f, 1f, 1f).toComposeColor(),
+        )
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1388,11 +1404,12 @@ private fun ColorPickerDialog(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(56.dp),
+                        .height(52.dp),
                     shape = MaterialTheme.shapes.medium,
                     color = previewColor,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -1406,11 +1423,71 @@ private fun ColorPickerDialog(
                     }
                 }
 
+                ColorRingSbPicker(
+                    hsb = hsb,
+                    onHsbChange = { next ->
+                        hsb = next
+                        hexInput = next.toHex()
+                    },
+                )
+
+                HsbGradientSlider(
+                    label = strings.colorHueLabel,
+                    valueText = "${hsb.hue.coerceIn(0f, 360f).roundToInt()}°",
+                    fraction = (hsb.hue / 360f).coerceIn(0f, 1f),
+                    trackColors = hueTrackColors,
+                    thumbColor = hsbToRgb(hsb.hue, 1f, 1f).toComposeColor(),
+                    onFractionChange = { fraction ->
+                        val next = hsb.copy(hue = fraction * 360f)
+                        hsb = next
+                        hexInput = next.toHex()
+                    },
+                )
+
+                HsbGradientSlider(
+                    label = strings.colorSaturationLabel,
+                    valueText = "${(hsb.saturation.coerceIn(0f, 1f) * 100f).roundToInt()}%",
+                    fraction = hsb.saturation.coerceIn(0f, 1f),
+                    trackColors = listOf(
+                        hsbToRgb(hsb.hue, 0f, hsb.brightness).toComposeColor(),
+                        hsbToRgb(hsb.hue, 1f, hsb.brightness).toComposeColor(),
+                    ),
+                    thumbColor = hsb.toComposeColor(),
+                    onFractionChange = { fraction ->
+                        val next = hsb.copy(saturation = fraction)
+                        hsb = next
+                        hexInput = next.toHex()
+                    },
+                )
+
+                HsbGradientSlider(
+                    label = strings.colorBrightnessLabel,
+                    valueText = "${(hsb.brightness.coerceIn(0f, 1f) * 100f).roundToInt()}%",
+                    fraction = hsb.brightness.coerceIn(0f, 1f),
+                    trackColors = listOf(
+                        hsbToRgb(hsb.hue, hsb.saturation, 0f).toComposeColor(),
+                        hsbToRgb(hsb.hue, hsb.saturation, 1f).toComposeColor(),
+                    ),
+                    thumbColor = hsb.toComposeColor(),
+                    onFractionChange = { fraction ->
+                        val next = hsb.copy(brightness = fraction)
+                        hsb = next
+                        hexInput = next.toHex()
+                    },
+                )
+
                 OutlinedTextField(
                     value = hexInput,
                     onValueChange = { next ->
                         hexInput = next
-                        parseHexRgb(next)?.let { rgb = it }
+                        val nextRgb = parseHexRgb(next) ?: return@OutlinedTextField
+                        if (nextRgb != hsb.toRgb()) {
+                            parseHexHsb(
+                                next,
+                                fallbackHue = hsb.hue,
+                                fallbackSaturation = hsb.saturation,
+                            )?.let { hsb = it }
+                        }
                     },
                     label = { Text(strings.hexColorLabel) },
                     isError = parsedHex == null,
@@ -1419,34 +1496,6 @@ private fun ColorPickerDialog(
                     } else null,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
-                )
-
-                ColorChannelSlider(
-                    label = strings.colorRedLabel,
-                    value = rgb.r,
-                    onValueChange = { r ->
-                        val next = rgb.copy(r = r)
-                        rgb = next
-                        hexInput = next.toHex()
-                    },
-                )
-                ColorChannelSlider(
-                    label = strings.colorGreenLabel,
-                    value = rgb.g,
-                    onValueChange = { g ->
-                        val next = rgb.copy(g = g)
-                        rgb = next
-                        hexInput = next.toHex()
-                    },
-                )
-                ColorChannelSlider(
-                    label = strings.colorBlueLabel,
-                    value = rgb.b,
-                    onValueChange = { b ->
-                        val next = rgb.copy(b = b)
-                        rgb = next
-                        hexInput = next.toHex()
-                    },
                 )
             }
         },
@@ -1491,36 +1540,6 @@ private fun ColorPickerDialog(
             }
         },
     )
-}
-
-@Composable
-private fun ColorChannelSlider(
-    label: String,
-    value: Int,
-    onValueChange: (Int) -> Unit,
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.bodySmall,
-            )
-            Text(
-                text = value.toString(),
-                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Slider(
-            value = value.toFloat(),
-            onValueChange = { onValueChange(it.roundToInt().coerceIn(0, 255)) },
-            valueRange = 0f..255f,
-        )
-    }
 }
 
 private fun languageLabel(language: AppLanguage, strings: AppStrings): String = when (language) {
