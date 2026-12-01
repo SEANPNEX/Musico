@@ -134,6 +134,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        val appContainer = (application as AppContainerProvider).appContainer
+        appContainer.playerController.reconcileOnForeground()
+    }
+
     override fun onStop() {
         super.onStop()
         val appContainer = (application as AppContainerProvider).appContainer

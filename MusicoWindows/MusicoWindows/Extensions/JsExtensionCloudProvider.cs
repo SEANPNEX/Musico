@@ -484,6 +484,9 @@ public sealed class JsExtensionCloudProvider : ICloudSourceProvider
         int? bitrateKbps = res.BitrateKbps is double kbps && double.IsFinite(kbps) && kbps > 0
             ? (int)Math.Max(1, Math.Round(kbps))
             : null;
+        DateTimeOffset? expiresAtUtc = res.ExpiresAtMs is double expMs && double.IsFinite(expMs) && expMs > 0
+            ? DateTimeOffset.FromUnixTimeMilliseconds((long)expMs)
+            : null;
 
         return new CloudAudioStream(
             Url: res.Url!,
@@ -493,7 +496,8 @@ public sealed class JsExtensionCloudProvider : ICloudSourceProvider
             FallbackUrls: res.FallbackUrls is { Count: > 0 } ? res.FallbackUrls : null,
             ActualQuality: actualQuality,
             QualityLabel: qualityLabel,
-            BitrateKbps: bitrateKbps);
+            BitrateKbps: bitrateKbps,
+            ExpiresAtUtc: expiresAtUtc);
     }
 
     public void ConfigureArtworkRequest(HttpRequestMessage request) { }

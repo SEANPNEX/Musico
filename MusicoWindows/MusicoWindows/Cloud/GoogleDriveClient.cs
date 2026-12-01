@@ -1612,7 +1612,7 @@ public sealed class GoogleDriveClient
                     string resolvedUrl = resp.RequestMessage?.RequestUri?.AbsoluteUri ?? candidateUrl;
                     string ext = ResolveStreamExtension(resp, null, fallbackHint);
                     long? totalLength = ExtractRemoteFileSize(resp);
-                    return new CloudAudioStream(resolvedUrl, ext, BuildStreamHeaders(cookie), ContentLength: totalLength);
+                    return new CloudAudioStream(resolvedUrl, ext, BuildStreamHeaders(cookie), ContentLength: totalLength, ExpiresAtUtc: DateTimeOffset.UtcNow.AddMinutes(30));
                 }
 
                 if (!string.IsNullOrEmpty(html))
@@ -1683,7 +1683,7 @@ public sealed class GoogleDriveClient
                 string resolvedUrl = confirmResp.RequestMessage?.RequestUri?.AbsoluteUri ?? confirmUrl;
                 string ext = ResolveStreamExtension(confirmResp, hintFileName, fallbackHint);
                 long? totalLength = ExtractRemoteFileSize(confirmResp);
-                return new CloudAudioStream(resolvedUrl, ext, BuildStreamHeaders(cookie), ContentLength: totalLength);
+                return new CloudAudioStream(resolvedUrl, ext, BuildStreamHeaders(cookie), ContentLength: totalLength, ExpiresAtUtc: DateTimeOffset.UtcNow.AddMinutes(30));
             }
         }
         catch (OperationCanceledException)
@@ -1702,7 +1702,7 @@ public sealed class GoogleDriveClient
         string fallbackExt = ExtractAudioExtension(hintFileName, null)
                              ?? ExtractAudioExtension(fallbackHint, null)
                              ?? ".m4a";
-        return new CloudAudioStream(confirmUrl, fallbackExt, BuildStreamHeaders(cookie));
+        return new CloudAudioStream(confirmUrl, fallbackExt, BuildStreamHeaders(cookie), ExpiresAtUtc: DateTimeOffset.UtcNow.AddMinutes(30));
     }
 
     public static string? ExtractTitle(string html)
@@ -2658,7 +2658,7 @@ public sealed class GoogleDriveClient
                 ["User-Agent"] = DefaultUserAgent,
                 ["Authorization"] = $"Bearer {token}"
             };
-            return new CloudAudioStream(resolvedUrl, ext, headers, ContentLength: totalLength);
+            return new CloudAudioStream(resolvedUrl, ext, headers, ContentLength: totalLength, ExpiresAtUtc: DateTimeOffset.UtcNow.AddMinutes(30));
         }
     }
 

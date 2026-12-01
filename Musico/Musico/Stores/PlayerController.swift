@@ -111,12 +111,23 @@ final class PlayerController {
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private var commandTargets: [(MPRemoteCommand, Any)] = []
     @ObservationIgnored private var resumeAfterInterruption = false
+    @ObservationIgnored var nowProvider: () -> Date = Date.init
+    @ObservationIgnored private var currentStreamExpiresAt: Date?
+    @ObservationIgnored private var currentStreamLoadedAt: Date?
+    @ObservationIgnored private var pausedAt: Date?
+    @ObservationIgnored private var streamRecoveryAttempts = 0
+    @ObservationIgnored private var streamNeedsReloadOnResume = false
+    @ObservationIgnored private var isRecoveringResume = false
+    @ObservationIgnored private var wantsPlayback = false
 
     static let maxConsecutiveFailures = 3
     static let restartThreshold: TimeInterval = 3
     static let tickInterval: TimeInterval = 0.25
     /// Listening this long puts a song in "recently played"; shorter is treated as a skip.
     static let recentAfter: TimeInterval = 5
+    static let streamExpirySafetyMargin: TimeInterval = 30
+    static let idleStreamRefreshThreshold: TimeInterval = 15 * 60
+    static let maxStreamRecoveryAttempts = 2
 
     init(library: LibraryStore, queues: QueueStore, history: PlayHistoryStore, engine: AudioEngine, settingsURL: URL,
          cloudAudio: CloudAudioCache = .shared) {
@@ -147,6 +158,23 @@ final class PlayerController {
         engine.apply(eq)
         applyEffectiveVolume()
         engine.onTrackEnded = { [weak self] in self?.trackDidEnd() }
+        engine.onIsPlayingChanged = { [weak self] playing in
+            guard let self else { return }
+            if playing {
+                self.streamRecoveryAttempts = 0
+                self.pausedAt = nil
+                if !self.isPlaying {
+                    self.isPlaying = true
+                    self.updateNowPlaying()
+                }
+            } else if self.isPlaying && !self.isBuffering {
+                let pos = self.bestCurrentPosition()
+                self.isPlaying = false
+                self.currentTime = pos
+                self.queues.setActivePosition(pos)
+                self.updateNowPlaying()
+            }
+        }
         library.onBeforeDeletingTracks = { [weak self] ids in self?.prepareForDeletingTracks(ids) }
         library.onTracksRemoved = { [weak self] ids in self?.tracksRemoved(ids) }
         library.onTracksRemapped = { [weak self] map in self?.tracksRemapped(map) }
@@ -178,6 +206,7 @@ final class PlayerController {
         commandTargets.forEach { $0.0.removeTarget($0.1) }
         commandTargets = []
         engine.onTrackEnded = nil
+        engine.onIsPlayingChanged = nil
         engine.unload()
         isPlaying = false
     }
@@ -221,6 +250,11 @@ final class PlayerController {
             return false
         }
         isLoaded = true
+        currentStreamExpiresAt = nil
+        currentStreamLoadedAt = nil
+        streamNeedsReloadOnResume = false
+        streamRecoveryAttempts = 0
+        if autoplay { pausedAt = nil }
         listened = 0
         playCounted = false
         markedRecent = false
@@ -242,12 +276,47 @@ final class PlayerController {
     }
 
     private func startEngine() {
-        configureAudioSession { try $0.setActive(true) }
+        configureAudioSession {
+            try $0.setCategory(.playback, mode: .default)
+            try $0.setActive(true)
+        }
         engine.play()
+    }
+
+    private func bestCurrentPosition() -> TimeInterval {
+        let candidate: TimeInterval
+        if isLoaded && engine.hasLoadedMedia {
+            let engTime = engine.currentTime
+            candidate = (engTime > 0 || currentTime == 0) ? engTime : currentTime
+        } else if currentTime > 0 {
+            candidate = currentTime
+        } else {
+            candidate = queues.active.position
+        }
+        guard candidate.isFinite else { return 0 }
+        let clamped = max(0, candidate)
+        return duration > 0 ? min(clamped, duration) : clamped
+    }
+
+    private func shouldRefreshRemoteStreamOnResume() -> Bool {
+        if streamNeedsReloadOnResume || !engine.hasLoadedMedia {
+            return true
+        }
+        let now = nowProvider()
+        if let expiresAt = currentStreamExpiresAt,
+           now >= expiresAt.addingTimeInterval(-Self.streamExpirySafetyMargin) {
+            return true
+        }
+        if let pausedAt,
+           now.timeIntervalSince(pausedAt) >= Self.idleStreamRefreshThreshold {
+            return true
+        }
+        return false
     }
 
     /// Loads the current track, skipping forward over files that will not open.
     private func startCurrent(autoplay: Bool, at position: TimeInterval = 0, startingFailures: Int = 0) {
+        wantsPlayback = autoplay
         cancelCloudLoad()
         if let activeID = queues.active.currentTrackID,
            currentTrackQualityOverride?.trackID != activeID {
@@ -353,9 +422,14 @@ final class PlayerController {
     ) {
         cloudLoadGeneration += 1
         let gen = cloudLoadGeneration
+        wantsPlayback = autoplay
         engine.unload()
         isLoaded = false
         isPlaying = false
+        currentStreamExpiresAt = nil
+        currentStreamLoadedAt = nil
+        streamNeedsReloadOnResume = false
+        if autoplay { pausedAt = nil }
         currentTrack = track
         duration = track.duration
         currentTime = min(max(position, 0), track.duration)
@@ -563,6 +637,11 @@ final class PlayerController {
         isBuffering = false
         bufferingProgress = nil
         isLoaded = true
+        currentStreamExpiresAt = nil
+        currentStreamLoadedAt = nil
+        streamNeedsReloadOnResume = false
+        streamRecoveryAttempts = 0
+        if autoplay { pausedAt = nil }
         listened = 0
         playCounted = false
         markedRecent = false
@@ -589,6 +668,9 @@ final class PlayerController {
         gen: Int,
         hasRetried: Bool
     ) {
+        currentStreamExpiresAt = stream.expiresAt
+        currentStreamLoadedAt = nowProvider()
+        streamNeedsReloadOnResume = false
         engine.onStreamInitialChunk = { [weak self] chunkData in
             guard let self, self.cloudLoadGeneration == gen else { return }
             guard self.library.isFileEmbeddedCloudTrack(track) else { return }
@@ -607,6 +689,7 @@ final class PlayerController {
         engine.onStreamReady = { [weak self] dur in
             guard let self, self.cloudLoadGeneration == gen else { return }
             if dur > 0 { self.duration = dur }
+            self.streamRecoveryAttempts = 0
             self.isBuffering = false
             self.bufferingProgress = nil
             self.isLoaded = true
@@ -622,7 +705,23 @@ final class PlayerController {
         }
         engine.onStreamFailed = { [weak self] _ in
             guard let self, self.cloudLoadGeneration == gen else { return }
-            if !hasRetried {
+            let resumePos = self.bestCurrentPosition()
+            self.queues.setActivePosition(resumePos)
+            let shouldPlay = self.wantsPlayback
+            if !shouldPlay {
+                self.engine.unload()
+                self.isLoaded = false
+                self.isBuffering = false
+                self.isPlaying = false
+                self.streamNeedsReloadOnResume = true
+                self.currentTime = resumePos
+                self.updateNowPlaying()
+                return
+            }
+            if self.streamRecoveryAttempts < Self.maxStreamRecoveryAttempts {
+                self.streamRecoveryAttempts += 1
+                self.isBuffering = true
+                self.isPlaying = false
                 self.cloudLoadTask = Task { @MainActor [weak self] in
                     guard let self else { return }
                     do {
@@ -643,21 +742,21 @@ final class PlayerController {
                             root: root,
                             qualityID: qualityID,
                             cache: cache,
-                            autoplay: autoplay,
-                            position: position,
+                            autoplay: true,
+                            position: resumePos,
                             failures: failures,
                             gen: gen,
-                            hasRetried: true
+                            hasRetried: false
                         )
                     } catch is CancellationError {
                         return
                     } catch {
                         guard !Task.isCancelled, self.cloudLoadGeneration == gen else { return }
-                        self.handleCloudTrackFailure(track: track, autoplay: autoplay, failures: failures, error: error)
+                        self.handleCloudTrackFailure(track: track, autoplay: true, failures: failures, error: error)
                     }
                 }
             } else {
-                self.handleCloudTrackFailure(track: track, autoplay: autoplay, failures: failures, error: nil)
+                self.handleCloudTrackFailure(track: track, autoplay: true, failures: failures, error: nil)
             }
         }
 
@@ -692,7 +791,12 @@ final class PlayerController {
             startCurrent(autoplay: autoplay, at: 0, startingFailures: nextFailures)
         } else {
             engine.unload()
+            wantsPlayback = false
+            isLoaded = false
             isPlaying = false
+            currentStreamExpiresAt = nil
+            currentStreamLoadedAt = nil
+            streamNeedsReloadOnResume = true
             if let cloudErr = error as? CloudSourceError {
                 switch cloudErr {
                 case .extensionUnavailable:
@@ -727,9 +831,15 @@ final class PlayerController {
     }
 
     private func clearPlayback() {
+        wantsPlayback = false
         cancelCloudLoad()
         engine.unload()
         isLoaded = false
+        currentStreamExpiresAt = nil
+        currentStreamLoadedAt = nil
+        pausedAt = nil
+        streamRecoveryAttempts = 0
+        streamNeedsReloadOnResume = false
         currentTrack = nil
         currentStreamQualityID = nil
         currentStreamQualityLabel = nil
@@ -796,6 +906,9 @@ final class PlayerController {
     // MARK: Transport
 
     func togglePlayPause() {
+        if isPlaying && !isBuffering && !engine.isPlaying {
+            isPlaying = false
+        }
         if isPlaying || isBuffering {
             pause()
         } else {
@@ -804,19 +917,60 @@ final class PlayerController {
     }
 
     func resume() {
+        if isPlaying && !isBuffering && !engine.isPlaying {
+            isPlaying = false
+        }
         guard !isPlaying else { return }
         errorMessage = nil
-        if isLoaded {
+        wantsPlayback = true
+        let savedPosition = bestCurrentPosition()
+        streamRecoveryAttempts = 0
+
+        if isLoaded, let track = currentTrack, track.isCloud, engine.isRemoteStream,
+           shouldRefreshRemoteStreamOnResume() {
+            pausedAt = nil
+            streamNeedsReloadOnResume = false
+            startCloudTrack(track, autoplay: true, at: savedPosition, failures: 0, forceRefresh: true)
+            return
+        }
+
+        if isLoaded && engine.hasLoadedMedia && !streamNeedsReloadOnResume {
+            pausedAt = nil
             startEngine()
             isPlaying = engine.isPlaying
+            if isPlaying {
+                updateNowPlaying()
+                return
+            }
+            if !isRecoveringResume {
+                isRecoveringResume = true
+                defer { isRecoveringResume = false }
+                isLoaded = false
+                queues.setActivePosition(savedPosition)
+                if let track = currentTrack, track.isCloud {
+                    startCloudTrack(track, autoplay: true, at: savedPosition, failures: 0, forceRefresh: true)
+                } else {
+                    startCurrent(autoplay: true, at: savedPosition)
+                }
+                return
+            }
             updateNowPlaying()
         } else {
-            startCurrent(autoplay: true, at: queues.active.position)
+            let needsForceRefresh = streamNeedsReloadOnResume
+            pausedAt = nil
+            streamNeedsReloadOnResume = false
+            if needsForceRefresh, let track = currentTrack, track.isCloud {
+                startCloudTrack(track, autoplay: true, at: savedPosition, failures: 0, forceRefresh: true)
+            } else {
+                startCurrent(autoplay: true, at: savedPosition)
+            }
         }
     }
 
     func pause() {
+        wantsPlayback = false
         resumeAfterInterruption = false
+        pausedAt = nowProvider()
         if isBuffering {
             if isLoaded {
                 engine.pause()
@@ -828,6 +982,9 @@ final class PlayerController {
                 cancelCloudLoad()
                 engine.unload()
                 isPlaying = false
+                queues.setActivePosition(currentTime)
+                queues.save()
+                history.save()
             }
             updateNowPlaying()
             return
@@ -863,6 +1020,7 @@ final class PlayerController {
         let clamped = min(max(time, 0), max(duration, 0))
         engine.seek(to: clamped)
         currentTime = engine.currentTime
+        queues.setActivePosition(currentTime)
         updateNowPlaying()
     }
 
@@ -924,6 +1082,7 @@ final class PlayerController {
             startCurrent(autoplay: !stopAfter)
         } else {
             // End of the queue with repeat off: rest at the start of the last track.
+            wantsPlayback = false
             engine.pause()
             engine.seek(to: 0)
             isPlaying = false
@@ -1204,11 +1363,35 @@ final class PlayerController {
 
     private func tick() {
         guard isPlaying else { return }
+        if !isBuffering && !engine.isPlaying {
+            let pos = bestCurrentPosition()
+            isPlaying = false
+            currentTime = pos
+            queues.setActivePosition(pos)
+            updateNowPlaying()
+            return
+        }
         currentTime = engine.currentTime
         noteListening(Self.tickInterval)
         tickCount += 1
         // Every 5 s in memory, every 30 s to disk; pausing and backgrounding flush immediately.
         if tickCount % 20 == 0 { persistPosition(flush: tickCount % 120 == 0) }
+    }
+
+    func reconcileOnForeground() {
+        if isPlaying && !isBuffering && !engine.isPlaying {
+            let pos = bestCurrentPosition()
+            isPlaying = false
+            currentTime = pos
+            queues.setActivePosition(pos)
+            updateNowPlaying()
+        }
+        if isLoaded && !engine.hasLoadedMedia {
+            isLoaded = false
+            if currentTrack?.isCloud == true {
+                streamNeedsReloadOnResume = true
+            }
+        }
     }
 
     // MARK: Sleep timer
@@ -1251,6 +1434,23 @@ final class PlayerController {
             guard reason == .oldDeviceUnavailable else { return }
             MainActor.assumeIsolated { self?.pause() }
         })
+        #if !targetEnvironment(macCatalyst)
+        observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.configureAudioSession { try $0.setCategory(.playback, mode: .default) }
+                let wasPlaying = self.isPlaying
+                let pos = self.bestCurrentPosition()
+                self.engine.handleMediaServicesReset()
+                if wasPlaying {
+                    self.resume()
+                } else {
+                    self.queues.setActivePosition(pos)
+                    self.updateNowPlaying()
+                }
+            }
+        })
+        #endif
     }
 
     private func registerRemoteCommands() {

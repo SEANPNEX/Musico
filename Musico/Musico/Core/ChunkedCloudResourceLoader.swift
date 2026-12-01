@@ -22,6 +22,7 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     private let ownsSession: Bool
 
     var onInitialChunkAvailable: (@Sendable (Data) -> Void)?
+    var onTerminalLoadFailure: (@Sendable (String) -> Void)?
 
     private let lock = NSLock()
     private var preferredCandidateIndex = 0
@@ -31,6 +32,7 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     private var accessCounter: UInt64 = 0
     private var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var didEmitInitialChunk = false
+    private var didReportTerminalFailure = false
     private var isCancelled = false
 
     init(
@@ -92,6 +94,8 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     func cancelAll() {
         let tasksToCancel: [Task<Void, Never>] = lock.withLock {
             isCancelled = true
+            onInitialChunkAvailable = nil
+            onTerminalLoadFailure = nil
             let all = Array(activeTasks.values)
             activeTasks.removeAll()
             chunkCache.removeAll()
@@ -271,6 +275,12 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
                 return
             }
             loadingRequest.finishLoading(with: error)
+            let failureHandler: (@Sendable (String) -> Void)? = lock.withLock {
+                guard !isCancelled, !didReportTerminalFailure else { return nil }
+                didReportTerminalFailure = true
+                return onTerminalLoadFailure
+            }
+            failureHandler?(error.localizedDescription)
         }
     }
 

@@ -132,7 +132,10 @@ open class CloudStreamResolver(
 
         if (!forceRefresh) {
             val cached = cache[key]
-            if (cached != null && System.currentTimeMillis() < cached.expiresAtEpochMs) {
+            if (cached != null &&
+                cached.expiresAtEpochMs > 0L &&
+                (System.currentTimeMillis() + EXPIRY_SAFETY_MARGIN_MS) < cached.expiresAtEpochMs
+            ) {
                 return cached
             }
         }
@@ -194,5 +197,6 @@ open class CloudStreamResolver(
 
     companion object {
         private const val DEFAULT_QUALITY_CACHE_TAG = "_default"
+        private const val EXPIRY_SAFETY_MARGIN_MS = 30_000L
     }
 }

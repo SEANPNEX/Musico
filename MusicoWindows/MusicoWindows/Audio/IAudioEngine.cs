@@ -10,6 +10,7 @@ public interface IAudioEngine : IDisposable
     bool IsPlaying { get; }
 
     event Action? TrackEnded;
+    event Action<string>? PlaybackError { add { } remove { } }
 
     void Load(string path);
     void Play();

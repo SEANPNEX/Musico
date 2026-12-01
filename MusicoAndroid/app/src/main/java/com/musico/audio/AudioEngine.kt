@@ -34,6 +34,8 @@ interface AudioPlaybackEngine {
 
     val currentTimeSec: Double
     val durationSec: Double
+    val needsReloadToPlay: Boolean
+        get() = false
 
     fun load(uri: Uri, metadata: MediaMetadata? = null)
     fun loadFile(file: File, metadata: MediaMetadata? = null) = load(Uri.fromFile(file), metadata)
@@ -85,6 +87,12 @@ class AudioEngine(
             this@AudioEngine.onIsPlayingChanged?.invoke(isPlaying)
         }
 
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!playWhenReady && reason != Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
+                this@AudioEngine.onIsPlayingChanged?.invoke(false)
+            }
+        }
+
         override fun onAudioSessionIdChanged(audioSessionId: Int) {
             currentSessionId = audioSessionId
             setupEqualizerForSession(audioSessionId)
@@ -125,6 +133,11 @@ class AudioEngine(
 
     val isPlaying: Boolean
         get() = player.isPlaying
+
+    override val needsReloadToPlay: Boolean
+        get() = player.playbackState == Player.STATE_IDLE ||
+            player.mediaItemCount == 0 ||
+            player.playerError != null
 
     @Throws(IOException::class)
     override fun load(uri: Uri, metadata: MediaMetadata?) {
@@ -172,6 +185,11 @@ class AudioEngine(
     override fun play() {
         if (player.playbackState == Player.STATE_ENDED) {
             player.seekTo(0L)
+        } else if (player.playbackState == Player.STATE_IDLE &&
+            player.mediaItemCount > 0 &&
+            player.playerError == null
+        ) {
+            player.prepare()
         }
         player.playWhenReady = true
         player.play()

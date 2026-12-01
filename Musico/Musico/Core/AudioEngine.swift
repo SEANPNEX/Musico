@@ -14,10 +14,13 @@ final class AudioEngine {
 
     /// Called when the loaded file plays through to its end (not on stop, seek or load).
     var onTrackEnded: (() -> Void)?
+    var onIsPlayingChanged: ((Bool) -> Void)?
     var onStreamReady: ((TimeInterval) -> Void)?
     var onStreamBufferingChanged: ((Bool) -> Void)?
     var onStreamFailed: ((String) -> Void)?
     var onStreamInitialChunk: ((Data) -> Void)?
+    /// Optional hook for tests to simulate `AVAudioEngine.start()` failures.
+    var startEngineOverride: (() throws -> Void)?
 
     private(set) var duration: TimeInterval = 0
     private(set) var isPlaying = false
@@ -38,11 +41,16 @@ final class AudioEngine {
     private let converter = AVAudioMixerNode()
     private let eq = AVAudioUnitEQ(numberOfBands: EQSettings.frequencies.count)
     private var file: AVAudioFile?
+    private var loadedFileURL: URL?
+    private var eqSettings: EQSettings = EQSettings()
+    private var engineNeedsRebuild = false
     private var avPlayer: AVPlayer?
     private var streamLoader: ChunkedCloudResourceLoader?
     private var streamObservers: [NSKeyValueObservation] = []
     private var streamEndObserver: NSObjectProtocol?
+    private var streamFailedObserver: NSObjectProtocol?
     private var streamReady = false
+    private var didFailCurrentStream = false
     private var pendingStreamSeek: TimeInterval?
     private let streamLoaderQueue = DispatchQueue(label: "com.musico.stream-loader")
     /// Frame the current (or next) schedule starts from; the playback position while paused.
@@ -88,6 +96,7 @@ final class AudioEngine {
     deinit {
         if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
         if let streamEndObserver { NotificationCenter.default.removeObserver(streamEndObserver) }
+        if let streamFailedObserver { NotificationCenter.default.removeObserver(streamFailedObserver) }
         streamObservers.forEach { $0.invalidate() }
         streamLoader?.cancelAll()
     }
@@ -104,6 +113,37 @@ final class AudioEngine {
     }
 
     var isEngineRunning: Bool { engine.isRunning }
+
+    var hasLoadedMedia: Bool {
+        switch backend {
+        case .localFile:
+            return file != nil
+        case .remoteStream:
+            return avPlayer != nil && avPlayer?.currentItem?.status != .failed && !didFailCurrentStream
+        }
+    }
+
+    var isRemoteStream: Bool { backend == .remoteStream }
+
+    private func setIsPlaying(_ newValue: Bool) {
+        guard isPlaying != newValue else { return }
+        isPlaying = newValue
+        onIsPlayingChanged?(newValue)
+    }
+
+    private func reportStreamFailure(_ message: String) {
+        guard backend == .remoteStream, !didFailCurrentStream else { return }
+        didFailCurrentStream = true
+        onStreamBufferingChanged?(false)
+        onStreamFailed?(message)
+        if didFailCurrentStream {
+            setIsPlaying(false)
+        }
+    }
+
+    func simulateStreamFailureForTesting(_ message: String = "Simulated stream failure") {
+        reportStreamFailure(message)
+    }
 
     var currentTime: TimeInterval {
         switch backend {
@@ -122,11 +162,15 @@ final class AudioEngine {
     func load(url: URL) throws {
         unload()
         backend = .localFile
+        if engineNeedsRebuild {
+            try? rebuildAudioGraph(reopenFile: false)
+        }
         let opened = try AVAudioFile(forReading: url)
         let format = opened.processingFormat
         engine.disconnectNodeOutput(player)
         engine.connect(player, to: converter, format: format)
         file = opened
+        loadedFileURL = url
         duration = Double(opened.length) / format.sampleRate
     }
 
@@ -143,6 +187,7 @@ final class AudioEngine {
         backend = .remoteStream
         duration = max(estimatedDuration.isFinite ? estimatedDuration : 0, 0)
         streamReady = false
+        didFailCurrentStream = false
         pendingStreamSeek = nil
 
         let loader = ChunkedCloudResourceLoader(
@@ -157,6 +202,14 @@ final class AudioEngine {
                       self.backend == .remoteStream,
                       self.streamLoader === loader else { return }
                 self.onStreamInitialChunk?(data)
+            }
+        }
+        loader.onTerminalLoadFailure = { [weak self, weak loader] message in
+            Task { @MainActor in
+                guard let self,
+                      self.backend == .remoteStream,
+                      self.streamLoader === loader else { return }
+                self.reportStreamFailure(message)
             }
         }
         let assetURL = ChunkedCloudResourceLoader.resourceURL(for: url)
@@ -184,15 +237,22 @@ final class AudioEngine {
                     }
                     self.streamReady = true
                     if let pending = self.pendingStreamSeek {
-                        self.pendingStreamSeek = nil
                         let target = CMTime(seconds: pending, preferredTimescale: 600)
-                        item.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
+                        item.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] _ in
+                            Task { @MainActor in
+                                guard let self, let item,
+                                      self.backend == .remoteStream,
+                                      self.avPlayer?.currentItem === item else { return }
+                                if self.pendingStreamSeek == pending {
+                                    self.pendingStreamSeek = nil
+                                }
+                            }
+                        }
                     }
                     self.onStreamReady?(self.duration)
                 case .failed:
                     let msg = item.error?.localizedDescription ?? L10n.tr("Could not resolve a playable audio stream for this track.")
-                    self.isPlaying = false
-                    self.onStreamFailed?(msg)
+                    self.reportStreamFailure(msg)
                 default:
                     break
                 }
@@ -208,12 +268,12 @@ final class AudioEngine {
                 case .waitingToPlayAtSpecifiedRate:
                     self.onStreamBufferingChanged?(true)
                 case .playing:
-                    self.isPlaying = true
+                    self.setIsPlaying(true)
                     self.onStreamBufferingChanged?(false)
                 case .paused:
                     self.onStreamBufferingChanged?(false)
                     if remotePlayer.rate == 0 {
-                        self.isPlaying = false
+                        self.setIsPlaying(false)
                     }
                 @unknown default:
                     break
@@ -236,11 +296,28 @@ final class AudioEngine {
                 self.onTrackEnded?()
             }
         }
+        streamFailedObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self, weak item] note in
+            let errDesc = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
+            MainActor.assumeIsolated {
+                guard let self, let item,
+                      self.backend == .remoteStream,
+                      self.avPlayer?.currentItem === item else { return }
+                let msg = errDesc
+                    ?? item.error?.localizedDescription
+                    ?? L10n.tr("Could not resolve a playable audio stream for this track.")
+                self.reportStreamFailure(msg)
+            }
+        }
     }
 
     func unload() {
         abandonSchedule()
         file = nil
+        loadedFileURL = nil
         teardownStream()
         backend = .localFile
         duration = 0
@@ -258,11 +335,16 @@ final class AudioEngine {
             NotificationCenter.default.removeObserver(streamEndObserver)
             self.streamEndObserver = nil
         }
+        if let streamFailedObserver {
+            NotificationCenter.default.removeObserver(streamFailedObserver)
+            self.streamFailedObserver = nil
+        }
         avPlayer?.pause()
         avPlayer?.replaceCurrentItem(with: nil)
         avPlayer = nil
         onStreamInitialChunk = nil
         streamReady = false
+        didFailCurrentStream = false
         pendingStreamSeek = nil
     }
 
@@ -271,21 +353,94 @@ final class AudioEngine {
         if engine.isRunning { engine.pause() }
     }
 
+    private func startUnderlyingEngine() throws {
+        if let startEngineOverride {
+            try startEngineOverride()
+            return
+        }
+        if !engine.isRunning {
+            try engine.start()
+        }
+    }
+
+    private func rebuildAudioGraph(reopenFile: Bool) throws {
+        abandonSchedule()
+        engine.stop()
+        engine.reset()
+        let hardwareRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
+        let chain = AVAudioFormat(standardFormatWithSampleRate: hardwareRate > 0 ? hardwareRate : 44100, channels: 2)
+        engine.connect(converter, to: eq, format: chain)
+        engine.connect(eq, to: engine.mainMixerNode, format: chain)
+        apply(eqSettings)
+        applyOutputVolume()
+
+        if reopenFile, let url = loadedFileURL {
+            let reopened = try AVAudioFile(forReading: url)
+            file = reopened
+            duration = Double(reopened.length) / reopened.processingFormat.sampleRate
+            seekFrame = min(max(seekFrame, 0), reopened.length)
+            lastKnownFrame = seekFrame
+        }
+        if let currentFile = file {
+            engine.disconnectNodeOutput(player)
+            engine.connect(player, to: converter, format: currentFile.processingFormat)
+        }
+        engineNeedsRebuild = false
+    }
+
+    func handleMediaServicesReset() {
+        let frame = currentFrame
+        let wasPlaying = isPlaying
+        switch backend {
+        case .localFile:
+            abandonSchedule()
+            seekFrame = frame
+            engineNeedsRebuild = true
+            setIsPlaying(false)
+        case .remoteStream:
+            if wasPlaying {
+                reportStreamFailure(L10n.tr("Audio playback was interrupted by the system."))
+            } else {
+                didFailCurrentStream = true
+                setIsPlaying(false)
+            }
+        }
+    }
+
     func play() {
         switch backend {
         case .localFile:
-            guard let file, !isPlaying else { return }
-            if seekFrame >= file.length { seekFrame = 0 }
-            do {
-                if !engine.isRunning { try engine.start() }
-            } catch {
-                return
+            guard var currentFile = file, !isPlaying else { return }
+            if seekFrame >= currentFile.length { seekFrame = 0 }
+            if engineNeedsRebuild {
+                do {
+                    try rebuildAudioGraph(reopenFile: true)
+                    guard let reopened = file else { return }
+                    currentFile = reopened
+                } catch {
+                    engineNeedsRebuild = true
+                    return
+                }
             }
+            do {
+                try startUnderlyingEngine()
+            } catch {
+                do {
+                    try rebuildAudioGraph(reopenFile: true)
+                    guard let reopened = file else { return }
+                    currentFile = reopened
+                    try startUnderlyingEngine()
+                } catch {
+                    engineNeedsRebuild = true
+                    return
+                }
+            }
+            if seekFrame >= currentFile.length { seekFrame = 0 }
             if !isScheduled { schedule(from: seekFrame) }
             player.play()
             isPlaying = true
         case .remoteStream:
-            guard let avPlayer, !isPlaying else { return }
+            guard let avPlayer, !isPlaying, !didFailCurrentStream, avPlayer.currentItem?.status != .failed else { return }
             if duration > 0 && currentTime >= duration - 0.1 {
                 avPlayer.seek(to: .zero)
             }
@@ -327,10 +482,21 @@ final class AudioEngine {
             } else {
                 // The system may have stopped the engine without telling us yet; starting the
                 // player node on a stopped engine raises an exception.
-                if !engine.isRunning {
-                    do { try engine.start() } catch {
-                        isPlaying = false
-                        return
+                if engineNeedsRebuild || !engine.isRunning {
+                    do {
+                        if engineNeedsRebuild {
+                            try rebuildAudioGraph(reopenFile: true)
+                        }
+                        try startUnderlyingEngine()
+                    } catch {
+                        do {
+                            try rebuildAudioGraph(reopenFile: true)
+                            try startUnderlyingEngine()
+                        } catch {
+                            engineNeedsRebuild = true
+                            setIsPlaying(false)
+                            return
+                        }
                     }
                 }
                 schedule(from: seekFrame)
@@ -352,7 +518,17 @@ final class AudioEngine {
                 return
             }
             let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
-            avPlayer.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero)
+            pendingStreamSeek = clamped
+            avPlayer.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak avPlayer] _ in
+                Task { @MainActor in
+                    guard let self, let avPlayer,
+                          self.backend == .remoteStream,
+                          self.avPlayer === avPlayer else { return }
+                    if self.pendingStreamSeek == clamped {
+                        self.pendingStreamSeek = nil
+                    }
+                }
+            }
         }
     }
 
@@ -392,18 +568,25 @@ final class AudioEngine {
 
     /// The output device changed (sample rate, route); the engine has stopped and must be restarted.
     private func handleConfigurationChange() {
+        engineNeedsRebuild = true
         guard file != nil else { return }
         let wasPlaying = isPlaying
         let frame = currentFrame
         abandonSchedule()
         seekFrame = frame
         isPlaying = false
-        if wasPlaying { play() }
+        if wasPlaying {
+            play()
+            if !isPlaying {
+                onIsPlayingChanged?(false)
+            }
+        }
     }
 
     // MARK: Equalizer
 
     func apply(_ settings: EQSettings) {
+        eqSettings = settings
         for (index, band) in eq.bands.enumerated() {
             let gain = index < settings.gains.count ? settings.gains[index] : 0
             band.gain = min(max(gain, EQSettings.gainRange.lowerBound), EQSettings.gainRange.upperBound)

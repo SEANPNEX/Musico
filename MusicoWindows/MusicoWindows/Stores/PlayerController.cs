@@ -56,6 +56,8 @@ public sealed class PlayerController : ObservableStore, IDisposable
     private bool _markedRecent;
     private int _tickCount;
     private int _loadGeneration;
+    private bool _isRecoveringResume;
+    private int _playbackErrorRetries;
     private CancellationTokenSource? _loadCts;
     private CancellationTokenSource? _prefetchCts;
     private CancellationTokenSource? _sleepCts;
@@ -99,6 +101,7 @@ public sealed class PlayerController : ObservableStore, IDisposable
         ApplyEffectiveVolume();
 
         _engine.TrackEnded += OnEngineTrackEnded;
+        _engine.PlaybackError += OnEnginePlaybackError;
         Library.OnBeforeDeletingTracks = OnBeforeDeletingTracks;
         Library.OnTracksRemoved = OnLibraryTracksRemoved;
         Library.OnTracksMigrated = OnLibraryTracksMigrated;
@@ -256,7 +259,27 @@ public sealed class PlayerController : ObservableStore, IDisposable
         return true;
     }
 
-    private void StartCurrent(bool autoplay, double position = 0)
+    private double BestCurrentPosition()
+    {
+        double candidate;
+        if (_isLoaded)
+        {
+            double engTime = _engine.CurrentTimeSeconds;
+            candidate = (engTime > 0 || CurrentTimeSeconds == 0) ? engTime : CurrentTimeSeconds;
+        }
+        else if (CurrentTimeSeconds > 0)
+        {
+            candidate = CurrentTimeSeconds;
+        }
+        else
+        {
+            candidate = Queues.Active.PositionSeconds;
+        }
+        if (!double.IsFinite(candidate) || candidate < 0) return 0;
+        return DurationSeconds > 0 ? Math.Min(candidate, DurationSeconds) : candidate;
+    }
+
+    private void StartCurrent(bool autoplay, double position = 0, bool forceRefreshCloud = false)
     {
         CancelPendingCloudLoad();
         int failures = 0;
@@ -274,7 +297,7 @@ public sealed class PlayerController : ObservableStore, IDisposable
             var track = Library.GetTrack(trackId);
             if (track is not null && track.IsCloud)
             {
-                BeginCloudLoad(track, autoplay, pos);
+                BeginCloudLoad(track, autoplay, pos, forceRefreshCloud);
                 return;
             }
 
@@ -306,7 +329,7 @@ public sealed class PlayerController : ObservableStore, IDisposable
             ? _qualityOverrideId
             : null;
 
-    private void BeginCloudLoad(Track track, bool autoplay, double position)
+    private void BeginCloudLoad(Track track, bool autoplay, double position, bool forceRefreshCloud = false)
     {
         _engine.Unload();
         _isLoaded = false;
@@ -334,14 +357,15 @@ public sealed class PlayerController : ObservableStore, IDisposable
         var cts = new CancellationTokenSource();
         _loadCts = cts;
         int gen = _loadGeneration;
-        _ = LoadCloudAndStartAsync(position, gen, cts.Token);
+        _ = LoadCloudAndStartAsync(position, gen, cts.Token, forceRefreshCloud);
     }
 
-    private async Task LoadCloudAndStartAsync(double position, int gen, CancellationToken ct)
+    private async Task LoadCloudAndStartAsync(double position, int gen, CancellationToken ct, bool initialForceRefresh = false)
     {
         int failures = 0;
         double pos = position;
         CloudServiceException? lastCloudError = null;
+        bool attemptForceRefresh = initialForceRefresh;
 
         while (true)
         {
@@ -372,7 +396,8 @@ public sealed class PlayerController : ObservableStore, IDisposable
                 }
                 else
                 {
-                    if (!string.Equals(_qualityOverrideTrackId, track.Id, StringComparison.Ordinal))
+                    if (!string.IsNullOrWhiteSpace(_qualityOverrideTrackId) &&
+                        !string.Equals(_qualityOverrideTrackId, track.Id, StringComparison.Ordinal))
                     {
                         _qualityOverrideTrackId = null;
                         _qualityOverrideId = null;
@@ -391,13 +416,14 @@ public sealed class PlayerController : ObservableStore, IDisposable
                                 track,
                                 root,
                                 token,
-                                forceRefresh: false,
+                                forceRefresh: attemptForceRefresh,
                                 qualityOverride: qualityOverride).ConfigureAwait(false);
                             return resolvedStream;
                         },
                         root?.ProxyUrl,
                         ct,
-                        quality: requestedQuality).ConfigureAwait(false);
+                        quality: requestedQuality,
+                        forceRefresh: attemptForceRefresh).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException)
@@ -408,10 +434,22 @@ public sealed class PlayerController : ObservableStore, IDisposable
             {
                 lastCloudError = cse;
                 filePath = null;
+                if (track.IsCloud && !attemptForceRefresh && cse.Code != CloudErrorCode.ExtensionUnavailable)
+                {
+                    CloudStreamResolver.InvalidateTrack(_providerRegistry, track);
+                    attemptForceRefresh = true;
+                    continue;
+                }
             }
             catch
             {
                 filePath = null;
+                if (track.IsCloud && !attemptForceRefresh)
+                {
+                    CloudStreamResolver.InvalidateTrack(_providerRegistry, track);
+                    attemptForceRefresh = true;
+                    continue;
+                }
             }
 
             if (ct.IsCancellationRequested || gen != _loadGeneration || _disposed) return;
@@ -480,7 +518,16 @@ public sealed class PlayerController : ObservableStore, IDisposable
 
             if (loaded) return;
 
+            if (track.IsCloud && !attemptForceRefresh)
+            {
+                _cloudCache.RemoveForTracks([track.Id]);
+                CloudStreamResolver.InvalidateTrack(_providerRegistry, track);
+                attemptForceRefresh = true;
+                continue;
+            }
+
             pos = 0;
+            attemptForceRefresh = false;
             failures++;
             bool stopImmediate = lastCloudError?.Code == CloudErrorCode.ExtensionUnavailable;
             bool shouldContinue = await RunOnUiAsync(() =>
@@ -715,6 +762,7 @@ public sealed class PlayerController : ObservableStore, IDisposable
     public void Play(IReadOnlyList<string> ids, int startAt = 0)
     {
         if (ids.Count == 0) return;
+        _playbackErrorRetries = 0;
         ErrorMessage = null;
         Queues.UpdateActive(q => q.Replace(ids, startAt));
         StartCurrent(autoplay: true);
@@ -812,12 +860,20 @@ public sealed class PlayerController : ObservableStore, IDisposable
 
     public void TogglePlayPause()
     {
+        if (IsPlaying && !_engine.IsPlaying)
+        {
+            IsPlaying = false;
+        }
         if (IsPlaying || (IsLoadingCloud && _targetAutoplay)) Pause();
         else Resume();
     }
 
     public void Resume()
     {
+        if (IsPlaying && !_engine.IsPlaying)
+        {
+            IsPlaying = false;
+        }
         if (IsPlaying) return;
         ErrorMessage = null;
         if (IsLoadingCloud)
@@ -825,15 +881,47 @@ public sealed class PlayerController : ObservableStore, IDisposable
             _targetAutoplay = true;
             return;
         }
+        double savedPos = BestCurrentPosition();
+        _playbackErrorRetries = 0;
         if (_isLoaded)
         {
-            _engine.Play();
-            IsPlaying = _engine.IsPlaying;
+            bool started;
+            try
+            {
+                _engine.Play();
+                started = _engine.IsPlaying;
+            }
+            catch
+            {
+                started = false;
+            }
+            if (started)
+            {
+                IsPlaying = true;
+                UpdateSmtc(trackChanged: false);
+                return;
+            }
+            if (!_isRecoveringResume)
+            {
+                _isRecoveringResume = true;
+                try
+                {
+                    _isLoaded = false;
+                    Queues.SetActivePosition(savedPos);
+                    StartCurrent(autoplay: true, position: savedPos, forceRefreshCloud: false);
+                    return;
+                }
+                finally
+                {
+                    _isRecoveringResume = false;
+                }
+            }
+            IsPlaying = false;
             UpdateSmtc(trackChanged: false);
         }
         else
         {
-            StartCurrent(autoplay: true, position: Queues.Active.PositionSeconds);
+            StartCurrent(autoplay: true, position: savedPos);
         }
     }
 
@@ -854,6 +942,7 @@ public sealed class PlayerController : ObservableStore, IDisposable
 
     public void Next()
     {
+        _playbackErrorRetries = 0;
         bool wasPlaying = IsPlaying || (IsLoadingCloud && _targetAutoplay);
         string? advanced = null;
         Queues.UpdateActive(q => advanced = q.Next(auto: false));
@@ -862,6 +951,7 @@ public sealed class PlayerController : ObservableStore, IDisposable
 
     public void Previous()
     {
+        _playbackErrorRetries = 0;
         if (_isLoaded && _engine.CurrentTimeSeconds > RestartThresholdSeconds)
         {
             Seek(0);
@@ -877,16 +967,22 @@ public sealed class PlayerController : ObservableStore, IDisposable
         if (!_isLoaded) return;
         _engine.Seek(seconds);
         CurrentTimeSeconds = _engine.CurrentTimeSeconds;
+        Queues.SetActivePosition(CurrentTimeSeconds);
         UpdateSmtc(trackChanged: false);
     }
 
-    public void Jump(int index) => PlayTrack(Queues.ActiveId, index);
+    public void Jump(int index)
+    {
+        _playbackErrorRetries = 0;
+        PlayTrack(Queues.ActiveId, index);
+    }
 
     public void PlayTrack(Guid queueId, int index)
     {
         var target = Queues.GetById(queueId);
         if (target is null || index < 0 || index >= target.TrackIds.Count) return;
 
+        _playbackErrorRetries = 0;
         ErrorMessage = null;
         if (queueId != Queues.ActiveId)
         {
@@ -1187,9 +1283,22 @@ public sealed class PlayerController : ObservableStore, IDisposable
     private void Tick()
     {
         if (_disposed || !IsPlaying) return;
+        if (!_engine.IsPlaying)
+        {
+            double pos = BestCurrentPosition();
+            IsPlaying = false;
+            CurrentTimeSeconds = pos;
+            Queues.SetActivePosition(pos);
+            UpdateSmtc(trackChanged: false);
+            return;
+        }
         CurrentTimeSeconds = _engine.CurrentTimeSeconds;
         NoteListening(TickIntervalSeconds);
         _tickCount++;
+        if (_tickCount % 8 == 0)
+        {
+            _playbackErrorRetries = 0;
+        }
         if (_tickCount % 20 == 0)
         {
             PersistPosition(flush: _tickCount % 120 == 0);
@@ -1248,6 +1357,33 @@ public sealed class PlayerController : ObservableStore, IDisposable
     }
 
     private void OnEngineTrackEnded() => InvokeOnUiContext(TrackDidEnd);
+
+    private void OnEnginePlaybackError(string message) => InvokeOnUiContext(() =>
+    {
+        if (_disposed) return;
+        double savedPos = BestCurrentPosition();
+        Queues.SetActivePosition(savedPos);
+        bool wasPlaying = IsPlaying;
+        IsPlaying = false;
+        _isLoaded = false;
+        CurrentTimeSeconds = savedPos;
+
+        if (!wasPlaying)
+        {
+            UpdateSmtc(trackChanged: false);
+            return;
+        }
+
+        if (_playbackErrorRetries < 1 && CurrentTrack is not null)
+        {
+            _playbackErrorRetries++;
+            StartCurrent(autoplay: true, position: savedPos);
+            return;
+        }
+
+        ErrorMessage = message;
+        UpdateSmtc(trackChanged: false);
+    });
     private void OnSmtcPlay() => InvokeOnUiContext(Resume);
     private void OnSmtcPause() => InvokeOnUiContext(Pause);
     private void OnSmtcNext() => InvokeOnUiContext(Next);
@@ -1271,6 +1407,7 @@ public sealed class PlayerController : ObservableStore, IDisposable
         _sleepCts = null;
 
         _engine.TrackEnded -= OnEngineTrackEnded;
+        _engine.PlaybackError -= OnEnginePlaybackError;
         Library.TrackUpdated -= OnLibraryTrackUpdated;
         Queues.QueuesChanged -= OnQueuesChanged;
         if (_smtc is not null)

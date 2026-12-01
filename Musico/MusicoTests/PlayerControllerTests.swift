@@ -1,3 +1,4 @@
+import Network
 import XCTest
 @testable import Musico
 
@@ -674,6 +675,254 @@ final class PlayerControllerTests: XCTestCase {
         XCTAssertEqual(history.count(for: bID), 1)
         XCTAssertEqual(player.currentTrack?.id, bID)
     }
+
+    func testResumeAfterLocalEngineStartFailureReloadsAtSavedPosition() throws {
+        let engine = AudioEngine()
+        let testPlayer = PlayerController(
+            library: library,
+            queues: queues,
+            history: history,
+            engine: engine,
+            settingsURL: state.appendingPathComponent("settings_local_recover.json")
+        )
+        defer { testPlayer.shutdown() }
+
+        testPlayer.play([id("a.mp3")], startAt: 0)
+        testPlayer.seek(to: 14)
+        testPlayer.pause()
+        XCTAssertFalse(testPlayer.isPlaying)
+
+        // First two attempts inside AudioEngine.play() fail; PlayerController.resume() falls back to startCurrent()
+        // which reloads and plays once we clear the simulated fault on reload.
+        var failEngineStart = true
+        var attempts = 0
+        engine.startEngineOverride = {
+            attempts += 1
+            if attempts <= 2 && failEngineStart {
+                throw NSError(domain: NSOSStatusErrorDomain, code: -10868)
+            }
+            failEngineStart = false
+        }
+
+        testPlayer.resume()
+        XCTAssertTrue(testPlayer.isPlaying)
+        XCTAssertEqual(testPlayer.currentTime, 14, accuracy: 0.75)
+    }
+
+    func testPauseSeekIdleReloadPreservesSoughtPosition() {
+        player.play([id("a.mp3")], startAt: 0)
+        player.pause()
+        player.seek(to: 20)
+        XCTAssertEqual(queues.active.position, 20, accuracy: 0.5)
+        player.persistPosition(flush: true)
+
+        // Simulate process restart / idle unload via restore()
+        player.shutdown()
+        makePlayer()
+        player.restore()
+        player.resume()
+
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertEqual(player.currentTime, 20, accuracy: 0.75)
+    }
+
+    func testResumeProactivelyRefreshesExpiredRemoteStreamAtSavedPosition() async throws {
+        let mp3URL = try XCTUnwrap(Bundle(for: PlayerControllerTests.self).url(forResource: "sample", withExtension: "mp3"))
+        let sampleData = try Data(contentsOf: mp3URL)
+        let server = try PlayerStreamHTTPServer(payload: sampleData, contentType: "audio/mpeg")
+        let baseURL = try await server.start()
+        defer { server.stop() }
+
+        let registry = CloudProviderRegistry()
+        registry.registerExtension(TestQualityExtensionProvider(id: "ext.test-stream-idle"))
+        let fetcher = TestCloudFetcher(result: CloudPlaylistResult(
+            kind: .cloudExtension,
+            remoteID: "streamIdle",
+            title: "Stream Idle",
+            tracks: [
+                CloudTrackInfo(remoteTrackID: "s1", relativePath: "s1", title: "Long Stream", artist: "A", album: "Al", trackNumber: 1, duration: 700, artworkURL: nil)
+            ],
+            providerID: "ext.test-stream-idle"
+        ))
+        let cloudLib = LibraryStore(
+            directory: makeTempDir(),
+            documentsURL: makeTempDir(),
+            reader: StubReader(),
+            artwork: ArtworkCache(directory: makeTempDir()),
+            cloudFetcher: fetcher,
+            providerRegistry: registry,
+            artworkDownloader: { _ in nil }
+        )
+        try await cloudLib.addCloudRoot(sourceURL: "https://ext.test/stream/streamIdle", preferredProviderID: "ext.test-stream-idle")
+
+        let lock = NSLock()
+        var now = Date(timeIntervalSince1970: 1_700_000_000)
+        var calls: [(forceRefresh: Bool, url: String)] = []
+        let resolver = QualityAwareTestCloudResolver { _, _, _, _, forceRefresh in
+            let currentNow = lock.withLock { now }
+            let version = lock.withLock {
+                let idx = calls.count + 1
+                let urlStr = baseURL.appendingPathComponent("track-\(idx).mp3").absoluteString
+                calls.append((forceRefresh, urlStr))
+                return urlStr
+            }
+            return CloudStreamResult(
+                url: URL(string: version)!,
+                headers: [:],
+                fileExtension: "mp3",
+                expiresAt: currentNow.addingTimeInterval(600),
+                contentLength: Int64(sampleData.count)
+            )
+        }
+        let cache = CloudAudioCache(directory: makeTempDir(), maxBytes: 50_000_000, resolver: resolver)
+        let cloudState = makeTempDir()
+        let cloudEngine = AudioEngine()
+        let cloudPlayer = PlayerController(
+            library: cloudLib,
+            queues: QueueStore(directory: cloudState),
+            history: PlayHistoryStore(directory: cloudState),
+            engine: cloudEngine,
+            settingsURL: cloudState.appendingPathComponent("settings_idle.json"),
+            cloudAudio: cache
+        )
+        cloudPlayer.nowProvider = { lock.withLock { now } }
+        defer { cloudPlayer.shutdown() }
+
+        let ids = cloudLib.tracks.map(\.id)
+        cloudPlayer.play(ids, startAt: 0)
+        for _ in 0..<60 {
+            if cloudPlayer.isPlaying && !cloudPlayer.isBuffering { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(cloudPlayer.isPlaying)
+
+        cloudPlayer.seek(to: 12.0)
+        cloudPlayer.pause()
+        XCTAssertFalse(cloudPlayer.isPlaying)
+
+        // Advance clock past stream expiry (600s) and resume.
+        lock.withLock { now = now.addingTimeInterval(700) }
+        cloudPlayer.resume()
+        for _ in 0..<60 {
+            if cloudPlayer.isPlaying && !cloudPlayer.isBuffering && lock.withLock({ calls.count }) >= 2 { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        let recorded = lock.withLock { calls }
+        XCTAssertGreaterThanOrEqual(recorded.count, 2)
+        XCTAssertEqual(recorded[0].forceRefresh, false)
+        XCTAssertEqual(recorded[1].forceRefresh, true)
+        XCTAssertTrue(cloudPlayer.isPlaying)
+        XCTAssertGreaterThanOrEqual(cloudPlayer.currentTime, 11.0)
+
+        // Also test >15min idle refresh even when expiresAt is far in the future,
+        // and paused stream failure not auto-playing or burning retries.
+        cloudPlayer.pause()
+        cloudEngine.simulateStreamFailureForTesting("Idle socket closed")
+        XCTAssertFalse(cloudPlayer.isPlaying)
+        let countWhilePaused = lock.withLock { calls.count }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(lock.withLock { calls.count }, countWhilePaused)
+        XCTAssertFalse(cloudPlayer.isPlaying)
+
+        cloudPlayer.resume()
+        for _ in 0..<60 {
+            if cloudPlayer.isPlaying && lock.withLock({ calls.count }) > countWhilePaused { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(cloudPlayer.isPlaying)
+        XCTAssertGreaterThan(lock.withLock { calls.count }, countWhilePaused)
+    }
+
+    func testRemoteStreamFailureExhaustionUnloadsCleanlySoLaterResumeRecovers() async throws {
+        let m4aURL = try XCTUnwrap(Bundle(for: PlayerControllerTests.self).url(forResource: "art", withExtension: "m4a"))
+        let sampleData = try Data(contentsOf: m4aURL)
+        let server = try PlayerStreamHTTPServer(payload: sampleData, contentType: "audio/mp4")
+        let baseURL = try await server.start()
+        defer { server.stop() }
+
+        let registry = CloudProviderRegistry()
+        registry.registerExtension(TestQualityExtensionProvider(id: "ext.test-stream-fail"))
+        let fetcher = TestCloudFetcher(result: CloudPlaylistResult(
+            kind: .cloudExtension,
+            remoteID: "streamFail",
+            title: "Stream Fail",
+            tracks: [
+                CloudTrackInfo(remoteTrackID: "f1", relativePath: "f1", title: "Recoverable", artist: "A", album: "Al", trackNumber: 1, duration: 700, artworkURL: nil)
+            ],
+            providerID: "ext.test-stream-fail"
+        ))
+        let cloudLib = LibraryStore(
+            directory: makeTempDir(),
+            documentsURL: makeTempDir(),
+            reader: StubReader(),
+            artwork: ArtworkCache(directory: makeTempDir()),
+            cloudFetcher: fetcher,
+            providerRegistry: registry,
+            artworkDownloader: { _ in nil }
+        )
+        try await cloudLib.addCloudRoot(sourceURL: "https://ext.test/stream/streamFail", preferredProviderID: "ext.test-stream-fail")
+
+        let lock = NSLock()
+        var failResolve = false
+        var resolveCount = 0
+        let resolver = QualityAwareTestCloudResolver { _, _, _, _, _ in
+            let shouldFail = lock.withLock {
+                resolveCount += 1
+                return failResolve
+            }
+            if shouldFail {
+                throw CloudSourceError.networkError("Offline")
+            }
+            return CloudStreamResult(
+                url: baseURL.appendingPathComponent("ok.m4a"),
+                headers: [:],
+                fileExtension: "m4a",
+                expiresAt: Date().addingTimeInterval(600),
+                contentLength: Int64(sampleData.count)
+            )
+        }
+        let cache = CloudAudioCache(directory: makeTempDir(), maxBytes: 50_000_000, resolver: resolver)
+        let cloudState = makeTempDir()
+        let cloudEngine = AudioEngine()
+        let cloudPlayer = PlayerController(
+            library: cloudLib,
+            queues: QueueStore(directory: cloudState),
+            history: PlayHistoryStore(directory: cloudState),
+            engine: cloudEngine,
+            settingsURL: cloudState.appendingPathComponent("settings_fail.json"),
+            cloudAudio: cache
+        )
+        defer { cloudPlayer.shutdown() }
+
+        cloudPlayer.play(cloudLib.tracks.map(\.id), startAt: 0)
+        for _ in 0..<60 {
+            if cloudPlayer.isPlaying && !cloudPlayer.isBuffering { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(cloudPlayer.isPlaying)
+
+        lock.withLock { failResolve = true }
+        cloudEngine.simulateStreamFailureForTesting("Connection lost")
+        for _ in 0..<60 {
+            if cloudPlayer.errorMessage != nil && !cloudPlayer.isPlaying { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertNotNil(cloudPlayer.errorMessage)
+        XCTAssertFalse(cloudPlayer.isPlaying)
+        XCTAssertFalse(cloudEngine.hasLoadedMedia)
+
+        // Restore network and call resume() — must recover cleanly instead of staying wedged.
+        lock.withLock { failResolve = false }
+        let beforeResumeCount = lock.withLock { resolveCount }
+        cloudPlayer.resume()
+        for _ in 0..<60 {
+            if cloudPlayer.isPlaying && lock.withLock({ resolveCount }) > beforeResumeCount { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(cloudPlayer.isPlaying)
+        XCTAssertNil(cloudPlayer.errorMessage)
+    }
 }
 
 private struct TestQualityExtensionProvider: CloudSourceProvider {
@@ -748,5 +997,114 @@ private struct TestCloudResolver: CloudStreamResolving {
     let handler: @Sendable (Track, LibraryRoot?, Bool) async throws -> CloudStreamResult
     func resolveStream(track: Track, root: LibraryRoot?, forceRefresh: Bool) async throws -> CloudStreamResult {
         try await handler(track, root, forceRefresh)
+    }
+}
+
+private final class PlayerStreamHTTPServer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.musico.player-stream-test")
+    private var listener: NWListener?
+    private let payload: Data
+    private let contentType: String
+
+    init(payload: Data, contentType: String) throws {
+        self.payload = payload
+        self.contentType = contentType
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        self.listener = try NWListener(using: params, on: .any)
+    }
+
+    func start() async throws -> URL {
+        guard let listener else { throw URLError(.cannotOpenFile) }
+        return try await withCheckedThrowingContinuation { continuation in
+            let lock = NSLock()
+            var didResume = false
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    lock.lock()
+                    let shouldResume = !didResume
+                    didResume = true
+                    lock.unlock()
+                    if shouldResume {
+                        let port = listener.port?.rawValue ?? 0
+                        continuation.resume(returning: URL(string: "http://127.0.0.1:\(port)")!)
+                    }
+                case .failed(let error):
+                    lock.lock()
+                    let shouldResume = !didResume
+                    didResume = true
+                    lock.unlock()
+                    if shouldResume {
+                        continuation.resume(throwing: error)
+                    }
+                default:
+                    break
+                }
+            }
+            listener.newConnectionHandler = { [weak self] conn in
+                self?.serve(conn)
+            }
+            listener.start(queue: queue)
+        }
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+    }
+
+    private func serve(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        readHeaders(conn: conn, buffer: Data())
+    }
+
+    private func readHeaders(conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            if error != nil { conn.cancel(); return }
+            var next = buffer
+            if let data { next.append(data) }
+            if let end = next.range(of: Data("\r\n\r\n".utf8)) {
+                let text = String(data: next[..<end.lowerBound], encoding: .utf8) ?? ""
+                self.writeResponse(for: text, on: conn)
+                return
+            }
+            if isComplete { conn.cancel(); return }
+            self.readHeaders(conn: conn, buffer: next)
+        }
+    }
+
+    private func writeResponse(for rawRequest: String, on conn: NWConnection) {
+        var rangeHeader: String?
+        for line in rawRequest.components(separatedBy: "\r\n").dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                if key == "range" {
+                    rangeHeader = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                }
+            }
+        }
+        if let rangeHeader, rangeHeader.hasPrefix("bytes=") {
+            let spec = String(rangeHeader.dropFirst(6))
+            if let dash = spec.firstIndex(of: "-") {
+                let start = Int(String(spec[..<dash])) ?? 0
+                let endPart = String(spec[spec.index(after: dash)...])
+                let requestedEnd = endPart.isEmpty ? (payload.count - 1) : (Int(endPart) ?? (payload.count - 1))
+                let end = min(requestedEnd, payload.count - 1)
+                if start <= end, start < payload.count {
+                    let slice = payload[start...end]
+                    let header = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(contentType)\r\nContent-Range: bytes \(start)-\(end)/\(payload.count)\r\nContent-Length: \(slice.count)\r\nConnection: close\r\n\r\n"
+                    var out = Data(header.utf8)
+                    out.append(slice)
+                    conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
+                    return
+                }
+            }
+        }
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n"
+        var out = Data(header.utf8)
+        out.append(payload)
+        conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
     }
 }

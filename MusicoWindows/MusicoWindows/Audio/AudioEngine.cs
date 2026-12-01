@@ -1,3 +1,4 @@
+using Microsoft.Win32;
 using MusicoWindows.Models;
 using NAudio.Wave;
 
@@ -5,10 +6,12 @@ namespace MusicoWindows.Audio;
 
 /// <summary>
 /// Plays one audio file at a time through AudioFileReader -> TenBandEqualizerSampleProvider -> WaveOutEvent.
-/// Uses a generation token to ignore superseded PlaybackStopped callbacks.
+/// Uses a generation token to ignore superseded PlaybackStopped callbacks and recovers output handles after sleep or device changes.
 /// </summary>
 public sealed class AudioEngine : IAudioEngine
 {
+    private static readonly TimeSpan IdleOutputReinitThreshold = TimeSpan.FromMinutes(2);
+
     private readonly object _lock = new();
     private AudioFileReader? _reader;
     private TenBandEqualizerSampleProvider? _equalizer;
@@ -16,9 +19,28 @@ public sealed class AudioEngine : IAudioEngine
     private EqSettings _eqSettings = new();
     private float _volume = 1.0f;
     private int _generation;
+    private string? _loadedPath;
+    private DateTimeOffset? _pausedAtUtc;
+    private bool _hasStartedPlayback;
+    private bool _outputNeedsReinit;
+    private bool _powerEventsHooked;
     private bool _disposed;
 
     public event Action? TrackEnded;
+    public event Action<string>? PlaybackError;
+
+    public AudioEngine()
+    {
+        try
+        {
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            _powerEventsHooked = true;
+        }
+        catch
+        {
+            // Ignore in headless environments without a message loop.
+        }
+    }
 
     public float Volume
     {
@@ -104,6 +126,10 @@ public sealed class AudioEngine : IAudioEngine
                 _reader = reader;
                 _equalizer = eq;
                 _waveOut = waveOut;
+                _loadedPath = path;
+                _pausedAtUtc = null;
+                _hasStartedPlayback = false;
+                _outputNeedsReinit = false;
             }
         }
         catch
@@ -116,24 +142,222 @@ public sealed class AudioEngine : IAudioEngine
 
     public void Play()
     {
+        AudioFileReader? reader;
+        TenBandEqualizerSampleProvider? equalizer;
+        WaveOutEvent? oldOut = null;
+        string? loadedPath;
+        long savedPos;
+        TimeSpan savedTime;
+        float volume;
+        EqSettings eqSettings;
+
         lock (_lock)
         {
-            if (_disposed || _waveOut is null || _reader is null) return;
-            if (_waveOut.PlaybackState == PlaybackState.Playing) return;
+            if (_disposed || _reader is null) return;
+            if (_waveOut is not null &&
+                _waveOut.PlaybackState == PlaybackState.Playing &&
+                !_outputNeedsReinit)
+            {
+                return;
+            }
 
             if (_reader.Position >= _reader.Length && _reader.Length > 0)
             {
                 _reader.Position = 0;
             }
 
-            _waveOut.Play();
+            bool shouldReinit = _waveOut is null ||
+                                _outputNeedsReinit ||
+                                (_hasStartedPlayback && _waveOut.PlaybackState == PlaybackState.Stopped) ||
+                                (_pausedAtUtc is DateTimeOffset pausedAt &&
+                                 DateTimeOffset.UtcNow - pausedAt >= IdleOutputReinitThreshold);
+
+            if (!shouldReinit && _waveOut is not null)
+            {
+                try
+                {
+                    _waveOut.Play();
+                    if (_waveOut.PlaybackState == PlaybackState.Playing)
+                    {
+                        _hasStartedPlayback = true;
+                        _pausedAtUtc = null;
+                        return;
+                    }
+                }
+                catch
+                {
+                    // Fall through to output/file reinitialization.
+                }
+            }
+
+            _generation++;
+            oldOut = _waveOut;
+            _waveOut = null;
+            reader = _reader;
+            equalizer = _equalizer;
+            loadedPath = _loadedPath;
+            savedPos = reader.Position;
+            savedTime = reader.CurrentTime;
+            volume = _volume;
+            eqSettings = _eqSettings.Clone();
         }
+
+        DisposeWaveOutSafely(oldOut);
+
+        if (reader is not null && equalizer is not null &&
+            TryPlayWithNewWaveOut(reader, equalizer, savedPos))
+        {
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(loadedPath) && File.Exists(loadedPath))
+        {
+            ReopenAndPlay(loadedPath, savedTime, volume, eqSettings);
+            return;
+        }
+
+        lock (_lock)
+        {
+            _outputNeedsReinit = true;
+        }
+        throw new InvalidOperationException("Audio output device could not be resumed.");
+    }
+
+    private bool TryPlayWithNewWaveOut(
+        AudioFileReader expectedReader,
+        TenBandEqualizerSampleProvider equalizer,
+        long savedPos)
+    {
+        WaveOutEvent? newOut = null;
+        try
+        {
+            int token;
+            lock (_lock)
+            {
+                if (_disposed || !ReferenceEquals(_reader, expectedReader)) return false;
+                token = _generation;
+                if (savedPos >= 0 && savedPos <= expectedReader.Length)
+                {
+                    expectedReader.Position = savedPos;
+                }
+                newOut = new WaveOutEvent();
+                newOut.PlaybackStopped += (_, e) => HandlePlaybackStopped(token, e);
+                newOut.Init(equalizer);
+            }
+
+            newOut.Play();
+
+            lock (_lock)
+            {
+                if (_disposed || !ReferenceEquals(_reader, expectedReader))
+                {
+                    // Disposed or unloaded while starting; clean up below.
+                }
+                else if (newOut.PlaybackState == PlaybackState.Playing)
+                {
+                    _waveOut = newOut;
+                    _hasStartedPlayback = true;
+                    _outputNeedsReinit = false;
+                    _pausedAtUtc = null;
+                    newOut = null;
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            // Fall through to cleanup and full reopen.
+        }
+        finally
+        {
+            DisposeWaveOutSafely(newOut);
+        }
+
+        return false;
+    }
+
+    private void ReopenAndPlay(string path, TimeSpan savedTime, float volume, EqSettings eqSettings)
+    {
+        AudioFileReader? freshReader = null;
+        WaveOutEvent? freshOut = null;
+        AudioFileReader? oldReader = null;
+        WaveOutEvent? oldOut = null;
+
+        try
+        {
+            freshReader = new AudioFileReader(path) { Volume = volume };
+            if (savedTime > TimeSpan.Zero && freshReader.TotalTime > TimeSpan.Zero)
+            {
+                TimeSpan clamped = savedTime < freshReader.TotalTime ? savedTime : TimeSpan.Zero;
+                freshReader.CurrentTime = clamped;
+            }
+            var freshEq = new TenBandEqualizerSampleProvider(freshReader, eqSettings);
+            freshOut = new WaveOutEvent();
+
+            int token;
+            lock (_lock)
+            {
+                if (_disposed) return;
+                token = ++_generation;
+            }
+            freshOut.PlaybackStopped += (_, e) => HandlePlaybackStopped(token, e);
+            freshOut.Init(freshEq);
+            freshOut.Play();
+
+            if (freshOut.PlaybackState != PlaybackState.Playing)
+            {
+                throw new InvalidOperationException("Reinitialized audio output did not enter Playing state.");
+            }
+
+            lock (_lock)
+            {
+                if (_disposed)
+                {
+                    // Clean up new objects in finally/outer block.
+                    throw new ObjectDisposedException(nameof(AudioEngine));
+                }
+                oldOut = _waveOut;
+                oldReader = _reader;
+                _reader = freshReader;
+                _equalizer = freshEq;
+                _waveOut = freshOut;
+                _loadedPath = path;
+                _hasStartedPlayback = true;
+                _outputNeedsReinit = false;
+                _pausedAtUtc = null;
+                freshReader = null;
+                freshOut = null;
+            }
+        }
+        catch
+        {
+            lock (_lock)
+            {
+                _outputNeedsReinit = true;
+            }
+            throw;
+        }
+        finally
+        {
+            DisposeWaveOutSafely(freshOut);
+            freshReader?.Dispose();
+            DisposeWaveOutSafely(oldOut);
+            oldReader?.Dispose();
+        }
+    }
+
+    private static void DisposeWaveOutSafely(WaveOutEvent? waveOut)
+    {
+        if (waveOut is null) return;
+        try { waveOut.Stop(); } catch { /* ignore */ }
+        try { waveOut.Dispose(); } catch { /* ignore */ }
     }
 
     public void Pause()
     {
         lock (_lock)
         {
+            _pausedAtUtc = DateTimeOffset.UtcNow;
             if (_waveOut is null) return;
             if (_waveOut.PlaybackState == PlaybackState.Playing)
             {
@@ -183,6 +407,10 @@ public sealed class AudioEngine : IAudioEngine
             _waveOut = null;
             _equalizer = null;
             _reader = null;
+            _loadedPath = null;
+            _pausedAtUtc = null;
+            _hasStartedPlayback = false;
+            _outputNeedsReinit = false;
         }
 
         if (oldOut is not null)
@@ -203,20 +431,48 @@ public sealed class AudioEngine : IAudioEngine
         }
     }
 
+    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode is PowerModes.Suspend or PowerModes.Resume)
+        {
+            lock (_lock)
+            {
+                _outputNeedsReinit = true;
+            }
+        }
+    }
+
     private void HandlePlaybackStopped(int token, StoppedEventArgs e)
     {
-        bool shouldFire = false;
+        bool shouldFireEnded = false;
+        string? playbackErrorMessage = null;
         lock (_lock)
         {
-            if (!_disposed && token == _generation && e.Exception is null && _reader is not null)
+            if (!_disposed && token == _generation && _reader is not null)
             {
-                shouldFire = true;
+                long toleranceBytes = Math.Max(4096L, _reader.WaveFormat.AverageBytesPerSecond / 2);
+                bool reachedEnd = e.Exception is null &&
+                                  (_reader.Length <= 0 ||
+                                   _reader.Position >= Math.Max(0L, _reader.Length - toleranceBytes));
+                if (reachedEnd)
+                {
+                    shouldFireEnded = true;
+                }
+                else
+                {
+                    _outputNeedsReinit = true;
+                    playbackErrorMessage = e.Exception?.Message ?? "Audio output was interrupted.";
+                }
             }
         }
 
-        if (shouldFire)
+        if (shouldFireEnded)
         {
             TrackEnded?.Invoke();
+        }
+        else if (playbackErrorMessage is not null)
+        {
+            PlaybackError?.Invoke(playbackErrorMessage);
         }
     }
 
@@ -224,6 +480,11 @@ public sealed class AudioEngine : IAudioEngine
     {
         if (_disposed) return;
         _disposed = true;
+        if (_powerEventsHooked)
+        {
+            _powerEventsHooked = false;
+            try { SystemEvents.PowerModeChanged -= OnPowerModeChanged; } catch { /* ignore */ }
+        }
         Unload();
     }
 }

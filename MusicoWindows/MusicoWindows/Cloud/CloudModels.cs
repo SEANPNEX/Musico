@@ -129,7 +129,8 @@ public sealed record CloudAudioStream(
     IReadOnlyList<string>? FallbackUrls = null,
     string? ActualQuality = null,
     string? QualityLabel = null,
-    int? BitrateKbps = null);
+    int? BitrateKbps = null,
+    DateTimeOffset? ExpiresAtUtc = null);
 
 public sealed class ExtensionHttpRequest
 {

@@ -160,6 +160,65 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertEqual(engine.currentTime, 0)
         XCTAssertFalse(engine.isPlaying)
     }
+
+    func testLocalPlayRecoversAfterEngineStartFailureViaGraphRebuild() throws {
+        let engine = AudioEngine()
+        try engine.load(url: fixture())
+        engine.apply(EQSettings(enabled: true, preamp: 2, gains: [3, 0, -2, 0, 1, 0, 0, 0, 0, 0], presetName: "Custom"))
+        engine.seek(to: 12)
+
+        var startAttempts = 0
+        engine.startEngineOverride = {
+            startAttempts += 1
+            if startAttempts == 1 {
+                throw NSError(domain: NSOSStatusErrorDomain, code: -10868)
+            }
+        }
+
+        engine.play()
+        XCTAssertEqual(startAttempts, 2)
+        XCTAssertTrue(engine.isPlaying)
+        XCTAssertEqual(engine.currentTime, 12, accuracy: 0.5)
+        XCTAssertEqual(engine.bandGains[0], 3, accuracy: 0.01)
+    }
+
+    func testRemoteStreamTerminalFailureReportsOnceAndUpdatesIsPlaying() async throws {
+        let m4aURL = try fixture("art", "m4a")
+        let payload = try Data(contentsOf: m4aURL)
+
+        let server = try StreamFixtureHTTPServer(payload: payload, contentType: "audio/mp4")
+        let baseURL = try await server.start()
+        defer { server.stop() }
+
+        let engine = AudioEngine()
+        let readyExp = expectation(description: "stream readyToPlay")
+        var failedCount = 0
+        var playingTransitions: [Bool] = []
+
+        engine.onStreamReady = { _ in readyExp.fulfill() }
+        engine.onStreamFailed = { _ in failedCount += 1 }
+        engine.onIsPlayingChanged = { playingTransitions.append($0) }
+
+        engine.loadStream(
+            url: baseURL.appendingPathComponent("art.m4a"),
+            headers: ["Range": "bytes=0-"],
+            contentLength: Int64(payload.count),
+            fileExtension: "m4a",
+            estimatedDuration: 0
+        )
+
+        await fulfillment(of: [readyExp], timeout: 10)
+        engine.play()
+        XCTAssertTrue(engine.isPlaying)
+
+        engine.simulateStreamFailureForTesting("Expired stream")
+        engine.simulateStreamFailureForTesting("Duplicate failure")
+
+        XCTAssertEqual(failedCount, 1)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertFalse(engine.hasLoadedMedia)
+        XCTAssertEqual(playingTransitions.last, false)
+    }
 }
 
 private final class StreamFixtureHTTPServer: @unchecked Sendable {

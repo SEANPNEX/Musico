@@ -15,6 +15,7 @@ namespace MusicoWindows.Cloud;
 public static class CloudStreamResolver
 {
     private static readonly TimeSpan DefaultUrlCacheTtl = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan ExpirySafetyMargin = TimeSpan.FromSeconds(30);
 
     private readonly record struct StreamCacheKey(
         string ProviderId,
@@ -125,6 +126,22 @@ public static class CloudStreamResolver
         }
     }
 
+    public static void InvalidateTrack(CloudProviderRegistry registry, Track track)
+    {
+        ArgumentNullException.ThrowIfNull(registry);
+        ArgumentNullException.ThrowIfNull(track);
+        if (string.IsNullOrWhiteSpace(track.RemoteTrackId)) return;
+        if (!CacheByRegistry.TryGetValue(registry, out var dict)) return;
+
+        foreach (var key in dict.Keys)
+        {
+            if (string.Equals(key.RemoteTrackId, track.RemoteTrackId, StringComparison.Ordinal))
+            {
+                dict.TryRemove(key, out _);
+            }
+        }
+    }
+
     public static async Task<CloudAudioStream> ResolveAsync(
         CloudProviderRegistry registry,
         Track track,
@@ -188,7 +205,23 @@ public static class CloudStreamResolver
             quality: requestedQuality,
             purpose: purpose).ConfigureAwait(false);
 
-        cache[cacheKey] = new CachedStreamEntry(resolved, DateTimeOffset.UtcNow + DefaultUrlCacheTtl);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        if (resolved.ExpiresAtUtc is DateTimeOffset explicitExpiry)
+        {
+            DateTimeOffset safeExpiry = explicitExpiry - ExpirySafetyMargin;
+            if (safeExpiry > now)
+            {
+                cache[cacheKey] = new CachedStreamEntry(resolved, safeExpiry);
+            }
+            else
+            {
+                cache.TryRemove(cacheKey, out _);
+            }
+        }
+        else
+        {
+            cache[cacheKey] = new CachedStreamEntry(resolved, now + DefaultUrlCacheTtl);
+        }
         return resolved;
     }
 

@@ -105,7 +105,11 @@ struct MusicoApp: App {
                 }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { model.player.persistPosition() }
+            if phase != .active {
+                model.player.persistPosition()
+            } else {
+                model.player.reconcileOnForeground()
+            }
         }
         #if targetEnvironment(macCatalyst)
         .commands {
