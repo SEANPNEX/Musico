@@ -14,7 +14,6 @@ struct FoldersView: View {
     @Environment(\.lyricsStore) private var lyricsStore
     @Environment(\.languageManager) private var languageManager
     @Environment(\.themeManager) private var themeManager
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(DeleteItemPrompt.self) private var deletePrompt: DeleteItemPrompt?
     @State private var showImporter = false
     @State private var showCloudSheet = false
@@ -84,8 +83,10 @@ struct FoldersView: View {
                 }
             }
             if !library.cloudSyncErrors.isEmpty {
+                let syncErrorRoots = library.roots.filter { library.cloudSyncErrors[$0.id] != nil }
                 Section(L10n.tr("Cloud Sync Issues")) {
-                    ForEach(library.roots.filter { library.cloudSyncErrors[$0.id] != nil }) { root in
+                    ForEach(syncErrorRoots.map { (id: "sync-error::\($0.id.uuidString)", root: $0) }, id: \.id) { entry in
+                        let root = entry.root
                         HStack(alignment: .top, spacing: 10) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(.orange)
@@ -125,8 +126,6 @@ struct FoldersView: View {
         #endif
         .navigationDestination(for: FolderRef.self) { FolderDetailView(ref: $0) }
         .refreshable { await library.rescan() }
-        .animation(MusicoMotion.contentChange(reduceMotion: reduceMotion), value: library.isScanning)
-        .animation(MusicoMotion.contentChange(reduceMotion: reduceMotion), value: library.roots.map(\.id))
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button(L10n.tr("Rescan"), systemImage: "arrow.clockwise") { Task { await library.rescan() } }
@@ -459,7 +458,8 @@ struct FoldersView: View {
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             if removable {
-                Button(L10n.tr("Remove"), systemImage: "trash", role: .destructive) { confirmRemoveRoot(root) }
+                Button(L10n.tr("Remove"), systemImage: "trash") { confirmRemoveRoot(root) }
+                    .tint(.red)
             }
         }
         .contextMenu {
@@ -822,9 +822,10 @@ struct FolderDetailView: View {
                     }
                 }
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    Button(L10n.tr("Remove"), systemImage: "trash", role: .destructive) {
+                    Button(L10n.tr("Remove"), systemImage: "trash") {
                         confirmRemoveFolder(rootID: child.root, path: child.path, name: name, root: root)
                     }
+                    .tint(.red)
                 }
                 .contextMenu {
                     let childIDs = library.orderedTracks(under: child.root, path: child.path, history: history).map(\.id)

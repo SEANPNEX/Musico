@@ -158,7 +158,7 @@ struct TrackRows: View {
             }
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 if !isSelecting && !track.isEphemeral {
-                    Button(role: .destructive) {
+                    Button {
                         deletePrompt?.confirmTrack(track, library: library, lyricsStore: lyricsStore)
                     } label: {
                         Label(L10n.tr("Delete"), systemImage: "trash")
