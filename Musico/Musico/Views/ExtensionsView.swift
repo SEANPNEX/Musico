@@ -115,6 +115,9 @@ struct ExtensionsView: View {
         }
         .hiddenScrollBackgroundIfThemed(themeManager)
         .background { ThemeBackdropView() }
+        .task(id: extensionStore.extensions.map { "\($0.id)|\($0.manifest.version)|\($0.isActive)|\($0.state.cookie ?? "")" }) {
+            await extensionStore.refreshMissingAccountInfos()
+        }
         .navigationTitle(L10n.tr("Extensions"))
         #if targetEnvironment(macCatalyst)
         .navigationBarTitleDisplayMode(.inline)
@@ -248,6 +251,20 @@ struct ExtensionsView: View {
                     .font(.caption)
                     .foregroundStyle(ext.state.permissionApproved ? Color.secondary : Color.orange)
                     .lineLimit(1)
+                if ext.manifest.supportsCookieAuth,
+                   !(ext.state.cookie ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if let account = ext.state.accountName, !account.isEmpty {
+                        Label(L10n.tr("Signed in as %@", account), systemImage: "person.crop.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.green)
+                            .lineLimit(1)
+                    } else if extensionStore.refreshingAccountIDs.contains(ext.id) {
+                        Text(L10n.tr("Checking account…"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
                 if let subtitle = updateStatusSubtitle(for: ext) {
                     Text(subtitle.text)
                         .font(.caption2)
@@ -604,6 +621,36 @@ struct ExtensionDetailView: View {
 
             if ext.manifest.supportsCookieAuth {
                 Section {
+                    let hasCookie = !(ext.state.cookie ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let isRefreshingAccount = extensionStore.refreshingAccountIDs.contains(ext.id)
+                    HStack(spacing: 8) {
+                        Text(L10n.tr("Account"))
+                        Spacer()
+                        if isRefreshingAccount {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else if let account = ext.state.accountName, !account.isEmpty {
+                            Label(account, systemImage: "person.crop.circle.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(.green)
+                                .lineLimit(1)
+                        } else if hasCookie {
+                            Text(L10n.tr("Signed In"))
+                                .foregroundStyle(.green)
+                        } else {
+                            Text(L10n.tr("Not Signed In"))
+                                .foregroundStyle(.secondary)
+                        }
+                        if ext.isActive && hasCookie && !isRefreshingAccount {
+                            Button {
+                                extensionStore.scheduleAccountInfoRefresh(extensionID: ext.id, force: true)
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(L10n.tr("Refresh Account"))
+                        }
+                    }
                     if ext.manifest.supportsQRLogin {
                         Button {
                             showQRLoginSheet = true
@@ -635,6 +682,9 @@ struct ExtensionDetailView: View {
                         .multilineTextAlignment(.trailing)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .onSubmit {
+                            extensionStore.scheduleAccountInfoRefresh(extensionID: ext.id, force: true)
+                        }
                     }
                     if !(ext.state.cookie ?? "").isEmpty {
                         Button(L10n.tr("Clear Cookie"), role: .destructive) {
@@ -862,6 +912,9 @@ struct ExtensionDetailView: View {
         }
         .hiddenScrollBackgroundIfThemed(themeManager)
         .background { ThemeBackdropView() }
+        .task(id: "\(ext.id):\(ext.isActive):\(ext.state.cookie ?? "")") {
+            _ = await extensionStore.refreshAccountInfo(extensionID: ext.id)
+        }
         .sheet(isPresented: $showReviewSheet) {
             ExtensionPermissionReviewSheet(extensionItem: ext, extensionStore: extensionStore)
                 .environment(\.extensionStore, extensionStore)
@@ -913,6 +966,7 @@ struct ExtensionDetailView: View {
                         return
                     }
                     extensionStore.updateCookie(extensionID: ext.id, cookie: parsed)
+                    extensionStore.scheduleAccountInfoRefresh(extensionID: ext.id, force: true)
                 } catch {
                     cookieImportError = error.localizedDescription
                 }

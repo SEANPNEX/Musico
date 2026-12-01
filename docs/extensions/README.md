@@ -430,6 +430,9 @@ Package the included starter directory into a `.musicoext` bundle:
 - **`pollQrLogin(ctx, req)`** *(async — required when `"qr_login"` capability is declared)*
   - **Input:** `{ sessionId }`
   - **Returns:** `{ status: "pending" | "scanned" | "confirmed" | "expired" | "error", cookie?, accountName?, message? }` — when `status === "confirmed"`, `cookie` must be non-empty and is persisted directly into the extension's cookie store without logging
+- **`getAccountInfo(ctx, req)`** *(async — optional for extensions using `"cookie"`, `"qr_login"`, or `"web_login"`)*
+  - **Input:** `{ cookie }`
+  - **Returns:** `{ signedIn: boolean, accountName?: string | null, accountId?: string | null }` (or `null` when signed out) — displayed as the logged-in account label in Musico's Extensions UI after browser login, `cookies.txt` import, or manual cookie entry
 
 ### `ExtSearchResult` Schema
 - **`kind`** *(required)*: `"track"` | `"playlist"` | `"album"`
@@ -517,6 +520,7 @@ node docs/extensions/tools/mock-runner.mjs path/to/ext search "Yoasobi" --kind t
 node docs/extensions/tools/mock-runner.mjs path/to/ext search-lyrics "Idol" --artist "YOASOBI" --duration 213
 node docs/extensions/tools/mock-runner.mjs path/to/ext start-qr-login
 node docs/extensions/tools/mock-runner.mjs path/to/ext poll-qr-login "<sessionId>"
+node docs/extensions/tools/mock-runner.mjs path/to/ext get-account-info --cookie "sid=..."
 ```
 
 More starter and test examples in this folder:

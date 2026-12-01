@@ -1269,4 +1269,171 @@ public sealed class ExtensionRuntimeTests
             ["www.bilibili.com"]);
         Assert.Equal("SESSDATA=abc_new; bili_jct=def456", plainParsed);
     }
+
+    [Fact]
+    public async Task AccountInfo_LifecycleRefreshAndPersistence()
+    {
+        int probeCount = 0;
+        var handler = new AsyncStubHttpHandler((req, _) =>
+        {
+            if (req.RequestUri!.AbsoluteUri == "https://acct.fixture.test/me")
+            {
+                probeCount++;
+                string cookie = req.Headers.TryGetValues("Cookie", out var vals) ? string.Join("; ", vals) : "";
+                if (cookie.Contains("valid_u1", StringComparison.Ordinal))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"signedIn":true,"name":"WinAccountUser","id":"w-1"}""", Encoding.UTF8, "application/json")
+                    });
+                }
+                if (cookie.Contains("valid_u2", StringComparison.Ordinal))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"signedIn":true,"name":"WinSecondUser","id":"w-2"}""", Encoding.UTF8, "application/json")
+                    });
+                }
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"signedIn":false}""", Encoding.UTF8, "application/json")
+                });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+
+        string acctScript = """
+            var manifest = {
+              apiVersion: 1,
+              id: 'com.musico.test.win.account',
+              name: 'Win Account Probe',
+              version: '1.0.0',
+              capabilities: ['search', 'cookie'],
+              permissions: { hosts: ['acct.fixture.test'] }
+            };
+            async function search() { return { items: [], hasMore: false }; }
+            async function getAccountInfo(ctx, req) {
+              var res = await ctx.http.request({
+                method: 'GET',
+                url: 'https://acct.fixture.test/me',
+                headers: req && req.cookie ? { Cookie: req.cookie } : {}
+              });
+              var body = JSON.parse(res.text);
+              if (!body.signedIn) return { signedIn: false };
+              return { signedIn: true, accountName: body.name, accountId: body.id };
+            }
+            module.exports = { manifest: manifest, search: search, getAccountInfo: getAccountInfo };
+            """;
+
+        string legacyScript = """
+            var manifest = {
+              apiVersion: 1,
+              id: 'com.musico.test.win.legacy_acct',
+              name: 'Win Legacy Probe',
+              version: '1.0.0',
+              capabilities: ['search', 'cookie'],
+              permissions: { hosts: ['acct.fixture.test'] }
+            };
+            async function search() { return { items: [], hasMore: false }; }
+            module.exports = { manifest: manifest, search: search };
+            """;
+
+        var store = new ExtensionStore(TestHelpers.MakeTempDir(), handler);
+        var staged = store.StageImportedPackage(ExtensionPackageLoader.LoadSingleFileScript(acctScript));
+        store.ApproveAndEnable(staged.Id);
+        var stagedLegacy = store.StageImportedPackage(ExtensionPackageLoader.LoadSingleFileScript(legacyScript));
+        store.ApproveAndEnable(stagedLegacy.Id);
+
+        Assert.Null(await store.Runtime.GetAccountInfoAsync(stagedLegacy.Manifest, legacyScript, "SESSDATA=any", host: store));
+
+        // Updating a legacy extension in-place after an initial probe clears the cached cookie marker so re-probe runs.
+        store.SetCookie(stagedLegacy.Id, "SESSDATA=valid_u1");
+        await store.RefreshMissingAccountInfosAsync();
+        Assert.Null(store.GetAccountName(stagedLegacy.Id));
+        var legacyUpgraded = store.StageImportedPackage(ExtensionPackageLoader.LoadSingleFileScript(
+            acctScript
+                .Replace("com.musico.test.win.account", stagedLegacy.Id, StringComparison.Ordinal)
+                .Replace("1.0.0", "1.1.0", StringComparison.Ordinal)));
+        store.ApproveAndEnable(legacyUpgraded.Id);
+        await store.RefreshMissingAccountInfosAsync();
+        Assert.Equal("WinAccountUser", store.GetAccountName(stagedLegacy.Id));
+        int baselineProbes = probeCount;
+
+        store.SetCookie(staged.Id, "SESSDATA=valid_u1");
+        Assert.Null(store.GetAccountName(staged.Id));
+
+        await store.RefreshMissingAccountInfosAsync();
+        Assert.Equal("WinAccountUser", store.GetAccountName(staged.Id));
+        Assert.Equal(baselineProbes + 1, probeCount);
+
+        await store.RefreshMissingAccountInfosAsync();
+        Assert.Equal(baselineProbes + 1, probeCount);
+
+        // Package update preserves cookie and AccountName.
+        var v2 = store.StageImportedPackage(ExtensionPackageLoader.LoadSingleFileScript(acctScript.Replace("1.0.0", "1.1.0")));
+        Assert.Equal("SESSDATA=valid_u1", v2.State.Cookie);
+        Assert.Equal("WinAccountUser", v2.State.AccountName);
+        store.ApproveAndEnable(v2.Id);
+
+        // Changing cookie clears AccountName; forced refresh resolves new user.
+        store.SetCookie(staged.Id, "SESSDATA=valid_u2");
+        Assert.Null(store.GetAccountName(staged.Id));
+        var refreshed = await store.RefreshAccountInfoAsync(staged.Id, force: true);
+        Assert.NotNull(refreshed);
+        Assert.True(refreshed!.SignedIn);
+        Assert.Equal("WinSecondUser", store.GetAccountName(staged.Id));
+        Assert.Equal(baselineProbes + 2, probeCount);
+
+        // Signed-out clears stale AccountName; clearing cookie clears AccountName.
+        store.SetCookie(staged.Id, "SESSDATA=expired");
+        await store.RefreshAccountInfoAsync(staged.Id, force: true);
+        Assert.Null(store.GetAccountName(staged.Id));
+
+        store.SetCookie(staged.Id, "SESSDATA=valid_u1", "PresetWinName");
+        Assert.Equal("PresetWinName", store.GetAccountName(staged.Id));
+        store.SetCookie(staged.Id, null);
+        Assert.Null(store.GetCookie(staged.Id));
+        Assert.Null(store.GetAccountName(staged.Id));
+
+        // When pollQrLogin omits accountName on confirmation, PollQrLoginAsync resolves it via getAccountInfo and propagates it.
+        string qrFallbackScript = """
+            var manifest = {
+              apiVersion: 1,
+              id: 'com.musico.test.win.qr_acct_fallback',
+              name: 'Win QR Account Fallback',
+              version: '1.0.0',
+              capabilities: ['search', 'qr_login', 'cookie'],
+              permissions: { hosts: ['acct.fixture.test'] }
+            };
+            async function search() { return { items: [], hasMore: false }; }
+            async function startQrLogin() {
+              return { sessionId: 's-qr-1', qrContent: 'https://acct.fixture.test/qr/1', pollIntervalMs: 1000 };
+            }
+            async function pollQrLogin() {
+              return { status: 'confirmed', cookie: 'SESSDATA=valid_u1' };
+            }
+            async function getAccountInfo(ctx, req) {
+              var res = await ctx.http.request({
+                method: 'GET',
+                url: 'https://acct.fixture.test/me',
+                headers: req && req.cookie ? { Cookie: req.cookie } : {}
+              });
+              var body = JSON.parse(res.text);
+              return { signedIn: !!body.signedIn, accountName: body.name, accountId: body.id };
+            }
+            module.exports = {
+              manifest: manifest,
+              search: search,
+              startQrLogin: startQrLogin,
+              pollQrLogin: pollQrLogin,
+              getAccountInfo: getAccountInfo
+            };
+            """;
+        var stagedQrFallback = store.StageImportedPackage(ExtensionPackageLoader.LoadSingleFileScript(qrFallbackScript));
+        store.ApproveAndEnable(stagedQrFallback.Id);
+        var qrPoll = await store.PollQrLoginAsync(stagedQrFallback.Id, "s-qr-1");
+        Assert.Equal(ExtQrLoginStatus.Confirmed, qrPoll.Status);
+        Assert.Equal("WinAccountUser", qrPoll.AccountName);
+        Assert.Equal("WinAccountUser", store.GetAccountName(stagedQrFallback.Id));
+    }
 }

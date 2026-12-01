@@ -953,6 +953,7 @@ public sealed class ExtensionStateRecord
     public string? SourceUrl { get; set; }
     public DateTimeOffset InstalledUtc { get; set; }
     public string? Cookie { get; set; }
+    public string? AccountName { get; set; }
     public Dictionary<string, JsonElement> Settings { get; set; } = new(StringComparer.Ordinal);
     public string? StreamQualityId { get; set; }
     public string? DownloadQualityId { get; set; }
@@ -1416,3 +1417,8 @@ public sealed record ExtQrLoginPollResult(
     string? Cookie = null,
     string? AccountName = null,
     string? Message = null);
+
+public sealed record ExtAccountInfo(
+    bool SignedIn,
+    string? AccountName = null,
+    string? AccountId = null);

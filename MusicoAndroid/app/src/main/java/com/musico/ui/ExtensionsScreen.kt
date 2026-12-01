@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
@@ -68,6 +69,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -128,12 +130,17 @@ fun ExtensionsScreen(
     val scope = rememberCoroutineScope()
 
     val extensions by extensionStore.extensions.collectAsStateWithLifecycle()
+    val refreshingAccountIds by extensionStore.refreshingAccountIds.collectAsStateWithLifecycle()
     val allLogs by extensionStore.logs.collectAsStateWithLifecycle()
     val autoUpdateEnabled by extensionStore.autoUpdateEnabled.collectAsStateWithLifecycle()
     val isCheckingUpdates by extensionStore.isCheckingUpdates.collectAsStateWithLifecycle()
     val pendingUpdates by extensionStore.pendingUpdates.collectAsStateWithLifecycle()
     val updateOutcomes by extensionStore.updateOutcomes.collectAsStateWithLifecycle()
     val lastBatchSummary by extensionStore.lastBatchUpdateSummary.collectAsStateWithLifecycle()
+
+    LaunchedEffect(extensions.map { "${it.id}|${it.manifest.version}|${it.enabled}|${it.state.cookie.orEmpty()}" }) {
+        extensionStore.refreshMissingAccountInfos()
+    }
 
     var isStaging by remember { mutableStateOf(false) }
     var stagedForReview by remember { mutableStateOf<StagedExtensionPackage?>(null) }
@@ -162,6 +169,7 @@ fun ExtensionsScreen(
             val parsed = NetscapeCookieFileParser.parseCookieHeader(text = text, allowedDomains = allowedDomains)
                 ?: throw IllegalStateException(strings.cookieFileEmptyError)
             extensionStore.updateCookie(targetExt.id, parsed)
+            scope.launch { extensionStore.refreshAccountInfo(targetExt.id, force = true) }
         }.onFailure { err ->
             cookieImportError = err.message ?: strings.cookieFileReadError
         }
@@ -376,6 +384,7 @@ fun ExtensionsScreen(
                             hasUpdateUrl = hasUpdateUrl,
                             pendingUpdate = pendingUpdate,
                             updateOutcome = outcome,
+                            isRefreshingAccount = ext.id in refreshingAccountIds,
                             strings = strings,
                             onToggleEnabled = { enabled ->
                                 extensionStore.setEnabled(ext.id, enabled)
@@ -467,12 +476,16 @@ fun ExtensionsScreen(
     if (activeSettingsExt != null) {
         ExtensionSettingsDialog(
             extension = activeSettingsExt,
+            isRefreshingAccount = activeSettingsExt.id in refreshingAccountIds,
             strings = strings,
             onUpdateSetting = { key, value ->
                 extensionStore.updateSetting(activeSettingsExt.id, key, value)
             },
             onUpdateCookie = { cookie ->
                 extensionStore.updateCookie(activeSettingsExt.id, cookie)
+            },
+            onRefreshAccount = { force ->
+                scope.launch { extensionStore.refreshAccountInfo(activeSettingsExt.id, force = force) }
             },
             onUpdateQualities = { streamQualityId, downloadQualityId ->
                 extensionStore.updateQualityPreferences(
@@ -518,6 +531,9 @@ fun ExtensionsScreen(
             config = activeWebLoginConfig,
             extensionStore = extensionStore,
             strings = strings,
+            onCookieSaved = {
+                scope.launch { extensionStore.refreshAccountInfo(activeWebLoginExt.id, force = true) }
+            },
             onDismiss = { webLoginTargetId = null },
         )
     }
@@ -585,6 +601,7 @@ private fun ExtensionItemCard(
     hasUpdateUrl: Boolean,
     pendingUpdate: PendingExtensionUpdate?,
     updateOutcome: ExtensionUpdateCheckOutcome?,
+    isRefreshingAccount: Boolean,
     strings: AppStrings,
     onToggleEnabled: (Boolean) -> Unit,
     onCheckUpdate: () -> Unit,
@@ -653,6 +670,44 @@ private fun ExtensionItemCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (manifest.supportsCookieAuth && !extension.state.cookie.isNullOrBlank()) {
+                        val accountName = extension.state.accountName?.trim()?.takeIf { it.isNotEmpty() }
+                        if (accountName != null || isRefreshingAccount) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(top = 2.dp),
+                            ) {
+                                if (accountName != null) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Person,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                    Text(
+                                        text = strings.signedInAs(accountName),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                } else {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 1.5.dp,
+                                        modifier = Modifier.size(11.dp),
+                                    )
+                                    Text(
+                                        text = strings.checkingAccount,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Switch(
@@ -1341,9 +1396,11 @@ private fun PermissionReviewDialog(
 @Composable
 private fun ExtensionSettingsDialog(
     extension: InstalledExtension,
+    isRefreshingAccount: Boolean,
     strings: AppStrings,
     onUpdateSetting: (key: String, value: JsonPrimitive) -> Unit,
     onUpdateCookie: (String?) -> Unit,
+    onRefreshAccount: (force: Boolean) -> Unit,
     onUpdateQualities: (streamQualityId: String?, downloadQualityId: String?) -> Unit,
     onOpenQrLogin: () -> Unit,
     onOpenWebLogin: () -> Unit,
@@ -1358,7 +1415,15 @@ private fun ExtensionSettingsDialog(
     val hasQrLogin = extension.manifest.supportsQrLogin
     val hasWebLogin = extension.manifest.supportsWebLogin
     val cookieValue = extension.state.cookie.orEmpty()
+    val accountName = extension.state.accountName?.trim()?.takeIf { it.isNotEmpty() }
     var showCookie by remember(extension.id) { mutableStateOf(false) }
+
+    LaunchedEffect(extension.id, cookieValue, extension.enabled) {
+        if (hasCookie && extension.enabled && cookieValue.isNotBlank() && accountName == null) {
+            delay(700L)
+            onRefreshAccount(false)
+        }
+    }
 
     val selectedStreamQualityId = extension.state.streamQualityId
         ?.takeIf { id -> qualities.any { it.id == id } }
@@ -1411,6 +1476,55 @@ private fun ExtensionSettingsDialog(
                 if (hasCookie) {
                     if (extension.manifest.settings.isNotEmpty() || hasQualities) {
                         HorizontalDivider()
+                    }
+                    if (cookieValue.isNotBlank() && (accountName != null || isRefreshingAccount || extension.enabled)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Person,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = strings.accountLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    text = when {
+                                        isRefreshingAccount && accountName == null -> strings.checkingAccount
+                                        accountName != null -> strings.signedInAs(accountName)
+                                        else -> "—"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (extension.enabled) {
+                                IconButton(
+                                    enabled = !isRefreshingAccount,
+                                    onClick = { onRefreshAccount(true) },
+                                ) {
+                                    if (isRefreshingAccount) {
+                                        CircularProgressIndicator(
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Refresh,
+                                            contentDescription = strings.refreshAccount,
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                     if (hasQrLogin) {
                         OutlinedButton(

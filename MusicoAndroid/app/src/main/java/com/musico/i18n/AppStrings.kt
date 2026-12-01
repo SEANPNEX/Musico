@@ -225,6 +225,10 @@ interface AppStrings {
     val showCookie: String
     val hideCookie: String
     val clearCookie: String
+    val accountLabel: String
+    fun signedInAs(name: String): String
+    val checkingAccount: String
+    val refreshAccount: String
     val qrLoginAction: String
     val signInWithQrCode: String
     val webLoginAction: String
@@ -976,6 +980,10 @@ object EnStrings : AppStrings {
     override val showCookie = "Show cookie"
     override val hideCookie = "Hide cookie"
     override val clearCookie = "Clear cookie"
+    override val accountLabel = "Account"
+    override fun signedInAs(name: String) = "Signed in as $name"
+    override val checkingAccount = "Checking account…"
+    override val refreshAccount = "Refresh account"
     override val qrLoginAction = "QR Login"
     override val signInWithQrCode = "Sign In with QR Code…"
     override val webLoginAction = "Browser Login"
@@ -1728,6 +1736,10 @@ object ZhHansStrings : AppStrings {
     override val showCookie = "显示 Cookie"
     override val hideCookie = "隐藏 Cookie"
     override val clearCookie = "清除 Cookie"
+    override val accountLabel = "账号"
+    override fun signedInAs(name: String) = "已登录：$name"
+    override val checkingAccount = "正在获取账号信息…"
+    override val refreshAccount = "刷新账号信息"
     override val qrLoginAction = "扫码登录"
     override val signInWithQrCode = "扫码登录…"
     override val webLoginAction = "网页登录"

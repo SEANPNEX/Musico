@@ -13,6 +13,7 @@
  *   node mock-runner.mjs <path-to-bundle-or-.musico.js> search-lyrics <title> [--artist "..."] [--album "..."] [--duration 213] [--setting k=v]
  *   node mock-runner.mjs <path-to-bundle-or-.musico.js> start-qr-login [--setting k=v]
  *   node mock-runner.mjs <path-to-bundle-or-.musico.js> poll-qr-login <sessionId> [--setting k=v]
+ *   node mock-runner.mjs <path-to-bundle-or-.musico.js> get-account-info [--cookie "..."] [--setting k=v]
  */
 
 import fs from 'node:fs';
@@ -56,6 +57,9 @@ export function validateRequiredHooks(manifest, exportsObj) {
   if (caps.has('qr_login')) {
     assert.equal(typeof exportsObj.startQrLogin, 'function', 'Extension must export startQrLogin(ctx, req)');
     assert.equal(typeof exportsObj.pollQrLogin, 'function', 'Extension must export pollQrLogin(ctx, req)');
+  }
+  if (exportsObj.getAccountInfo !== undefined) {
+    assert.equal(typeof exportsObj.getAccountInfo, 'function', 'Optional getAccountInfo export must be a function');
   }
 }
 
@@ -573,6 +577,28 @@ export async function runPollQrLogin(ext, bridge, req, timeoutMs = 15000) {
   return { status, cookie, accountName, message };
 }
 
+export async function runGetAccountInfo(ext, bridge, req, timeoutMs = 15000) {
+  if (typeof ext.exportsObj.getAccountInfo !== 'function') {
+    return null;
+  }
+  const cookie = req?.cookie != null ? String(req.cookie) : '';
+  const result = await invokeWithTimeout(() => ext.exportsObj.getAccountInfo(bridge.ctx, { cookie }), timeoutMs);
+  if (result === null || result === undefined) {
+    return { signedIn: false, accountName: null, accountId: null };
+  }
+  assert.ok(result && typeof result === 'object' && !Array.isArray(result), 'getAccountInfo() must return an object or null');
+  const rawName = typeof result.accountName === 'string' && result.accountName.trim() ? result.accountName.trim() : null;
+  const signedIn = typeof result.signedIn === 'boolean' ? result.signedIn : rawName !== null;
+  const accountName = signedIn ? rawName : null;
+  let accountId = null;
+  if (typeof result.accountId === 'string' && result.accountId.trim()) {
+    accountId = result.accountId.trim();
+  } else if (typeof result.accountId === 'number' && Number.isFinite(result.accountId)) {
+    accountId = String(result.accountId);
+  }
+  return { signedIn, accountName, accountId };
+}
+
 async function runSelfTest() {
   const kvStore = new Map();
   const capturedRequests = [];
@@ -943,7 +969,13 @@ async function runSelfTest() {
       }
       return { status: data.status, accountName: data.nickname || null };
     }
-    module.exports = { manifest: manifest, startQrLogin: startQrLogin, pollQrLogin: pollQrLogin };
+    async function getAccountInfo(ctx, req) {
+      if (!req || !req.cookie || String(req.cookie).indexOf('MUSIC_U=') < 0) {
+        return { signedIn: false };
+      }
+      return { signedIn: true, accountName: 'Tester', accountId: '99' };
+    }
+    module.exports = { manifest: manifest, startQrLogin: startQrLogin, pollQrLogin: pollQrLogin, getAccountInfo: getAccountInfo };
   `;
   const qrExports = evaluateCommonJS(qrSource);
   validateManifest(qrExports.manifest);
@@ -961,6 +993,14 @@ async function runSelfTest() {
   const qrConfirmed = await runPollQrLogin(qrExt, qrBridge, { sessionId: 'confirmed' });
   assert.equal(qrConfirmed.status, 'confirmed');
   assert.equal(qrConfirmed.cookie, 'MUSIC_U=secret_u');
+  assert.deepEqual(
+    await runGetAccountInfo(qrExt, qrBridge, { cookie: qrConfirmed.cookie }),
+    { signedIn: true, accountName: 'Tester', accountId: '99' }
+  );
+  assert.deepEqual(
+    await runGetAccountInfo(qrExt, qrBridge, { cookie: '' }),
+    { signedIn: false, accountName: null, accountId: null }
+  );
   const qrExpired = await runPollQrLogin(qrExt, qrBridge, { sessionId: 'expired' });
   assert.equal(qrExpired.status, 'expired');
 
@@ -1057,6 +1097,7 @@ async function runSelfTest() {
   const qDown = await runResolveStream(qualityExt, qualityBridge, { remoteTrackId: 'q1', forceRefresh: false, quality: 'highest', purpose: 'download' });
   assert.equal(qDown.actualQuality, 'highest');
   assert.equal(qDown.fileExtension, 'flac');
+  assert.equal(await runGetAccountInfo(qualityExt, qualityBridge, { cookie: 'SID=1' }), null);
 
   // 9. Test web_login manifest validation
   validateManifest({
@@ -1117,9 +1158,9 @@ async function main() {
     await runSelfTest();
     return;
   }
-  const hasStartQrCommand = args.length >= 2 && args[1] === 'start-qr-login';
+  const hasStartQrCommand = args.length >= 2 && (args[1] === 'start-qr-login' || args[1] === 'get-account-info');
   if (args.length < 3 && !hasStartQrCommand) {
-    console.error('Usage: node mock-runner.mjs [--self-test | <ext-path> <can-handle|fetch-collection|fetch-folder|resolve-stream|search|search-lyrics|start-qr-login|poll-qr-login> [target] [options]]');
+    console.error('Usage: node mock-runner.mjs [--self-test | <ext-path> <can-handle|fetch-collection|fetch-folder|resolve-stream|search|search-lyrics|start-qr-login|poll-qr-login|get-account-info> [target] [options]]');
     process.exit(2);
   }
 
@@ -1184,6 +1225,8 @@ async function main() {
     output = await runStartQrLogin(ext, bridge, {}, 15000);
   } else if (command === 'poll-qr-login') {
     output = await runPollQrLogin(ext, bridge, { sessionId: target }, 15000);
+  } else if (command === 'get-account-info') {
+    output = await runGetAccountInfo(ext, bridge, { cookie: cookie ?? (target || '') }, 15000);
   } else {
     throw new Error(`Unknown command: ${command}`);
   }

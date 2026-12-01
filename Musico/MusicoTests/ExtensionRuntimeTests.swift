@@ -1731,6 +1731,133 @@ final class ExtensionRuntimeTests: XCTestCase {
         )
         XCTAssertEqual(plainParsed, "SESSDATA=abc_new; bili_jct=def456")
     }
+
+    @MainActor
+    func testGetAccountInfoPersistsAcrossQRLoginUpdatesAndRefresh() async throws {
+        let scriptV1 = """
+        'use strict';
+        var manifest = {
+          apiVersion: 1,
+          id: 'com.test.accountflow',
+          name: 'Account Flow',
+          version: '1.0.0',
+          capabilities: ['search', 'qr_login', 'cookie'],
+          searchKinds: ['track'],
+          permissions: { hosts: ['acct.fixture.test'] }
+        };
+        async function startQrLogin(ctx) {
+          return { sessionId: 'sess-1', qrContent: 'https://acct.fixture.test/qr/1', pollIntervalMs: 1000 };
+        }
+        async function pollQrLogin(ctx, req) {
+          return { status: 'confirmed', cookie: 'SID=tok_qr_1', accountName: 'QRUser' };
+        }
+        async function getAccountInfo(ctx, req) {
+          var c = String((req && req.cookie) || '');
+          if (c === 'SID=tok_web_2') {
+            var res = await ctx.http.request({ method: 'GET', url: 'https://acct.fixture.test/me' });
+            var data = JSON.parse(res.text || '{}');
+            return { signedIn: true, accountName: data.name, accountId: data.id };
+          }
+          if (c === 'SID=tok_qr_1') {
+            return { signedIn: true, accountName: 'QRUser', accountId: '1' };
+          }
+          return { signedIn: false };
+        }
+        async function search() { return { items: [], nextCursor: null }; }
+        module.exports = {
+          manifest: manifest,
+          startQrLogin: startQrLogin,
+          pollQrLogin: pollQrLogin,
+          getAccountInfo: getAccountInfo,
+          search: search
+        };
+        """
+        let scriptV2 = scriptV1.replacingOccurrences(of: "'1.0.0'", with: "'1.1.0'")
+        let legacyScript = """
+        'use strict';
+        var manifest = {
+          apiVersion: 1,
+          id: 'com.test.legacyacct',
+          name: 'Legacy Plugin',
+          version: '1.0.0',
+          capabilities: ['search', 'cookie'],
+          searchKinds: ['track'],
+          permissions: { hosts: ['acct.fixture.test'] }
+        };
+        async function search() { return { items: [], nextCursor: null }; }
+        module.exports = { manifest: manifest, search: search };
+        """
+
+        let httpHits = NSLockBox(0)
+        let transport = FixtureTransport { req in
+            httpHits.withLock { $0 += 1 }
+            return HTTPResponseData(
+                statusCode: 200,
+                headers: [:],
+                data: Data("{\"name\":\"WebUser\",\"id\":\"u_2\"}".utf8),
+                finalURL: req.url!
+            )
+        }
+
+        // Legacy plugin omitting getAccountInfo returns nil without throwing
+        let legacyManifest = try await JSExtensionRuntime.extractManifest(from: legacyScript)
+        let legacyRuntime = JSExtensionRuntime(manifest: legacyManifest, scriptSource: legacyScript, transport: transport)
+        let legacyAccount = try await legacyRuntime.getAccountInfo(cookie: "SID=any")
+        XCTAssertNil(legacyAccount)
+
+        let baseDir = makeTempDir()
+        let registry = CloudProviderRegistry()
+        let store = ExtensionStore(baseDirectory: baseDir, registry: registry, transport: transport)
+
+        let installed = try await store.importPackageData(Data(scriptV1.utf8), fileName: "acct.musico.js", sourceURL: nil)
+        store.approvePermissionsAndEnable(id: installed.id)
+
+        // 1. QR confirmation saves both cookie and accountName immediately
+        let poll = try await store.pollQRLogin(extensionID: installed.id, sessionID: "sess-1")
+        XCTAssertEqual(poll.status, .confirmed)
+        XCTAssertEqual(store.extension(forID: installed.id)?.state.cookie, "SID=tok_qr_1")
+        XCTAssertEqual(store.extension(forID: installed.id)?.state.accountName, "QRUser")
+
+        // 2. Reinstalling/updating package with same cookie preserves accountName
+        let updatedPkg = try await store.importPackageData(Data(scriptV2.utf8), fileName: "acct.musico.js", sourceURL: nil)
+        store.approvePermissionsAndEnable(id: updatedPkg.id)
+        XCTAssertEqual(store.extension(forID: installed.id)?.state.accountName, "QRUser")
+
+        // 3. Updating cookie clears stale accountName; refreshMissingAccountInfos resolves it once per cookie
+        store.updateCookie(extensionID: installed.id, cookie: "SID=tok_web_2")
+        XCTAssertNil(store.extension(forID: installed.id)?.state.accountName)
+
+        await store.refreshMissingAccountInfos()
+        XCTAssertEqual(store.extension(forID: installed.id)?.state.accountName, "WebUser")
+        XCTAssertEqual(httpHits.value, 1)
+
+        // Calling refreshMissingAccountInfos again is a no-op because accountName is already resolved
+        await store.refreshMissingAccountInfos()
+        XCTAssertEqual(httpHits.value, 1)
+
+        // 4. Reloading from disk preserves accountName; clearing cookie clears accountName
+        let reloadedStore = ExtensionStore(baseDirectory: baseDir, registry: CloudProviderRegistry(), transport: transport)
+        XCTAssertEqual(reloadedStore.extension(forID: installed.id)?.state.accountName, "WebUser")
+
+        reloadedStore.updateCookie(extensionID: installed.id, cookie: nil)
+        XCTAssertNil(reloadedStore.extension(forID: installed.id)?.state.cookie)
+        XCTAssertNil(reloadedStore.extension(forID: installed.id)?.state.accountName)
+
+        // 5. Probing a legacy extension with a saved cookie and then updating it in-place clears the cached probe marker
+        let installedLegacy = try await reloadedStore.importPackageData(Data(legacyScript.utf8), fileName: "legacy.musico.js", sourceURL: nil)
+        reloadedStore.approvePermissionsAndEnable(id: installedLegacy.id)
+        reloadedStore.updateCookie(extensionID: installedLegacy.id, cookie: "SID=tok_web_2")
+        await reloadedStore.refreshMissingAccountInfos()
+        XCTAssertNil(reloadedStore.extension(forID: installedLegacy.id)?.state.accountName)
+
+        let upgradedLegacyScript = scriptV1
+            .replacingOccurrences(of: "com.test.accountflow", with: installedLegacy.id)
+            .replacingOccurrences(of: "'1.0.0'", with: "'1.1.0'")
+        _ = try await reloadedStore.importPackageData(Data(upgradedLegacyScript.utf8), fileName: "legacy.musico.js", sourceURL: nil)
+        reloadedStore.approvePermissionsAndEnable(id: installedLegacy.id)
+        await reloadedStore.refreshMissingAccountInfos()
+        XCTAssertEqual(reloadedStore.extension(forID: installedLegacy.id)?.state.accountName, "WebUser")
+    }
 }
 
 private final class NSLockBox<Value>: @unchecked Sendable {

@@ -73,6 +73,12 @@ struct ExtensionQRLoginPollResult: Equatable, Sendable {
     var message: String?
 }
 
+struct ExtensionAccountInfo: Equatable, Sendable {
+    var signedIn: Bool
+    var accountName: String?
+    var accountId: String?
+}
+
 /// Entity types an extension declares support for in `manifest.searchKinds`.
 enum ExtensionSearchKind: String, Codable, Hashable, CaseIterable, Sendable, Identifiable {
     case track
@@ -1010,11 +1016,12 @@ struct ExtensionState: Codable, Equatable, Sendable {
     var updatedAt: Date = Date()
     var sourceURL: String? = nil
     var cookie: String? = nil
+    var accountName: String? = nil
     var streamQualityID: String? = nil
     var downloadQualityID: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case isEnabled, permissionApproved, settings, installedAt, updatedAt, sourceURL, cookie, streamQualityID, downloadQualityID
+        case isEnabled, permissionApproved, settings, installedAt, updatedAt, sourceURL, cookie, accountName, streamQualityID, downloadQualityID
     }
 
     init(
@@ -1025,6 +1032,7 @@ struct ExtensionState: Codable, Equatable, Sendable {
         updatedAt: Date = Date(),
         sourceURL: String? = nil,
         cookie: String? = nil,
+        accountName: String? = nil,
         streamQualityID: String? = nil,
         downloadQualityID: String? = nil
     ) {
@@ -1035,6 +1043,7 @@ struct ExtensionState: Codable, Equatable, Sendable {
         self.updatedAt = updatedAt
         self.sourceURL = sourceURL
         self.cookie = cookie
+        self.accountName = accountName
         self.streamQualityID = streamQualityID
         self.downloadQualityID = downloadQualityID
     }
@@ -1048,6 +1057,7 @@ struct ExtensionState: Codable, Equatable, Sendable {
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
         self.sourceURL = try c.decodeIfPresent(String.self, forKey: .sourceURL)
         self.cookie = try c.decodeIfPresent(String.self, forKey: .cookie)
+        self.accountName = try c.decodeIfPresent(String.self, forKey: .accountName)
         self.streamQualityID = try c.decodeIfPresent(String.self, forKey: .streamQualityID)
         self.downloadQualityID = try c.decodeIfPresent(String.self, forKey: .downloadQualityID)
     }

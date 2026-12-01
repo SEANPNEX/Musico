@@ -241,6 +241,7 @@ final class ExtensionStore {
     private(set) var isCheckingForUpdates: Bool = false
     private(set) var pendingUpdates: [String: PendingExtensionUpdate] = [:]
     private(set) var updateStatusByID: [String: ExtensionUpdateStatus] = [:]
+    private(set) var refreshingAccountIDs: Set<String> = []
 
     @ObservationIgnored private nonisolated(unsafe) var storedExtensions: [InstalledExtension]
     @ObservationIgnored private nonisolated(unsafe) var storedAutoUpdateEnabled: Bool
@@ -253,10 +254,12 @@ final class ExtensionStore {
     @ObservationIgnored private let shortTimeoutMs: Int
     @ObservationIgnored private let longTimeoutMs: Int
     @ObservationIgnored private let lookupLock = NSLock()
+    @ObservationIgnored private var probedAccountCookieByID: [String: String] = [:]
     @ObservationIgnored private nonisolated(unsafe) var installedNamesByProviderID: [String: String] = [:]
     @ObservationIgnored private nonisolated(unsafe) var lyricsRuntimesByID: [String: (badgeLabel: String, supportsCookieAuth: Bool, runtime: JSExtensionRuntime)] = [:]
     @ObservationIgnored private nonisolated(unsafe) var searchRuntimesByID: [String: (manifest: ExtensionManifest, runtime: JSExtensionRuntime)] = [:]
     @ObservationIgnored private nonisolated(unsafe) var qrLoginRuntimesByID: [String: (manifest: ExtensionManifest, runtime: JSExtensionRuntime)] = [:]
+    @ObservationIgnored private nonisolated(unsafe) var cookieAuthRuntimesByID: [String: (manifest: ExtensionManifest, runtime: JSExtensionRuntime)] = [:]
 
     nonisolated init(
         baseDirectory: URL = ExtensionStore.defaultBaseDirectory,
@@ -300,6 +303,7 @@ final class ExtensionStore {
         self.lyricsRuntimesByID = synced.lyrics
         self.searchRuntimesByID = synced.search
         self.qrLoginRuntimesByID = synced.qrLogin
+        self.cookieAuthRuntimesByID = synced.cookieAuth
 
         self.hostStorage.onLogsChanged = { [weak self] extID in
             Task { @MainActor [weak self] in
@@ -641,6 +645,7 @@ final class ExtensionStore {
         let existingState = extensions.first { $0.id == manifest.id }?.state
         let mergedSettings = filterCompatibleSettings(existingState?.settings ?? [:], manifest: manifest)
         let preservedCookie = manifest.supportsCookieAuth ? existingState?.cookie : nil
+        let preservedAccountName = (preservedCookie != nil) ? existingState?.accountName : nil
         let validQualityIDs = Set(manifest.effectiveQualities.map(\.id))
         let preservedStreamQuality = existingState?.streamQualityID.flatMap { validQualityIDs.contains($0) ? $0 : nil }
         let preservedDownloadQuality = existingState?.downloadQualityID.flatMap { validQualityIDs.contains($0) ? $0 : nil }
@@ -652,6 +657,7 @@ final class ExtensionStore {
             updatedAt: now,
             sourceURL: sourceURL ?? existingState?.sourceURL,
             cookie: preservedCookie,
+            accountName: preservedAccountName,
             streamQualityID: preservedStreamQuality,
             downloadQualityID: preservedDownloadQuality
         )
@@ -688,6 +694,7 @@ final class ExtensionStore {
             extensions.append(installed)
             extensions.sort { $0.manifest.name.localizedStandardCompare($1.manifest.name) == .orderedAscending }
         }
+        probedAccountCookieByID.removeValue(forKey: installed.id)
         syncAll()
         return installed
     }
@@ -915,14 +922,118 @@ final class ExtensionStore {
         saveState(for: extensions[idx])
     }
 
-    func updateCookie(extensionID: String, cookie: String?) {
+    func updateCookie(extensionID: String, cookie: String?, accountName: String? = nil) {
         guard let idx = extensions.firstIndex(where: { $0.id == extensionID }) else { return }
         let trimmed = cookie?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
+        let trimmedAccount = accountName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedAccount = (trimmedAccount?.isEmpty == false) ? trimmedAccount : nil
+
+        if let normalized {
+            if let normalizedAccount {
+                extensions[idx].state.accountName = normalizedAccount
+                probedAccountCookieByID[extensionID] = normalized
+            } else if extensions[idx].state.cookie != normalized {
+                extensions[idx].state.accountName = nil
+                probedAccountCookieByID.removeValue(forKey: extensionID)
+            }
+        } else {
+            extensions[idx].state.accountName = nil
+            probedAccountCookieByID.removeValue(forKey: extensionID)
+        }
+
         extensions[idx].state.cookie = normalized
         extensions[idx].state.updatedAt = Date()
         hostStorage.setCookie(normalized, for: extensionID)
         saveState(for: extensions[idx])
+    }
+
+    private func applyAccountName(_ accountName: String?, expectedCookie: String, for extensionID: String) {
+        guard let idx = extensions.firstIndex(where: { $0.id == extensionID }) else { return }
+        let currentCookie = extensions[idx].state.cookie?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard currentCookie == expectedCookie else { return }
+        let cleanName = accountName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (cleanName?.isEmpty == false) ? cleanName : nil
+        guard extensions[idx].state.accountName != normalized else { return }
+        extensions[idx].state.accountName = normalized
+        extensions[idx].state.updatedAt = Date()
+        saveState(for: extensions[idx])
+    }
+
+    func refreshAccountInfo(extensionID: String, force: Bool = false) async -> ExtensionAccountInfo? {
+        guard let ext = extensions.first(where: { $0.id == extensionID }),
+              ext.isActive,
+              ext.manifest.supportsCookieAuth,
+              let cleanCookie = ext.state.cookie?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !cleanCookie.isEmpty else {
+            return nil
+        }
+
+        if !force {
+            if let existingName = ext.state.accountName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !existingName.isEmpty {
+                return ExtensionAccountInfo(signedIn: true, accountName: existingName, accountId: nil)
+            }
+            if probedAccountCookieByID[extensionID] == cleanCookie {
+                return nil
+            }
+        }
+
+        guard !refreshingAccountIDs.contains(extensionID) else {
+            return nil
+        }
+
+        let entry: (manifest: ExtensionManifest, runtime: JSExtensionRuntime)? = lookupLock.withLock {
+            cookieAuthRuntimesByID[extensionID]
+        }
+        guard let entry else { return nil }
+
+        probedAccountCookieByID[extensionID] = cleanCookie
+        refreshingAccountIDs.insert(extensionID)
+        defer {
+            refreshingAccountIDs.remove(extensionID)
+        }
+
+        do {
+            guard let info = try await entry.runtime.getAccountInfo(cookie: cleanCookie) else {
+                return nil
+            }
+            applyAccountName(info.signedIn ? info.accountName : nil, expectedCookie: cleanCookie, for: extensionID)
+            return info
+        } catch is CancellationError {
+            return nil
+        } catch {
+            return nil
+        }
+    }
+
+    func scheduleAccountInfoRefresh(extensionID: String, force: Bool = false) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.refreshAccountInfo(extensionID: extensionID, force: force)
+        }
+    }
+
+    func refreshMissingAccountInfos() async {
+        let targets = extensions.compactMap { ext -> String? in
+            guard ext.isActive,
+                  ext.manifest.supportsCookieAuth,
+                  let cookie = ext.state.cookie?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !cookie.isEmpty else {
+                return nil
+            }
+            if let account = ext.state.accountName?.trimmingCharacters(in: .whitespacesAndNewlines), !account.isEmpty {
+                return nil
+            }
+            if probedAccountCookieByID[ext.id] == cookie {
+                return nil
+            }
+            return ext.id
+        }
+        for id in targets {
+            if Task.isCancelled { break }
+            _ = await refreshAccountInfo(extensionID: id, force: false)
+        }
     }
 
     func clearLogs(for extensionID: String) {
@@ -938,6 +1049,8 @@ final class ExtensionStore {
         extensions.remove(at: idx)
         pendingUpdates.removeValue(forKey: id)
         updateStatusByID.removeValue(forKey: id)
+        probedAccountCookieByID.removeValue(forKey: id)
+        refreshingAccountIDs.remove(id)
         hostStorage.removeExtension(id: id)
         try? FileManager.default.removeItem(at: extDir)
         syncAll()
@@ -1048,7 +1161,10 @@ final class ExtensionStore {
         let result = try await entry.runtime.pollQRLogin(sessionID: sessionID)
         if result.status == .confirmed, let cookie = result.cookie {
             await MainActor.run {
-                self.updateCookie(extensionID: extensionID, cookie: cookie)
+                self.updateCookie(extensionID: extensionID, cookie: cookie, accountName: result.accountName)
+            }
+            if result.accountName == nil {
+                _ = await self.refreshAccountInfo(extensionID: extensionID, force: true)
             }
         }
         return result
@@ -1116,6 +1232,7 @@ final class ExtensionStore {
             lyricsRuntimesByID = synced.lyrics
             searchRuntimesByID = synced.search
             qrLoginRuntimesByID = synced.qrLogin
+            cookieAuthRuntimesByID = synced.cookieAuth
         }
     }
 
@@ -1139,12 +1256,14 @@ final class ExtensionStore {
     ) -> (
         lyrics: [String: (badgeLabel: String, supportsCookieAuth: Bool, runtime: JSExtensionRuntime)],
         search: [String: (manifest: ExtensionManifest, runtime: JSExtensionRuntime)],
-        qrLogin: [String: (manifest: ExtensionManifest, runtime: JSExtensionRuntime)]
+        qrLogin: [String: (manifest: ExtensionManifest, runtime: JSExtensionRuntime)],
+        cookieAuth: [String: (manifest: ExtensionManifest, runtime: JSExtensionRuntime)]
     ) {
         var providers: [any CloudSourceProvider] = []
         var lyricsRuntimes: [String: (badgeLabel: String, supportsCookieAuth: Bool, runtime: JSExtensionRuntime)] = [:]
         var searchRuntimes: [String: (manifest: ExtensionManifest, runtime: JSExtensionRuntime)] = [:]
         var qrLoginRuntimes: [String: (manifest: ExtensionManifest, runtime: JSExtensionRuntime)] = [:]
+        var cookieAuthRuntimes: [String: (manifest: ExtensionManifest, runtime: JSExtensionRuntime)] = [:]
         for ext in extensions where ext.isActive {
             let scriptURL = ext.directoryURL.appendingPathComponent(ext.manifest.effectiveEntry)
             let fallbackURL = ext.directoryURL.appendingPathComponent("index.js")
@@ -1186,9 +1305,12 @@ final class ExtensionStore {
             if ext.manifest.capabilities.contains(.qrLogin) {
                 qrLoginRuntimes[ext.manifest.id] = (manifest: ext.manifest, runtime: runtime)
             }
+            if ext.manifest.supportsCookieAuth {
+                cookieAuthRuntimes[ext.manifest.id] = (manifest: ext.manifest, runtime: runtime)
+            }
         }
         registry.replaceExtensions(providers)
-        return (lyricsRuntimes, searchRuntimes, qrLoginRuntimes)
+        return (lyricsRuntimes, searchRuntimes, qrLoginRuntimes, cookieAuthRuntimes)
     }
 
     private nonisolated static func loadAllFromDisk(

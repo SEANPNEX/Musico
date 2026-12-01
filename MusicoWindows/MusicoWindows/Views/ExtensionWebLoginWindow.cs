@@ -30,6 +30,8 @@ public sealed class ExtensionWebLoginWindow : Window
     private string? _capturedCookieHeader;
     private bool _didAutoComplete;
 
+    public bool CookieSaved { get; private set; }
+
     public ExtensionWebLoginWindow(
         InstalledExtension extension,
         ExtensionWebLoginConfig config,
@@ -216,7 +218,15 @@ public sealed class ExtensionWebLoginWindow : Window
     {
         if (string.IsNullOrWhiteSpace(_capturedCookieHeader)) return;
         _store.SetCookie(_extension.Id, _capturedCookieHeader);
-        Close();
+        CookieSaved = true;
+        try
+        {
+            DialogResult = true;
+        }
+        catch (InvalidOperationException)
+        {
+            Close();
+        }
     }
 
     private void CleanupTempUserData()

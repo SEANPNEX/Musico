@@ -66,6 +66,7 @@ fun ExtensionWebLoginDialog(
     config: ExtensionWebLoginConfig,
     extensionStore: ExtensionStore,
     strings: AppStrings,
+    onCookieSaved: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     var currentHost by remember { mutableStateOf("") }
@@ -80,6 +81,7 @@ fun ExtensionWebLoginDialog(
         val clean = headerOverride?.trim().orEmpty()
         if (clean.isEmpty()) return
         extensionStore.updateCookie(extension.id, clean)
+        onCookieSaved()
         onDismiss()
     }
 

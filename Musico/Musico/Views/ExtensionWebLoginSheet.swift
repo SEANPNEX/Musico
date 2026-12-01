@@ -48,7 +48,7 @@ struct ExtensionWebLoginSheet: View {
                         capturedCookieHeader = header
                         statusError = errorText
 
-                        if hasReq && !didAutoComplete && !isLoginChallengeHost(host) {
+                        if !loading && hasReq && !didAutoComplete && !isLoginChallengeHost(host) {
                             didAutoComplete = true
                             saveAndDismiss()
                         }
@@ -125,6 +125,7 @@ struct ExtensionWebLoginSheet: View {
     private func saveAndDismiss() {
         guard let header = capturedCookieHeader, !header.isEmpty else { return }
         extensionStore.updateCookie(extensionID: extensionItem.id, cookie: header)
+        extensionStore.scheduleAccountInfoRefresh(extensionID: extensionItem.id, force: true)
         dismiss()
     }
 }

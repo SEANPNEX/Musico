@@ -131,6 +131,13 @@ class QuickJsExtensionRuntime(
     )
 
     @Serializable
+    private data class RawExtAccountInfo(
+        val signedIn: Boolean? = null,
+        val accountName: String? = null,
+        val accountId: JsonElement? = null,
+    )
+
+    @Serializable
     private data class RawExtSearchResult(
         val kind: String? = null,
         val remoteTrackId: JsonElement? = null,
@@ -690,6 +697,59 @@ class QuickJsExtensionRuntime(
         )
     }
 
+    suspend fun getAccountInfo(
+        extension: InstalledExtension,
+        cookie: String,
+    ): ExtAccountInfo? {
+        val cleanCookie = cookie.trim()
+        if (cleanCookie.isEmpty()) return null
+        val reqJson = json.encodeToString(
+            buildJsonObject {
+                put("cookie", cleanCookie)
+            }
+        )
+        val raw = invokeHook(
+            extension = extension,
+            hookName = "getAccountInfo",
+            requestJson = reqJson,
+            isAsync = true,
+            timeoutMs = shortTimeoutMs,
+            allowMissing = true,
+        )
+        val envelope = runCatching { json.decodeFromString<HookEnvelope>(raw) }.getOrElse { err ->
+            throw CloudSourceException(
+                CloudErrorCode.EXTENSION_RUNTIME_ERROR,
+                "Malformed extension return payload: ${err.message}",
+                err,
+            )
+        }
+        if (!envelope.ok) {
+            val code = CloudErrorCode.fromCodeString(envelope.code) ?: CloudErrorCode.EXTENSION_RUNTIME_ERROR
+            throw CloudSourceException(code, envelope.message ?: "Extension hook failed ($code)")
+        }
+        val payload = envelope.result
+        if (payload == null || payload is JsonNull) {
+            return null
+        }
+        val spec = runCatching {
+            json.decodeFromJsonElement(kotlinx.serialization.serializer<RawExtAccountInfo>(), payload)
+        }.getOrElse { err ->
+            throw CloudSourceException(
+                CloudErrorCode.EXTENSION_RUNTIME_ERROR,
+                "Invalid extension account info schema: ${err.message}",
+                err,
+            )
+        }
+        val accountName = spec.accountName?.trim()?.takeIf { it.isNotEmpty() }
+        val signedIn = spec.signedIn ?: (accountName != null)
+        val accountId = lossyScalarString(spec.accountId)
+        return ExtAccountInfo(
+            signedIn = signedIn,
+            accountName = if (signedIn) accountName else null,
+            accountId = accountId,
+        )
+    }
+
     private fun lossyScalarString(element: JsonElement?): String? {
         val prim = element as? JsonPrimitive ?: return null
         if (prim is JsonNull) return null
@@ -706,6 +766,7 @@ class QuickJsExtensionRuntime(
         requestJson: String,
         isAsync: Boolean,
         timeoutMs: Long,
+        allowMissing: Boolean = false,
     ): String {
         val envJson = json.encodeToString(
             buildJsonObject {
@@ -787,6 +848,10 @@ class QuickJsExtensionRuntime(
                     var hookName = $hookNameLiteral;
                     var hook = module.exports && module.exports[hookName];
                     if (typeof hook !== 'function') {
+                      if ($allowMissing) {
+                        __musicoComplete(JSON.stringify({ ok: true, result: null }));
+                        return;
+                      }
                       var missing = new Error('Missing extension hook: ' + hookName);
                       missing.code = 'EXTENSION_RUNTIME_ERROR';
                       throw missing;
@@ -831,6 +896,9 @@ class QuickJsExtensionRuntime(
                     var hookName = $hookNameLiteral;
                     var hook = module.exports && module.exports[hookName];
                     if (typeof hook !== 'function') {
+                      if ($allowMissing) {
+                        return JSON.stringify({ ok: true, result: null });
+                      }
                       var missing = new Error('Missing extension hook: ' + hookName);
                       missing.code = 'EXTENSION_RUNTIME_ERROR';
                       throw missing;

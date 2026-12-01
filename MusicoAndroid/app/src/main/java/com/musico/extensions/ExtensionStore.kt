@@ -62,14 +62,19 @@ class ExtensionStore(
     }
 
     private val storeLock = Any()
+    private val accountProbeLock = Any()
     private val updateMutex = Mutex()
     private val updatePrefsFile = File(extensionsDir, UPDATE_PREFS_FILE)
     private var updatePrefs: ExtensionUpdatePrefs = ExtensionUpdatePrefs()
     private val kvMap = ConcurrentHashMap<String, MutableMap<String, ExtensionKvEntry>>()
     private val logsMap = ConcurrentHashMap<String, ArrayDeque<ExtensionLogEntry>>()
+    private val probedAccountCookieById = HashMap<String, String>()
 
     private val _extensions = MutableStateFlow<List<InstalledExtension>>(emptyList())
     val extensions: StateFlow<List<InstalledExtension>> = _extensions.asStateFlow()
+
+    private val _refreshingAccountIds = MutableStateFlow<Set<String>>(emptySet())
+    val refreshingAccountIds: StateFlow<Set<String>> = _refreshingAccountIds.asStateFlow()
 
     private val _logs = MutableStateFlow<Map<String, List<ExtensionLogEntry>>>(emptyMap())
     val logs: StateFlow<Map<String, List<ExtensionLogEntry>>> = _logs.asStateFlow()
@@ -256,7 +261,10 @@ class ExtensionStore(
         )
         val result = runtime.pollQrLogin(ext, sessionId)
         if (result.status == ExtQrLoginStatus.CONFIRMED && !result.cookie.isNullOrBlank()) {
-            updateCookie(extensionId, result.cookie)
+            updateCookie(extensionId, result.cookie, accountName = result.accountName)
+            if (result.accountName.isNullOrBlank()) {
+                refreshAccountInfo(extensionId, force = true)
+            }
         }
         return result
     }
@@ -524,6 +532,11 @@ class ExtensionStore(
             } else {
                 null
             }
+            val preservedAccountName = if (preservedCookie != null) {
+                existing?.state?.accountName?.trim()?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
             val validQualityIds = manifest.qualities.mapTo(HashSet()) { it.id }
             val preservedStreamQuality = existing?.state?.streamQualityId
                 ?.trim()
@@ -555,6 +568,7 @@ class ExtensionStore(
                 hasIcon = hasIcon,
                 settings = preservedSettings,
                 cookie = preservedCookie,
+                accountName = preservedAccountName,
                 streamQualityId = preservedStreamQuality,
                 downloadQualityId = preservedDownloadQuality,
             )
@@ -577,6 +591,9 @@ class ExtensionStore(
             installed
         }
 
+        synchronized(accountProbeLock) {
+            probedAccountCookieById.remove(manifest.id)
+        }
         syncProviderRegistry()
         onAvailabilityChanged?.invoke()
         return result
@@ -758,23 +775,130 @@ class ExtensionStore(
         }
     }
 
-    fun updateCookie(extensionId: String, cookie: String?) {
+    fun updateCookie(extensionId: String, cookie: String?, accountName: String? = null) {
         val normalized = cookie?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedAccountName = if (normalized != null) {
+            accountName?.trim()?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        var changed = false
         synchronized(storeLock) {
             val cur = _extensions.value
             val idx = cur.indexOfFirst { it.id == extensionId }
             if (idx < 0) return
             val existing = cur[idx]
             if (!existing.manifest.supportsCookieAuth) return
-            if (existing.state.cookie == normalized) return
-            val nextState = existing.state.copy(cookie = normalized, updatedAtMs = clockMs())
+            val cookieChanged = existing.state.cookie != normalized
+            val accountChanged = when {
+                normalized == null -> existing.state.accountName != null
+                cookieChanged -> existing.state.accountName != normalizedAccountName
+                normalizedAccountName != null -> existing.state.accountName != normalizedAccountName
+                else -> false
+            }
+            if (!cookieChanged && !accountChanged) return
+
+            val nextAccountName = when {
+                normalized == null -> null
+                cookieChanged -> normalizedAccountName
+                normalizedAccountName != null -> normalizedAccountName
+                else -> existing.state.accountName
+            }
+            val nextState = existing.state.copy(
+                cookie = normalized,
+                accountName = nextAccountName,
+                updatedAtMs = clockMs(),
+            )
+            Persistence.save(nextState, File(File(extensionsDir, extensionId), STATE_FILE))
+            val updated = existing.copy(state = nextState)
+            val list = cur.toMutableList()
+            list[idx] = updated
+            _extensions.value = list
+            changed = cookieChanged
+        }
+        synchronized(accountProbeLock) {
+            when {
+                normalized == null -> probedAccountCookieById.remove(extensionId)
+                normalizedAccountName != null -> probedAccountCookieById[extensionId] = normalized
+                else -> probedAccountCookieById.remove(extensionId)
+            }
+        }
+        if (changed) {
+            syncProviderRegistry()
+        }
+    }
+
+    private fun applyAccountName(extensionId: String, expectedCookie: String, accountName: String?) {
+        val normalizedAccountName = accountName?.trim()?.takeIf { it.isNotEmpty() }
+        synchronized(storeLock) {
+            val cur = _extensions.value
+            val idx = cur.indexOfFirst { it.id == extensionId }
+            if (idx < 0) return
+            val existing = cur[idx]
+            if (!existing.manifest.supportsCookieAuth) return
+            if (existing.state.cookie?.trim() != expectedCookie) return
+            if (existing.state.accountName == normalizedAccountName) return
+            val nextState = existing.state.copy(
+                accountName = normalizedAccountName,
+                updatedAtMs = clockMs(),
+            )
             Persistence.save(nextState, File(File(extensionsDir, extensionId), STATE_FILE))
             val updated = existing.copy(state = nextState)
             val list = cur.toMutableList()
             list[idx] = updated
             _extensions.value = list
         }
-        syncProviderRegistry()
+    }
+
+    suspend fun refreshAccountInfo(extensionId: String, force: Boolean = false): ExtAccountInfo? {
+        val ext = findById(extensionId) ?: return null
+        if (!ext.enabled || !ext.manifest.supportsCookieAuth) return null
+        val cookie = ext.state.cookie?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+
+        val shouldRun = synchronized(accountProbeLock) {
+            if (!force && (!ext.state.accountName.isNullOrBlank() || probedAccountCookieById[extensionId] == cookie)) {
+                false
+            } else if (extensionId in _refreshingAccountIds.value) {
+                false
+            } else {
+                probedAccountCookieById[extensionId] = cookie
+                _refreshingAccountIds.value = _refreshingAccountIds.value + extensionId
+                true
+            }
+        }
+        if (!shouldRun) return null
+
+        return try {
+            val info = runtime.getAccountInfo(ext, cookie)
+            if (info != null) {
+                if (info.signedIn && !info.accountName.isNullOrBlank()) {
+                    applyAccountName(extensionId, cookie, info.accountName)
+                } else if (!info.signedIn) {
+                    applyAccountName(extensionId, cookie, null)
+                }
+            }
+            info
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        } finally {
+            synchronized(accountProbeLock) {
+                _refreshingAccountIds.value = _refreshingAccountIds.value - extensionId
+            }
+        }
+    }
+
+    suspend fun refreshMissingAccountInfos() {
+        val candidates = _extensions.value.filter {
+            it.enabled &&
+                it.manifest.supportsCookieAuth &&
+                !it.state.cookie.isNullOrBlank() &&
+                it.state.accountName.isNullOrBlank()
+        }
+        for (ext in candidates) {
+            refreshAccountInfo(ext.id, force = false)
+        }
     }
 
     fun updateSetting(extensionId: String, key: String, value: JsonPrimitive) {
@@ -858,6 +982,10 @@ class ExtensionStore(
             _pendingUpdates.value = _pendingUpdates.value - extensionId
             _updateOutcomes.value = _updateOutcomes.value - extensionId
             runCatching { File(extensionsDir, extensionId).deleteRecursively() }
+        }
+        synchronized(accountProbeLock) {
+            probedAccountCookieById.remove(extensionId)
+            _refreshingAccountIds.value = _refreshingAccountIds.value - extensionId
         }
         if (removed) {
             syncProviderRegistry()

@@ -192,6 +192,12 @@ private struct JSQRLoginPollSpec: Codable {
     var message: String?
 }
 
+private struct JSAccountInfoSpec: Codable {
+    var signedIn: Bool?
+    var accountName: String?
+    var accountId: JSLossyString?
+}
+
 protocol ExtensionRuntimeHostDelegate: AnyObject, Sendable {
     func kvGet(extensionID: String, key: String) -> String?
     func kvSet(extensionID: String, key: String, value: String, ttlSeconds: Double?)
@@ -765,6 +771,30 @@ final class JSExtensionRuntime: @unchecked Sendable {
         )
     }
 
+    func getAccountInfo(cookie: String) async throws -> ExtensionAccountInfo? {
+        guard let cleanCookie = Self.trimmedNonEmpty(cookie) else {
+            return nil
+        }
+        let json = try await invokeAsyncHook(
+            name: "getAccountInfo",
+            requestObject: ["cookie": cleanCookie],
+            timeoutMs: shortTimeoutMs,
+            allowMissing: true
+        )
+        let trimmed = json.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "null" {
+            return nil
+        }
+        let spec = try JSONDecoder().decode(JSAccountInfoSpec.self, from: Data(trimmed.utf8))
+        let name = Self.trimmedNonEmpty(spec.accountName)
+        let signedIn = spec.signedIn ?? (name != nil)
+        return ExtensionAccountInfo(
+            signedIn: signedIn,
+            accountName: signedIn ? name : nil,
+            accountId: Self.trimmedNonEmpty(spec.accountId?.value)
+        )
+    }
+
     private static func trimmedNonEmpty(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
@@ -777,7 +807,8 @@ final class JSExtensionRuntime: @unchecked Sendable {
     private func invokeAsyncHook(
         name: String,
         requestObject: [String: Any],
-        timeoutMs: Int
+        timeoutMs: Int,
+        allowMissing: Bool = false
     ) async throws -> String {
         let reqData = try JSONSerialization.data(withJSONObject: requestObject)
         let reqJSON = String(data: reqData, encoding: .utf8) ?? "{}"
@@ -796,6 +827,7 @@ final class JSExtensionRuntime: @unchecked Sendable {
                     hookName: name,
                     requestJSON: reqJSON,
                     timeoutMs: timeoutMs,
+                    allowMissing: allowMissing,
                     continuation: continuation
                 )
             }
@@ -1108,6 +1140,7 @@ private final class AsyncInvocationSession: @unchecked Sendable {
         hookName: String,
         requestJSON: String,
         timeoutMs: Int,
+        allowMissing: Bool = false,
         continuation: CheckedContinuation<String, Error>
     ) {
         lock.withLock {
@@ -1129,7 +1162,7 @@ private final class AsyncInvocationSession: @unchecked Sendable {
         )
 
         queue.async { [weak self] in
-            self?.bootAndInvoke(hookName: hookName, requestJSON: requestJSON)
+            self?.bootAndInvoke(hookName: hookName, requestJSON: requestJSON, allowMissing: allowMissing)
         }
     }
 
@@ -1174,7 +1207,7 @@ private final class AsyncInvocationSession: @unchecked Sendable {
         virtualMachine = nil
     }
 
-    private func bootAndInvoke(hookName: String, requestJSON: String) {
+    private func bootAndInvoke(hookName: String, requestJSON: String, allowMissing: Bool) {
         guard !isSessionFinished() else { return }
 
         let vm = JSVirtualMachine()!
@@ -1238,7 +1271,7 @@ private final class AsyncInvocationSession: @unchecked Sendable {
             )))
             return
         }
-        _ = invoker.call(withArguments: [hookName, requestJSON])
+        _ = invoker.call(withArguments: [hookName, requestJSON, allowMissing])
         if let exc = uncaughtError {
             failFromJSException(exc)
         }
@@ -1643,10 +1676,14 @@ private final class AsyncInvocationSession: @unchecked Sendable {
           error: function() { __musicoCtx.log.error(Array.prototype.slice.call(arguments).map(String).join(' ')); }
         };
 
-        globalThis.__musicoInvokeHook = function(hookName, reqJson) {
+        globalThis.__musicoInvokeHook = function(hookName, reqJson, allowMissing) {
           try {
             var fn = __musicoExports[hookName];
             if (typeof fn !== 'function') {
+              if (allowMissing) {
+                __nativeComplete(true, 'null');
+                return;
+              }
               var missingErr = new Error('Missing hook: ' + hookName);
               missingErr.code = 'EXTENSION_RUNTIME_ERROR';
               __nativeComplete(false, JSON.stringify({ code: missingErr.code, message: missingErr.message }));

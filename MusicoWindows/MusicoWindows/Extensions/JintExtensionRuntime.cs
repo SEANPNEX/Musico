@@ -157,10 +157,13 @@ public sealed class JintExtensionRuntime
   var module = { exports: {} };
   __scriptLoader(module.exports, module, console);
   return {
-    invoke: function(hookName, reqJson, includeCtx) {
+    invoke: function(hookName, reqJson, includeCtx, allowMissing) {
       var exportsObj = module.exports;
       var fn = exportsObj && exportsObj[hookName];
       if (typeof fn !== 'function') {
+        if (allowMissing) {
+          return null;
+        }
         var missingErr = new Error('Extension does not export hook "' + hookName + '"');
         missingErr.code = 'EXTENSION_RUNTIME_ERROR';
         throw missingErr;
@@ -725,6 +728,42 @@ public sealed class JintExtensionRuntime
         return new ExtQrLoginPollResult(status, cookie, accountName, message);
     }
 
+    public async Task<ExtAccountInfo?> GetAccountInfoAsync(
+        ExtensionManifest manifest,
+        string scriptSource,
+        string? cookie,
+        string? proxyUrl = null,
+        IExtensionHostServices? host = null,
+        CancellationToken ct = default)
+    {
+        JsonElement payload = await InvokeHookAsync<JsonElement>(
+            manifest: manifest,
+            scriptSource: scriptSource,
+            hookName: "getAccountInfo",
+            requestPayload: new
+            {
+                cookie = string.IsNullOrWhiteSpace(cookie) ? null : cookie.Trim()
+            },
+            includeCtx: true,
+            timeout: _shortHookTimeout,
+            proxyUrl: proxyUrl,
+            host: host,
+            ct: ct,
+            allowNullResult: true,
+            allowMissingHook: true).ConfigureAwait(false);
+
+        if (payload.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        bool signedIn = payload.TryGetProperty("signedIn", out JsonElement signedEl)
+            && signedEl.ValueKind == JsonValueKind.True;
+        string? accountName = ReadPropertyTrimmedString(payload, "accountName");
+        string? accountId = ReadPropertyScalarString(payload, "accountId");
+        return new ExtAccountInfo(signedIn, accountName, accountId);
+    }
+
     private static string? ReadPropertyTrimmedString(JsonElement obj, string propertyName)
     {
         if (!obj.TryGetProperty(propertyName, out JsonElement el) || el.ValueKind != JsonValueKind.String)
@@ -765,7 +804,8 @@ public sealed class JintExtensionRuntime
         string? proxyUrl,
         IExtensionHostServices? host,
         CancellationToken ct,
-        bool allowNullResult = false)
+        bool allowNullResult = false,
+        bool allowMissingHook = false)
     {
         ArgumentNullException.ThrowIfNull(manifest);
         if (string.IsNullOrWhiteSpace(scriptSource))
@@ -825,12 +865,20 @@ public sealed class JintExtensionRuntime
 
                 ObjectInstance runner = runnerVal.AsObject();
                 JsValue invokeFn = runner.Get("invoke");
-                JsValue rawResult = engine.Invoke(invokeFn, runner, [JsValue.FromObject(engine, hookName), JsValue.FromObject(engine, requestJson), JsValue.FromObject(engine, includeCtx)]);
+                JsValue rawResult = engine.Invoke(
+                    invokeFn,
+                    runner,
+                    [
+                        JsValue.FromObject(engine, hookName),
+                        JsValue.FromObject(engine, requestJson),
+                        JsValue.FromObject(engine, includeCtx),
+                        JsValue.FromObject(engine, allowMissingHook)
+                    ]);
                 JsValue settled = rawResult.UnwrapIfPromise();
 
                 if (settled.IsNull() || settled.IsUndefined())
                 {
-                    if (allowNullResult)
+                    if (allowNullResult || allowMissingHook)
                     {
                         return default!;
                     }

@@ -430,6 +430,9 @@ module.exports = {
 - **`pollQrLogin(ctx, req)`** *（异步，声明 `"qr_login"` 时必填）*
   - **入参：** `{ sessionId }`
   - **返回：** `{ status: "pending" | "scanned" | "confirmed" | "expired" | "error", cookie?, accountName?, message? }` —— 当 `status === "confirmed"` 时必须返回非空 `cookie`，宿主会自动保存到扩展 Cookie 且绝不写入日志
+- **`getAccountInfo(ctx, req)`** *（异步，可选；适用于支持 `"cookie"`、`"qr_login"` 或 `"web_login"` 的扩展）*
+  - **入参：** `{ cookie }`
+  - **返回：** `{ signedIn: boolean, accountName?: string | null, accountId?: string | null }`（未登录或失效也可返回 `null`）—— 用于在浏览器登录、导入 `cookies.txt` 或手动填写 Cookie 后展示当前已登录账号名称
 
 ### `ExtSearchResult` 字段说明
 - **`kind`** *（必填）*：`"track"` | `"playlist"` | `"album"`
@@ -517,6 +520,7 @@ node docs/extensions/tools/mock-runner.mjs path/to/ext search "Yoasobi" --kind t
 node docs/extensions/tools/mock-runner.mjs path/to/ext search-lyrics "Idol" --artist "YOASOBI" --duration 213
 node docs/extensions/tools/mock-runner.mjs path/to/ext start-qr-login
 node docs/extensions/tools/mock-runner.mjs path/to/ext poll-qr-login "<sessionId>"
+node docs/extensions/tools/mock-runner.mjs path/to/ext get-account-info --cookie "sid=..."
 ```
 
 更多现成参考：

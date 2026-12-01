@@ -26,6 +26,7 @@ public partial class ExtensionsView : UserControl
     private string? _activeLogExtensionId;
     private bool _isBusy;
     private bool _suppressAutoUpdateToggle;
+    private bool _pendingRefreshAfterEdit;
 
     public ExtensionsView()
     {
@@ -44,8 +45,38 @@ public partial class ExtensionsView : UserControl
         _ctx.Services.Extensions.Changed += OnExtensionsChanged;
         _ctx.Services.Extensions.UpdatesChanged += OnUpdatesChanged;
         _ctx.Services.Extensions.LogsChanged += OnLogsChanged;
+        ExtensionsStack.LostKeyboardFocus += OnExtensionsStackLostKeyboardFocus;
         LocalizationManager.LanguageChanged += OnLanguageChanged;
         Refresh();
+        _ = RefreshMissingAccountInfosSafeAsync();
+    }
+
+    private async Task RefreshMissingAccountInfosSafeAsync()
+    {
+        var store = _ctx?.Services.Extensions;
+        if (store is null) return;
+        try
+        {
+            await store.RefreshMissingAccountInfosAsync();
+        }
+        catch
+        {
+            // Ignore transient account probe failures.
+        }
+    }
+
+    private async Task RefreshAccountInfoSafeAsync(string extensionId, bool force)
+    {
+        var store = _ctx?.Services.Extensions;
+        if (store is null) return;
+        try
+        {
+            await store.RefreshAccountInfoAsync(extensionId, force: force);
+        }
+        catch
+        {
+            // Ignore transient account probe failures.
+        }
     }
 
     public bool HandleEscape()
@@ -68,6 +99,8 @@ public partial class ExtensionsView : UserControl
         CancelQrLogin();
         QrLoginOverlay.Visibility = Visibility.Collapsed;
         _qrExtensionId = null;
+        _pendingRefreshAfterEdit = false;
+        ExtensionsStack.LostKeyboardFocus -= OnExtensionsStackLostKeyboardFocus;
         LocalizationManager.LanguageChanged -= OnLanguageChanged;
         if (_ctx is null) return;
         _ctx.Services.Extensions.Changed -= OnExtensionsChanged;
@@ -77,9 +110,48 @@ public partial class ExtensionsView : UserControl
 
     private void OnLanguageChanged(ResolvedLanguage _) => Refresh();
 
-    private void OnExtensionsChanged() => Dispatcher.BeginInvoke(Refresh);
+    private void OnExtensionsChanged()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (IsTextInputFocusedInsideExtensionsList())
+            {
+                _pendingRefreshAfterEdit = true;
+            }
+            else
+            {
+                _pendingRefreshAfterEdit = false;
+                Refresh();
+            }
+            _ = RefreshMissingAccountInfosSafeAsync();
+        });
+    }
 
-    private void OnUpdatesChanged() => Dispatcher.BeginInvoke(Refresh);
+    private void OnUpdatesChanged()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            Refresh();
+            _ = RefreshMissingAccountInfosSafeAsync();
+        });
+    }
+
+    private void OnExtensionsStackLostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+    {
+        if (!_pendingRefreshAfterEdit) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_pendingRefreshAfterEdit && !IsTextInputFocusedInsideExtensionsList())
+            {
+                _pendingRefreshAfterEdit = false;
+                Refresh();
+            }
+        });
+    }
+
+    private bool IsTextInputFocusedInsideExtensionsList() =>
+        Keyboard.FocusedElement is System.Windows.Controls.Primitives.TextBoxBase or PasswordBox &&
+        IsKeyboardFocusInsideExtensionsList();
 
     private void OnLogsChanged(string extensionId)
     {
@@ -206,6 +278,22 @@ public partial class ExtensionsView : UserControl
             titleRow.Children.Add(CreatePill(
                 L.Format("Extensions_UpdateAvailableBadge", pendingUpdate.NewVersion),
                 isWarning: true));
+        }
+
+        string? cardAccountName = store.GetAccountName(ext.Id);
+        bool cardRefreshingAccount = store.IsRefreshingAccount(ext.Id);
+        if (ext.Manifest.SupportsCookieAuth && !string.IsNullOrWhiteSpace(store.GetCookie(ext.Id)))
+        {
+            if (!string.IsNullOrWhiteSpace(cardAccountName))
+            {
+                titleRow.Children.Add(CreatePill(
+                    L.Format("Extensions_SignedInAs", cardAccountName),
+                    isAccent: true));
+            }
+            else if (cardRefreshingAccount)
+            {
+                titleRow.Children.Add(CreatePill(L.Get("Extensions_CheckingAccount")));
+            }
         }
 
         string author = string.IsNullOrWhiteSpace(ext.Manifest.Author)
@@ -462,13 +550,34 @@ public partial class ExtensionsView : UserControl
         };
         passwordBox.ToolTip = L.Get("Extensions_CookiePlaceholder");
 
-        passwordBox.LostFocus += (_, _) => store.SetCookie(ext.Id, passwordBox.Password);
+        passwordBox.LostFocus += (_, _) =>
+        {
+            string trimmed = passwordBox.Password.Trim();
+            string existing = store.GetCookie(ext.Id) ?? string.Empty;
+            if (!string.Equals(trimmed, existing, StringComparison.Ordinal))
+            {
+                store.SetCookie(ext.Id, trimmed);
+                if (!string.IsNullOrEmpty(trimmed))
+                {
+                    _ = RefreshAccountInfoSafeAsync(ext.Id, force: true);
+                }
+            }
+        };
         passwordBox.KeyDown += (_, e) =>
         {
             if (e.Key == Key.Enter)
             {
                 e.Handled = true;
-                store.SetCookie(ext.Id, passwordBox.Password);
+                string trimmed = passwordBox.Password.Trim();
+                string existing = store.GetCookie(ext.Id) ?? string.Empty;
+                if (!string.Equals(trimmed, existing, StringComparison.Ordinal))
+                {
+                    store.SetCookie(ext.Id, trimmed);
+                    if (!string.IsNullOrEmpty(trimmed))
+                    {
+                        _ = RefreshAccountInfoSafeAsync(ext.Id, force: true);
+                    }
+                }
                 Keyboard.ClearFocus();
             }
         };
@@ -506,6 +615,61 @@ public partial class ExtensionsView : UserControl
         };
         hintTb.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiaryBrush");
         panel.Children.Add(hintTb);
+
+        string? accountName = store.GetAccountName(ext.Id);
+        bool isRefreshingAccount = store.IsRefreshingAccount(ext.Id);
+        if (!string.IsNullOrWhiteSpace(currentCookie) && (!string.IsNullOrWhiteSpace(accountName) || isRefreshingAccount || ext.IsEnabled))
+        {
+            var accountRow = new Grid { Margin = new Thickness(0, 8, 0, 0) };
+            accountRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(220) });
+            accountRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            accountRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var accountLabelTb = new TextBlock
+            {
+                Text = L.Get("Extensions_AccountLabel"),
+                FontFamily = (FontFamily)FindResource("Win10Font"),
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 12, 0)
+            };
+            accountLabelTb.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+            Grid.SetColumn(accountLabelTb, 0);
+            accountRow.Children.Add(accountLabelTb);
+
+            var accountStatusTb = new TextBlock
+            {
+                Text = isRefreshingAccount && string.IsNullOrWhiteSpace(accountName)
+                    ? L.Get("Extensions_CheckingAccount")
+                    : !string.IsNullOrWhiteSpace(accountName)
+                        ? L.Format("Extensions_SignedInAs", accountName)
+                        : "—",
+                FontFamily = (FontFamily)FindResource("Win10Font"),
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            accountStatusTb.SetResourceReference(
+                TextBlock.ForegroundProperty,
+                !string.IsNullOrWhiteSpace(accountName) ? "TextPrimaryBrush" : "TextSecondaryBrush");
+            Grid.SetColumn(accountStatusTb, 1);
+            accountRow.Children.Add(accountStatusTb);
+
+            if (ext.IsEnabled)
+            {
+                var refreshAccountBtn = new Button
+                {
+                    Style = (Style)FindResource("Win10ButtonStyle"),
+                    Content = L.Get("Extensions_RefreshAccount"),
+                    Margin = new Thickness(8, 0, 0, 0),
+                    IsEnabled = !isRefreshingAccount
+                };
+                refreshAccountBtn.Click += (_, _) => _ = RefreshAccountInfoSafeAsync(ext.Id, force: true);
+                Grid.SetColumn(refreshAccountBtn, 2);
+                accountRow.Children.Add(refreshAccountBtn);
+            }
+
+            panel.Children.Add(accountRow);
+        }
 
         if (ext.Manifest.SupportsQrLogin || ext.Manifest.SupportsWebLogin || ext.Manifest.SupportsCookieAuth)
         {
@@ -1097,7 +1261,10 @@ public partial class ExtensionsView : UserControl
         {
             Owner = Window.GetWindow(this)
         };
-        win.ShowDialog();
+        if (win.ShowDialog() == true || win.CookieSaved)
+        {
+            _ = RefreshAccountInfoSafeAsync(ext.Id, force: true);
+        }
         Refresh();
     }
 
@@ -1128,6 +1295,7 @@ public partial class ExtensionsView : UserControl
             }
             store.SetCookie(ext.Id, parsed);
             passwordBox.Password = parsed;
+            _ = RefreshAccountInfoSafeAsync(ext.Id, force: true);
         }
         catch (Exception ex)
         {

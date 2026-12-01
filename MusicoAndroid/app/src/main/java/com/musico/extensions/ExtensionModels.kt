@@ -695,6 +695,7 @@ data class ExtensionState(
     val hasIcon: Boolean = false,
     val settings: Map<String, JsonPrimitive> = emptyMap(),
     val cookie: String? = null,
+    val accountName: String? = null,
     val streamQualityId: String? = null,
     val downloadQualityId: String? = null,
 )
@@ -860,6 +861,13 @@ data class ExtQrLoginPollResult(
     val cookie: String? = null,
     val accountName: String? = null,
     val message: String? = null,
+)
+
+@Serializable
+data class ExtAccountInfo(
+    val signedIn: Boolean = false,
+    val accountName: String? = null,
+    val accountId: String? = null,
 )
 
 /**

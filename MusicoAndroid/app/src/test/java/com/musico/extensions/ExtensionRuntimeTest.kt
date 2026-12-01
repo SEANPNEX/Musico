@@ -1109,4 +1109,117 @@ class ExtensionRuntimeTest {
         )
         assertEquals("SESSDATA=abc_new; bili_jct=def456", plainParsed)
     }
+
+    @Test
+    fun accountInfoLifecycleRefreshAndPersistence() = runBlocking {
+        var accountProbeCalls = 0
+        val http = MockHttpTransport { call ->
+            when (call.url) {
+                "https://acct.fixture.test/me" -> {
+                    accountProbeCalls += 1
+                    val cookie = call.headers["Cookie"].orEmpty()
+                    when {
+                        cookie.contains("valid_u1") -> jsonReply("""{"signedIn":true,"name":"AndroidListener","id":"u-1"}""")
+                        cookie.contains("valid_u2") -> jsonReply("""{"signedIn":true,"name":"SecondUser","id":"u-2"}""")
+                        else -> jsonReply("""{"signedIn":false}""")
+                    }
+                }
+                else -> jsonReply("{}", 404)
+            }
+        }
+
+        val stateDir = tempFolder.newFolder("acct_state")
+        val (extStore, _, _) = createHarness(httpClient = http, stateDir = stateDir)
+
+        val accountScript = """
+            var manifest = {
+              apiVersion: 1,
+              id: 'com.musico.test.android.account',
+              name: 'Account Probe Fixture',
+              version: '1.0.0',
+              capabilities: ['search', 'cookie'],
+              permissions: { hosts: ['acct.fixture.test'] }
+            };
+            async function search() { return { items: [], hasMore: false }; }
+            async function getAccountInfo(ctx, req) {
+              var res = await ctx.http.request({
+                method: 'GET',
+                url: 'https://acct.fixture.test/me',
+                headers: req && req.cookie ? { Cookie: req.cookie } : {}
+              });
+              var body = JSON.parse(res.text);
+              if (!body.signedIn) return { signedIn: false };
+              return { signedIn: true, accountName: body.name, accountId: body.id };
+            }
+            module.exports = { manifest: manifest, search: search, getAccountInfo: getAccountInfo };
+        """.trimIndent()
+
+        val legacyScript = """
+            var manifest = {
+              apiVersion: 1,
+              id: 'com.musico.test.android.legacy_acct',
+              name: 'Legacy No-Account Fixture',
+              version: '1.0.0',
+              capabilities: ['search', 'cookie'],
+              permissions: { hosts: ['acct.fixture.test'] }
+            };
+            async function search() { return { items: [], hasMore: false }; }
+            module.exports = { manifest: manifest, search: search };
+        """.trimIndent()
+
+        val stagedAcct = extStore.stageFromBytes(accountScript.toByteArray(), fileNameHint = "acct.musico.js").getOrThrow()
+        extStore.installStaged(stagedAcct, enableImmediately = true)
+        val stagedLegacy = extStore.stageFromBytes(legacyScript.toByteArray(), fileNameHint = "legacy.musico.js").getOrThrow()
+        extStore.installStaged(stagedLegacy, enableImmediately = true)
+
+        val legacyExt = extStore.findById(stagedLegacy.manifest.id)!!
+        assertNull(extStore.runtime.getAccountInfo(legacyExt, "MUSIC_U=any"))
+
+        // Updating a legacy extension in-place (which already had a cookie and was probed once) clears probe cache.
+        extStore.updateCookie(stagedLegacy.manifest.id, "MUSIC_U=valid_u1")
+        extStore.refreshMissingAccountInfos()
+        assertNull(extStore.findById(stagedLegacy.manifest.id)?.state?.accountName)
+        val upgradedLegacyScript = accountScript
+            .replace("com.musico.test.android.account", stagedLegacy.manifest.id)
+            .replace("1.0.0", "1.1.0")
+        val stagedLegacyV2 = extStore.stageFromBytes(upgradedLegacyScript.toByteArray(), fileNameHint = "legacy.musico.js").getOrThrow()
+        extStore.installStaged(stagedLegacyV2, enableImmediately = true)
+        extStore.refreshMissingAccountInfos()
+        assertEquals("AndroidListener", extStore.findById(stagedLegacy.manifest.id)?.state?.accountName)
+        val baselineProbeCalls = accountProbeCalls
+
+        extStore.updateCookie(stagedAcct.manifest.id, "MUSIC_U=valid_u1")
+        assertNull(extStore.findById(stagedAcct.manifest.id)?.state?.accountName)
+
+        // First missing refresh probes once; second call skips without hitting network.
+        extStore.refreshMissingAccountInfos()
+        assertEquals("AndroidListener", extStore.findById(stagedAcct.manifest.id)?.state?.accountName)
+        assertEquals(baselineProbeCalls + 1, accountProbeCalls)
+        extStore.refreshMissingAccountInfos()
+        assertEquals(baselineProbeCalls + 1, accountProbeCalls)
+
+        // Package update preserves cookie and accountName.
+        val updatedScript = accountScript.replace("1.0.0", "1.1.0")
+        val stagedV2 = extStore.stageFromBytes(updatedScript.toByteArray(), fileNameHint = "acct.musico.js").getOrThrow()
+        extStore.installStaged(stagedV2, enableImmediately = true)
+        assertEquals("MUSIC_U=valid_u1", extStore.findById(stagedAcct.manifest.id)?.state?.cookie)
+        assertEquals("AndroidListener", extStore.findById(stagedAcct.manifest.id)?.state?.accountName)
+
+        // Changing cookie clears accountName until refreshed; signed-out clears stale accountName.
+        extStore.updateCookie(stagedAcct.manifest.id, "MUSIC_U=valid_u2")
+        assertNull(extStore.findById(stagedAcct.manifest.id)?.state?.accountName)
+        extStore.refreshAccountInfo(stagedAcct.manifest.id, force = true)
+        assertEquals("SecondUser", extStore.findById(stagedAcct.manifest.id)?.state?.accountName)
+        assertEquals(baselineProbeCalls + 2, accountProbeCalls)
+
+        extStore.updateCookie(stagedAcct.manifest.id, "MUSIC_U=expired")
+        extStore.refreshAccountInfo(stagedAcct.manifest.id, force = true)
+        assertNull(extStore.findById(stagedAcct.manifest.id)?.state?.accountName)
+
+        extStore.updateCookie(stagedAcct.manifest.id, "MUSIC_U=valid_u1", accountName = "PresetName")
+        assertEquals("PresetName", extStore.findById(stagedAcct.manifest.id)?.state?.accountName)
+        extStore.updateCookie(stagedAcct.manifest.id, null)
+        assertNull(extStore.findById(stagedAcct.manifest.id)?.state?.cookie)
+        assertNull(extStore.findById(stagedAcct.manifest.id)?.state?.accountName)
+    }
 }

@@ -48,6 +48,8 @@ public sealed class ExtensionStore : IExtensionHostServices
     private readonly Dictionary<string, PendingExtensionUpdate> _pendingUpdates = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<ExtensionLogEntry>> _logs = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Dictionary<string, ExtensionKvEntry>> _kvCache = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _probedAccountCookieById = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _refreshingAccountIds = new(StringComparer.OrdinalIgnoreCase);
     private bool _autoUpdateEnabled = true;
     private DateTimeOffset? _lastUpdateCheckUtc;
     private CloudProviderRegistry? _registry;
@@ -345,25 +347,192 @@ public sealed class ExtensionStore : IExtensionHostServices
         }
     }
 
-    public void SetCookie(string extensionId, string? cookie)
+    public string? GetAccountName(string extensionId)
+    {
+        if (string.IsNullOrWhiteSpace(extensionId)) return null;
+        lock (_stateLock)
+        {
+            var ext = _extensions.FirstOrDefault(e => string.Equals(e.Id, extensionId, StringComparison.OrdinalIgnoreCase));
+            return string.IsNullOrWhiteSpace(ext?.State.AccountName) ? null : ext!.State.AccountName!.Trim();
+        }
+    }
+
+    public bool IsRefreshingAccount(string extensionId)
+    {
+        if (string.IsNullOrWhiteSpace(extensionId)) return false;
+        lock (_stateLock)
+        {
+            return _refreshingAccountIds.Contains(extensionId.Trim());
+        }
+    }
+
+    public void SetCookie(string extensionId, string? cookie, string? accountName = null)
     {
         if (string.IsNullOrWhiteSpace(extensionId)) return;
         string? normalized = string.IsNullOrWhiteSpace(cookie) ? null : cookie.Trim();
+        string? normalizedAccountName = normalized is null || string.IsNullOrWhiteSpace(accountName)
+            ? null
+            : accountName.Trim();
         lock (_stateLock)
         {
             int idx = FindIndexLocked(extensionId);
             if (idx < 0) return;
 
-            string? current = string.IsNullOrWhiteSpace(_extensions[idx].State.Cookie) ? null : _extensions[idx].State.Cookie;
-            if (string.Equals(current, normalized, StringComparison.Ordinal))
+            var ext = _extensions[idx];
+            if (!ext.Manifest.SupportsCookieAuth) return;
+
+            string? currentCookie = string.IsNullOrWhiteSpace(ext.State.Cookie) ? null : ext.State.Cookie.Trim();
+            string? currentAccount = string.IsNullOrWhiteSpace(ext.State.AccountName) ? null : ext.State.AccountName.Trim();
+            bool cookieChanged = !string.Equals(currentCookie, normalized, StringComparison.Ordinal);
+
+            string? nextAccount = normalized is null
+                ? null
+                : (cookieChanged ? normalizedAccountName : (normalizedAccountName ?? currentAccount));
+            bool accountChanged = !string.Equals(currentAccount, nextAccount, StringComparison.Ordinal);
+
+            if (!cookieChanged && !accountChanged)
             {
                 return;
             }
 
-            _extensions[idx].State.Cookie = normalized;
+            ext.State.Cookie = normalized;
+            ext.State.AccountName = nextAccount;
+            if (normalized is null)
+            {
+                _probedAccountCookieById.Remove(ext.Id);
+            }
+            else if (nextAccount is not null)
+            {
+                _probedAccountCookieById[ext.Id] = normalized;
+            }
+            else
+            {
+                _probedAccountCookieById.Remove(ext.Id);
+            }
             SaveStateLocked();
         }
         Changed?.Invoke();
+    }
+
+    private void ApplyAccountName(string extensionId, string expectedCookie, string? accountName)
+    {
+        string? normalizedAccount = string.IsNullOrWhiteSpace(accountName) ? null : accountName.Trim();
+        bool changed = false;
+        lock (_stateLock)
+        {
+            int idx = FindIndexLocked(extensionId);
+            if (idx < 0) return;
+            var ext = _extensions[idx];
+            if (!ext.Manifest.SupportsCookieAuth) return;
+            string? currentCookie = string.IsNullOrWhiteSpace(ext.State.Cookie) ? null : ext.State.Cookie.Trim();
+            if (!string.Equals(currentCookie, expectedCookie, StringComparison.Ordinal)) return;
+
+            string? currentAccount = string.IsNullOrWhiteSpace(ext.State.AccountName) ? null : ext.State.AccountName.Trim();
+            if (string.Equals(currentAccount, normalizedAccount, StringComparison.Ordinal)) return;
+
+            ext.State.AccountName = normalizedAccount;
+            SaveStateLocked();
+            changed = true;
+        }
+        if (changed)
+        {
+            Changed?.Invoke();
+        }
+    }
+
+    public async Task<ExtAccountInfo?> RefreshAccountInfoAsync(
+        string extensionId,
+        bool force = false,
+        string? proxyUrl = null,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(extensionId)) return null;
+
+        InstalledExtension? ext;
+        string? cookie;
+        string script;
+        lock (_stateLock)
+        {
+            ext = _extensions.FirstOrDefault(e => string.Equals(e.Id, extensionId, StringComparison.OrdinalIgnoreCase));
+            if (ext is null || !ext.IsEnabled || !ext.Manifest.SupportsCookieAuth) return null;
+            cookie = string.IsNullOrWhiteSpace(ext.State.Cookie) ? null : ext.State.Cookie.Trim();
+            if (cookie is null) return null;
+
+            bool hasAccount = !string.IsNullOrWhiteSpace(ext.State.AccountName);
+            bool alreadyProbed = _probedAccountCookieById.TryGetValue(ext.Id, out string? probed) &&
+                                 string.Equals(probed, cookie, StringComparison.Ordinal);
+            if (!force && (hasAccount || alreadyProbed))
+            {
+                return null;
+            }
+            if (!_refreshingAccountIds.Add(ext.Id))
+            {
+                return null;
+            }
+            _probedAccountCookieById[ext.Id] = cookie;
+        }
+
+        Changed?.Invoke();
+        try
+        {
+            script = ReadScriptSource(ext);
+            ExtAccountInfo? info = await _runtime.GetAccountInfoAsync(
+                ext.Manifest,
+                script,
+                cookie,
+                proxyUrl: proxyUrl,
+                host: this,
+                ct: ct).ConfigureAwait(false);
+            if (info is not null)
+            {
+                if (info.SignedIn && !string.IsNullOrWhiteSpace(info.AccountName))
+                {
+                    ApplyAccountName(ext.Id, cookie, info.AccountName);
+                }
+                else if (!info.SignedIn)
+                {
+                    ApplyAccountName(ext.Id, cookie, null);
+                }
+            }
+            return info;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            lock (_stateLock)
+            {
+                _refreshingAccountIds.Remove(ext.Id);
+            }
+            Changed?.Invoke();
+        }
+    }
+
+    public async Task RefreshMissingAccountInfosAsync(string? proxyUrl = null, CancellationToken ct = default)
+    {
+        List<string> candidateIds;
+        lock (_stateLock)
+        {
+            candidateIds = _extensions
+                .Where(e =>
+                    e.IsEnabled &&
+                    e.Manifest.SupportsCookieAuth &&
+                    !string.IsNullOrWhiteSpace(e.State.Cookie) &&
+                    string.IsNullOrWhiteSpace(e.State.AccountName))
+                .Select(e => e.Id)
+                .ToList();
+        }
+        foreach (string id in candidateIds)
+        {
+            ct.ThrowIfCancellationRequested();
+            await RefreshAccountInfoAsync(id, force: false, proxyUrl: proxyUrl, ct: ct).ConfigureAwait(false);
+        }
     }
 
     public string? GetStreamQualityId(string extensionId)
@@ -487,7 +656,19 @@ public sealed class ExtensionStore : IExtensionHostServices
 
         if (result.Status == ExtQrLoginStatus.Confirmed && !string.IsNullOrWhiteSpace(result.Cookie))
         {
-            SetCookie(ext.Id, result.Cookie);
+            SetCookie(ext.Id, result.Cookie, result.AccountName);
+            if (string.IsNullOrWhiteSpace(result.AccountName))
+            {
+                ExtAccountInfo? info = await RefreshAccountInfoAsync(
+                    ext.Id,
+                    force: true,
+                    proxyUrl: proxyUrl,
+                    ct: ct).ConfigureAwait(false);
+                if (info?.SignedIn == true && !string.IsNullOrWhiteSpace(info.AccountName))
+                {
+                    result = result with { AccountName = info.AccountName };
+                }
+            }
         }
 
         return result;
@@ -966,6 +1147,9 @@ public sealed class ExtensionStore : IExtensionHostServices
             SourceUrl = existing.State.SourceUrl,
             InstalledUtc = DateTimeOffset.UtcNow,
             Cookie = pkg.Manifest.SupportsCookieAuth ? existing.State.Cookie : null,
+            AccountName = (pkg.Manifest.SupportsCookieAuth && !string.IsNullOrWhiteSpace(existing.State.Cookie))
+                ? existing.State.AccountName
+                : null,
             Settings = settings,
             StreamQualityId = pkg.Manifest.FindQuality(existing.State.StreamQualityId)?.Id.Trim(),
             DownloadQualityId = pkg.Manifest.FindQuality(existing.State.DownloadQualityId)?.Id.Trim()
@@ -973,6 +1157,7 @@ public sealed class ExtensionStore : IExtensionHostServices
 
         var updated = BuildInstalledExtension(pkg.Manifest, state, extDir);
         _extensions[idx] = updated;
+        _probedAccountCookieById.Remove(pkg.Manifest.Id);
         return updated;
     }
 
@@ -1009,6 +1194,9 @@ public sealed class ExtensionStore : IExtensionHostServices
                 SourceUrl = normalizedSourceUrl,
                 InstalledUtc = DateTimeOffset.UtcNow,
                 Cookie = pkg.Manifest.SupportsCookieAuth ? existing?.State.Cookie : null,
+                AccountName = (pkg.Manifest.SupportsCookieAuth && !string.IsNullOrWhiteSpace(existing?.State.Cookie))
+                    ? existing?.State.AccountName
+                    : null,
                 Settings = settings,
                 StreamQualityId = pkg.Manifest.FindQuality(existing?.State.StreamQualityId)?.Id.Trim(),
                 DownloadQualityId = pkg.Manifest.FindQuality(existing?.State.DownloadQualityId)?.Id.Trim()
@@ -1019,6 +1207,7 @@ public sealed class ExtensionStore : IExtensionHostServices
             _extensions.RemoveAll(e => string.Equals(e.Id, pkg.Manifest.Id, StringComparison.OrdinalIgnoreCase));
             _extensions.Add(installed);
             _pendingUpdates.Remove(pkg.Manifest.Id);
+            _probedAccountCookieById.Remove(pkg.Manifest.Id);
             SaveStateLocked();
         }
 
@@ -1110,6 +1299,8 @@ public sealed class ExtensionStore : IExtensionHostServices
             dirToDelete = _extensions[idx].DirectoryPath;
             _extensions.RemoveAt(idx);
             _pendingUpdates.Remove(extensionId.Trim());
+            _probedAccountCookieById.Remove(extensionId.Trim());
+            _refreshingAccountIds.Remove(extensionId.Trim());
             SaveStateLocked();
         }
 
