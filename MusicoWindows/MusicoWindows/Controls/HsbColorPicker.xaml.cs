@@ -291,7 +291,7 @@ public partial class HsbColorPicker : UserControl
             ApplySliderPoint(SliderKind.Brightness, BriSliderArea, e.GetPosition(BriSliderArea));
     }
 
-    private void BeginSliderDrag(SliderKind kind, UIElement area, MouseButtonEventArgs e)
+    private void BeginSliderDrag(SliderKind kind, FrameworkElement area, MouseButtonEventArgs e)
     {
         _activeSlider = kind;
         area.CaptureMouse();
