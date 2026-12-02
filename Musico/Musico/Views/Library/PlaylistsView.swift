@@ -133,6 +133,9 @@ struct PlaylistsView: View {
         let fixedCardWidth: CGFloat? = usesFixedCardSize
             ? StableCardGridLayout.playlists.resolvedCardWidth(forAvailableWidth: availableWidth)
             : nil
+        let fixedGridWidth: CGFloat? = usesFixedCardSize
+            ? StableCardGridLayout.playlists.resolvedGridWidth(forAvailableWidth: availableWidth)
+            : nil
         ScrollView {
             LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 22) {
                 PlaylistGridCard(
@@ -190,7 +193,8 @@ struct PlaylistsView: View {
                     }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: fixedGridWidth ?? .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
         }

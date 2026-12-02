@@ -71,6 +71,36 @@ final class AppLayoutTests: XCTestCase {
         XCTAssertEqual(playlists.columnCount(forAvailableWidth: 120), 1)
     }
 
+    func testStableCardGridResolvedGridWidthMatchesColumnTrackSpan() {
+        let albums = StableCardGridLayout.albums
+        let playlists = StableCardGridLayout.playlists
+
+        XCTAssertEqual(albums.resolvedGridWidth(forAvailableWidth: 1054), 904)
+        XCTAssertEqual(albums.resolvedGridWidth(forAvailableWidth: 718), 536)
+        XCTAssertEqual(albums.resolvedGridWidth(forAvailableWidth: 120), 120)
+
+        XCTAssertEqual(playlists.resolvedGridWidth(forAvailableWidth: 968), 952)
+        XCTAssertEqual(playlists.resolvedGridWidth(forAvailableWidth: 750), 564)
+
+        for invalid in [CGFloat(0), CGFloat(-10), CGFloat.nan, CGFloat.infinity] {
+            XCTAssertNil(albums.resolvedGridWidth(forAvailableWidth: invalid))
+            XCTAssertNil(playlists.resolvedGridWidth(forAvailableWidth: invalid))
+        }
+
+        for width in [CGFloat(1278), 1054, 968, 750, 608, 440, 120] {
+            let albumGridWidth = try? XCTUnwrap(albums.resolvedGridWidth(forAvailableWidth: width))
+            let playlistGridWidth = try? XCTUnwrap(playlists.resolvedGridWidth(forAvailableWidth: width))
+            XCTAssertNotNil(albumGridWidth)
+            XCTAssertNotNil(playlistGridWidth)
+            if let albumGridWidth {
+                XCTAssertLessThanOrEqual(albumGridWidth, width)
+            }
+            if let playlistGridWidth {
+                XCTAssertLessThanOrEqual(playlistGridWidth, width)
+            }
+        }
+    }
+
     func testStableCardGridAvailableContentWidthAccountsForPadding() {
         XCTAssertEqual(
             StableCardGridLayout.availableContentWidth(
@@ -154,12 +184,25 @@ final class AppLayoutTests: XCTestCase {
 
         let state = makeTempDir()
         let docs = makeTempDir()
+        let reader = StubReader()
+        for index in 1...6 {
+            let fileName = "album-\(index).mp3"
+            try Data("x".utf8).write(to: docs.appendingPathComponent(fileName))
+            reader.byName[fileName] = TrackMetadata(
+                title: "Song \(index)",
+                artist: "Artist \(index)",
+                album: "Album \(index)",
+                duration: 120
+            )
+        }
         let library = LibraryStore(
             directory: state,
             documentsURL: docs,
-            reader: StubReader(),
+            reader: reader,
             artwork: ArtworkCache(directory: state.appendingPathComponent("Artwork"))
         )
+        await library.rescan()
+        XCTAssertEqual(library.albums.count, 6)
         for index in 1...6 {
             _ = library.createPlaylist(name: "Playlist \(index)")
         }

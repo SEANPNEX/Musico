@@ -66,6 +66,14 @@ struct StableCardGridLayout: Equatable {
         return min(cardWidth, availableWidth)
     }
 
+    func resolvedGridWidth(forAvailableWidth availableWidth: CGFloat) -> CGFloat? {
+        guard availableWidth.isFinite, availableWidth > 0 else { return nil }
+        let count = columnCount(forAvailableWidth: availableWidth)
+        let width = resolvedCardWidth(forAvailableWidth: availableWidth)
+        let total = CGFloat(count) * width + CGFloat(max(0, count - 1)) * horizontalSpacing
+        return min(availableWidth, total)
+    }
+
     func columns(forAvailableWidth availableWidth: CGFloat, usesFixedSize: Bool) -> [GridItem] {
         guard usesFixedSize else {
             return [GridItem(.adaptive(minimum: compactMinimumWidth), spacing: horizontalSpacing)]

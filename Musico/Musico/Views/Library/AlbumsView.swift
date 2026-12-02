@@ -21,7 +21,7 @@ struct AlbumsView: View {
                                        description: Text(L10n.tr("Albums appear once your library has songs.")))
                     .padding(.top, 80)
             } else {
-                AlbumGrid(albums: library.albums, availableWidth: availableWidth)
+                AlbumGrid(albums: library.albums, availableWidth: availableWidth, centered: true)
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
             }
@@ -51,6 +51,7 @@ struct AlbumsView: View {
 struct AlbumGrid: View {
     let albums: [LibraryStore.Album]
     var availableWidth: CGFloat? = nil
+    var centered: Bool = false
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var measuredWidth: CGFloat = 0
@@ -72,12 +73,16 @@ struct AlbumGrid: View {
         let fixedCardWidth: CGFloat? = usesFixedCardSize
             ? StableCardGridLayout.albums.resolvedCardWidth(forAvailableWidth: effectiveWidth)
             : nil
+        let fixedGridWidth: CGFloat? = usesFixedCardSize
+            ? StableCardGridLayout.albums.resolvedGridWidth(forAvailableWidth: effectiveWidth)
+            : nil
         LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 20) {
             ForEach(albums) { album in
                 AlbumGridCard(album: album, artworkSize: fixedCardWidth)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: centered ? (fixedGridWidth ?? .infinity) : .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
             guard availableWidth == nil else { return }
             var transaction = Transaction()
