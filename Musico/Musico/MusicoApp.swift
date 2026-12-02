@@ -89,6 +89,7 @@ struct MusicoApp: App {
                 .environment(\.toastManager, ToastManager.shared)
                 .applyTheme(model.theme)
                 #if targetEnvironment(macCatalyst)
+                .hideCatalystWindowTitle()
                 .environment(\.updateManager, model.updateManager)
                 .task {
                     await model.updateManager.checkForUpdates(manual: false)
@@ -301,3 +302,34 @@ struct MusicoApp: App {
     }
     #endif
 }
+
+#if targetEnvironment(macCatalyst)
+@MainActor
+enum CatalystTitlebarController {
+    static func hideTitle() {
+        for scene in UIApplication.shared.connectedScenes {
+            if let windowScene = scene as? UIWindowScene,
+               let titlebar = windowScene.titlebar {
+                titlebar.titleVisibility = .hidden
+                titlebar.toolbarStyle = .unifiedCompact
+            }
+        }
+    }
+}
+
+private struct CatalystTitlebarHider: ViewModifier {
+    func body(content: Content) -> some View {
+        content.onAppear {
+            DispatchQueue.main.async {
+                CatalystTitlebarController.hideTitle()
+            }
+        }
+    }
+}
+
+private extension View {
+    func hideCatalystWindowTitle() -> some View {
+        modifier(CatalystTitlebarHider())
+    }
+}
+#endif
