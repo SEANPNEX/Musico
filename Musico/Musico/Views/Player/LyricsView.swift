@@ -365,15 +365,37 @@ struct LyricsView: View {
         }
     }
 
+    private func activeLineIndex(in lyrics: Lyrics, at time: TimeInterval) -> Int? {
+        guard let matchedIndex = lyrics.lineIndex(at: time),
+              lyrics.lines.indices.contains(matchedIndex) else {
+            return nil
+        }
+
+        guard let targetTime = lyrics.lines[matchedIndex].time else {
+            return matchedIndex
+        }
+
+        return lyrics.lines.firstIndex(where: { line in
+            guard let lineTime = line.time else { return false }
+            return abs(lineTime - targetTime) < 0.02
+        }) ?? matchedIndex
+    }
+
     private func timed(_ lyrics: Lyrics) -> some View {
-        let current = lyrics.lineIndex(at: player?.currentTime ?? 0)
+        let currentTime = player?.currentTime ?? 0
+        let activeIndex = activeLineIndex(in: lyrics, at: currentTime)
+        let activeID = activeIndex.flatMap { idx in
+            lyrics.lines.indices.contains(idx) ? lyrics.lines[idx].id : nil
+        }
+
         return ScrollViewReader { proxy in
             ZStack(alignment: .bottom) {
                 let scroll = ScrollView {
                     LazyVStack(alignment: lyricHorizontalAlignment, spacing: 18) {
                         ForEach(Array(lyrics.lines.enumerated()), id: \.element.id) { index, line in
-                            let isCurrent = line.id == current
-                            let distance = current.map { abs(index - $0) } ?? 1
+                            let isCurrent = activeIndex == index
+                            let anchorIndex = activeIndex ?? index
+                            let distance = abs(index - anchorIndex)
                             let lineOpacity: Double = {
                                 if isCurrent { return 1.0 }
                                 if distance <= 1 { return 0.56 }
@@ -384,13 +406,14 @@ struct LyricsView: View {
 
                             Text(line.text.isEmpty ? "♪" : line.text)
                                 .font(.system(size: timedLyricBaseFontSize, weight: isCurrent ? .bold : .medium))
-                                .foregroundStyle(isCurrent ? Color.primary : Color.secondary)
+                                .foregroundStyle(isCurrent ? themeManager.accentColor : Color.secondary)
+                                .animation(nil, value: isCurrent)
                                 .opacity(lineOpacity)
                                 .scaleEffect(lineScale, anchor: lyricScaleAnchor)
                                 .multilineTextAlignment(lyricTextAlignment)
                                 .frame(maxWidth: .infinity, alignment: lyricFrameAlignment)
                                 .contentShape(Rectangle())
-                                .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: current)
+                                .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: activeIndex)
                                 .onTapGesture {
                                     scrollGraceTask?.cancel()
                                     isManualScrolling = false
@@ -420,7 +443,7 @@ struct LyricsView: View {
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 6).onChanged { _ in
                         beginManualScrollGrace(proxy: proxy) {
-                            lyrics.lineIndex(at: player?.currentTime ?? 0)
+                            activeLineIndex(in: lyrics, at: player?.currentTime ?? 0)
                         }
                     }
                 )
@@ -430,7 +453,7 @@ struct LyricsView: View {
                         scroll.onScrollPhaseChange { _, newPhase in
                             if newPhase == .interacting || newPhase == .decelerating {
                                 beginManualScrollGrace(proxy: proxy) {
-                                    lyrics.lineIndex(at: player?.currentTime ?? 0)
+                                    activeLineIndex(in: lyrics, at: player?.currentTime ?? 0)
                                 }
                             }
                         }
@@ -438,27 +461,27 @@ struct LyricsView: View {
                         scroll
                     }
                 }
-                .onChange(of: current) { _, new in
-                    guard let new, !isManualScrolling else { return }
+                .onChange(of: activeIndex) { _, new in
+                    guard let new, !isManualScrolling, lyrics.lines.indices.contains(new) else { return }
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.35)) {
-                        proxy.scrollTo(new, anchor: .center)
+                        proxy.scrollTo(lyrics.lines[new].id, anchor: .center)
                     }
                 }
                 .onAppear {
                     isManualScrolling = false
                     scrollGraceTask?.cancel()
-                    if let current { proxy.scrollTo(current, anchor: .center) }
+                    if let activeID { proxy.scrollTo(activeID, anchor: .center) }
                 }
                 .onDisappear {
                     scrollGraceTask?.cancel()
                 }
 
-                if isManualScrolling, let current {
+                if isManualScrolling, let activeID {
                     Button {
                         scrollGraceTask?.cancel()
                         isManualScrolling = false
                         withAnimation(MusicoMotion.panelToggle(reduceMotion: reduceMotion)) {
-                            proxy.scrollTo(current, anchor: .center)
+                            proxy.scrollTo(activeID, anchor: .center)
                         }
                     } label: {
                         Label(L10n.tr("Sync to current line"), systemImage: "arrow.down.to.line")
