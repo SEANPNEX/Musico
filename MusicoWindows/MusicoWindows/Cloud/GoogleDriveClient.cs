@@ -608,6 +608,15 @@ public sealed class GoogleDriveClient
         {
             var batchEmitLock = new SemaphoreSlim(1, 1);
             int workerCount = Math.Min(FolderWorkerConcurrency, Math.Max(1, MaxFolders - foldersVisited));
+            int activeWorkers = 0;
+            var stateChanged = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            void SignalStateChangedLocked()
+            {
+                var prev = stateChanged;
+                stateChanged = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                prev.TrySetResult(true);
+            }
 
             async Task WorkerLoopAsync()
             {
@@ -615,75 +624,114 @@ public sealed class GoogleDriveClient
                 {
                     continueCt.ThrowIfCancellationRequested();
                     FolderWorkItem? work = null;
+                    Task? waitTask = null;
+
                     lock (gate)
                     {
-                        if (foldersVisited >= MaxFolders || pendingQueue.Count == 0)
+                        if (foldersVisited >= MaxFolders)
                         {
                             return;
                         }
-                        work = DequeueNextFolderLocked(pendingQueue, priorityPaths);
-                        if (work is null)
+
+                        if (pendingQueue.Count > 0)
+                        {
+                            work = DequeueNextFolderLocked(pendingQueue, priorityPaths);
+                            if (work is not null)
+                            {
+                                foldersVisited++;
+                                activeWorkers++;
+                            }
+                        }
+                        else if (activeWorkers == 0)
                         {
                             return;
                         }
-                        foldersVisited++;
+                        else
+                        {
+                            waitTask = stateChanged.Task;
+                        }
                     }
 
-                    (string? Title, List<GoogleDriveEntry> Entries) subResult;
-                    try
+                    if (work is null)
                     {
-                        subResult = await FetchSingleFolderCoreAsync(
-                            http,
-                            work.Id,
-                            work.ResourceKey,
-                            cookie,
-                            isRoot: false,
-                            continueCt).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        throw;
-                    }
-                    catch
-                    {
-                        // Skip restricted or transient errors on nested subfolders while preserving remaining results.
+                        if (waitTask is not null)
+                        {
+                            await waitTask.WaitAsync(continueCt).ConfigureAwait(false);
+                        }
                         continue;
                     }
 
-                    string albumName = !string.IsNullOrWhiteSpace(work.Name)
-                        ? work.Name!
-                        : (!string.IsNullOrWhiteSpace(subResult.Title) ? subResult.Title! : rootTitle);
-
+                    (string? Title, List<GoogleDriveEntry> Entries) subResult;
                     var newItems = new List<CloudPlaylistItem>();
                     var newSubfolders = new List<string>();
-                    int visitedSnap;
-                    int totalSnap;
+                    int visitedSnap = 0;
+                    int totalSnap = 0;
+                    bool fetchedSuccessfully = false;
 
-                    lock (gate)
+                    try
                     {
-                        ProcessFolderEntries(
-                            entries: subResult.Entries,
-                            parentFolderRelPath: work.RelativeFolderPath,
-                            parentResourceKey: work.ResourceKey,
-                            albumName: albumName,
-                            depth: work.Depth,
-                            folderSequence: work.Sequence,
-                            pendingQueue: pendingQueue,
-                            visitedFolders: visitedFolders,
-                            seenFileIds: seenFileIds,
-                            usedFolderPaths: usedFolderPaths,
-                            usedFilePaths: usedFilePaths,
-                            outFolderItems: newItems,
-                            outNewSubfolders: newSubfolders,
-                            collected: collected,
-                            ref nextSeq);
+                        try
+                        {
+                            subResult = await FetchSingleFolderCoreAsync(
+                                http,
+                                work.Id,
+                                work.ResourceKey,
+                                cookie,
+                                isRoot: false,
+                                continueCt).ConfigureAwait(false);
+                            fetchedSuccessfully = true;
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
+                        catch
+                        {
+                            // Skip restricted or transient errors on nested subfolders while preserving remaining results.
+                            subResult = (null, new List<GoogleDriveEntry>());
+                        }
 
-                        knownFoldersTotal += newSubfolders.Count;
-                        visitedSnap = foldersVisited;
-                        totalSnap = knownFoldersTotal;
+                        if (fetchedSuccessfully)
+                        {
+                            string albumName = !string.IsNullOrWhiteSpace(work.Name)
+                                ? work.Name!
+                                : (!string.IsNullOrWhiteSpace(subResult.Title) ? subResult.Title! : rootTitle);
+
+                            lock (gate)
+                            {
+                                ProcessFolderEntries(
+                                    entries: subResult.Entries,
+                                    parentFolderRelPath: work.RelativeFolderPath,
+                                    parentResourceKey: work.ResourceKey,
+                                    albumName: albumName,
+                                    depth: work.Depth,
+                                    folderSequence: work.Sequence,
+                                    pendingQueue: pendingQueue,
+                                    visitedFolders: visitedFolders,
+                                    seenFileIds: seenFileIds,
+                                    usedFolderPaths: usedFolderPaths,
+                                    usedFilePaths: usedFilePaths,
+                                    outFolderItems: newItems,
+                                    outNewSubfolders: newSubfolders,
+                                    collected: collected,
+                                    ref nextSeq);
+
+                                knownFoldersTotal += newSubfolders.Count;
+                                visitedSnap = foldersVisited;
+                                totalSnap = knownFoldersTotal;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        lock (gate)
+                        {
+                            activeWorkers = Math.Max(0, activeWorkers - 1);
+                            SignalStateChangedLocked();
+                        }
                     }
 
-                    if (newItems.Count > 0 || newSubfolders.Count > 0)
+                    if (fetchedSuccessfully && (newItems.Count > 0 || newSubfolders.Count > 0))
                     {
                         await batchEmitLock.WaitAsync(continueCt).ConfigureAwait(false);
                         try
@@ -705,31 +753,12 @@ public sealed class GoogleDriveClient
                 }
             }
 
-            // Use a coordinator loop that spawns up to FolderWorkerConcurrency workers and refills
-            // whenever deeper subfolders get discovered while fewer than 4 workers were running.
-            while (true)
+            var workers = new Task[workerCount];
+            for (int i = 0; i < workerCount; i++)
             {
-                continueCt.ThrowIfCancellationRequested();
-                int remainingBudget;
-                int queuedCount;
-                lock (gate)
-                {
-                    remainingBudget = MaxFolders - foldersVisited;
-                    queuedCount = pendingQueue.Count;
-                }
-                if (remainingBudget <= 0 || queuedCount <= 0)
-                {
-                    break;
-                }
-
-                int launchCount = Math.Min(FolderWorkerConcurrency, Math.Min(remainingBudget, queuedCount));
-                var workers = new Task[launchCount];
-                for (int i = 0; i < launchCount; i++)
-                {
-                    workers[i] = Task.Run(WorkerLoopAsync, continueCt);
-                }
-                await Task.WhenAll(workers).ConfigureAwait(false);
+                workers[i] = Task.Run(WorkerLoopAsync, continueCt);
             }
+            await Task.WhenAll(workers).ConfigureAwait(false);
 
             List<CloudPlaylistItem> orderedItems;
             int finalVisited;
@@ -1004,7 +1033,12 @@ public sealed class GoogleDriveClient
         bool isRoot,
         CancellationToken ct)
     {
-        var authorized = await FetchAuthorizedFolderEntriesAsync(http, folderId, resourceKey, ct).ConfigureAwait(false);
+        var authorized = await FetchAuthorizedFolderEntriesAsync(
+            http,
+            folderId,
+            resourceKey,
+            fetchFolderTitle: isRoot,
+            ct).ConfigureAwait(false);
         if (authorized.Success)
         {
             return (authorized.Title, authorized.Entries);
@@ -2584,16 +2618,23 @@ public sealed class GoogleDriveClient
         HttpClient http,
         string folderId,
         string? resourceKey,
+        bool fetchFolderTitle,
         CancellationToken ct)
     {
         if (_oauthTokenProvider is null) return (false, null, new List<GoogleDriveEntry>());
-        var folderMeta = await FetchAuthorizedFileMetadataAsync(http, folderId, resourceKey, ct).ConfigureAwait(false);
-        if (folderMeta is null) return (false, null, new List<GoogleDriveEntry>());
+        string? folderTitle = null;
+        if (fetchFolderTitle)
+        {
+            var folderMeta = await FetchAuthorizedFileMetadataAsync(http, folderId, resourceKey, ct).ConfigureAwait(false);
+            if (folderMeta is null) return (false, null, new List<GoogleDriveEntry>());
+            folderTitle = folderMeta.Name;
+        }
 
         var entries = new List<GoogleDriveEntry>();
         var seenIds = new HashSet<string>(StringComparer.Ordinal);
         var seenTokens = new HashSet<string>(StringComparer.Ordinal);
         string? pageToken = null;
+        int page = 0;
 
         do
         {
@@ -2628,9 +2669,9 @@ public sealed class GoogleDriveClient
                 string? next = ReadStringProp(root, "nextPageToken")?.Trim();
                 pageToken = !string.IsNullOrWhiteSpace(next) && seenTokens.Add(next) ? next : null;
             }
-        } while (!string.IsNullOrWhiteSpace(pageToken));
+        } while (!string.IsNullOrWhiteSpace(pageToken) && ++page < MaxPagesPerFolder);
 
-        return (true, folderMeta.Name, entries);
+        return (true, folderTitle, entries);
     }
 
     private async Task<CloudAudioStream?> ResolveAuthorizedAudioStreamAsync(

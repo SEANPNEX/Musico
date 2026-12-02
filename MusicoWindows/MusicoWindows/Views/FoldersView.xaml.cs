@@ -6,6 +6,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using MusicoWindows.Controls;
 using MusicoWindows.Core;
@@ -26,6 +27,8 @@ public partial class FoldersView : UserControl
     private bool _isSelectionMode;
     private bool _suppressSelectionChanged;
     private int _directTrackCount;
+    private bool _refreshQueued;
+    private DispatcherTimer? _syncRefreshTimer;
 
     public FoldersView()
     {
@@ -62,6 +65,7 @@ public partial class FoldersView : UserControl
         _ctx.Services.Library.CloudRootMerged += OnCloudRootMerged;
         _ctx.Services.Player.PropertyChanged += OnPlayerChanged;
         LocalizationManager.LanguageChanged += OnLanguageChanged;
+        PrioritizeCurrentCloudFolder();
         Refresh();
     }
 
@@ -83,6 +87,9 @@ public partial class FoldersView : UserControl
 
     private void Detach()
     {
+        _syncRefreshTimer?.Stop();
+        _syncRefreshTimer = null;
+        _refreshQueued = false;
         LocalizationManager.LanguageChanged -= OnLanguageChanged;
         if (_ctx is null) return;
         _ctx.Services.Library.PropertyChanged -= OnLibraryChanged;
@@ -98,12 +105,71 @@ public partial class FoldersView : UserControl
 
     private void OnLibraryChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (!Dispatcher.CheckAccess())
+        if (e.PropertyName is not (
+            nameof(LibraryStore.Tracks) or
+            nameof(LibraryStore.Roots) or
+            nameof(CloudSyncProgress) or
+            nameof(LibraryStore.IsScanning) or
+            nameof(LibraryStore.ScanDone) or
+            nameof(LibraryStore.ScanTotal)))
         {
-            Dispatcher.BeginInvoke(Refresh);
             return;
         }
-        Refresh();
+
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(ScheduleCoalescedRefresh));
+            return;
+        }
+        ScheduleCoalescedRefresh();
+    }
+
+    private void ScheduleCoalescedRefresh()
+    {
+        if (_ctx is null) return;
+        bool hasActiveCloudSync = _ctx.Services.Library.Roots.Any(r =>
+            r.IsCloud && _ctx.Services.Library.GetCloudSyncProgress(r.Id) is { IsCompleted: false });
+
+        if (hasActiveCloudSync)
+        {
+            if (_syncRefreshTimer is null)
+            {
+                _syncRefreshTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
+                {
+                    Interval = TimeSpan.FromMilliseconds(180)
+                };
+                _syncRefreshTimer.Tick += (_, _) =>
+                {
+                    _syncRefreshTimer?.Stop();
+                    _refreshQueued = false;
+                    Refresh();
+                };
+            }
+            if (!_syncRefreshTimer.IsEnabled)
+            {
+                _syncRefreshTimer.Start();
+            }
+            return;
+        }
+
+        if (_refreshQueued) return;
+        _refreshQueued = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            _refreshQueued = false;
+            Refresh();
+        }));
+    }
+
+    private void PrioritizeCurrentCloudFolder()
+    {
+        if (_ctx is null || _currentRootId is not Guid rid) return;
+        var lib = _ctx.Services.Library;
+        var root = lib.GetRoot(rid);
+        if (root is { IsCloud: true })
+        {
+            lib.PrioritizeCloudFolder(rid, _currentPath);
+        }
     }
 
     private void OnCloudRootMerged(Guid oldCloudRootId, Guid targetRootId, string targetRelativePath)
@@ -219,10 +285,17 @@ public partial class FoldersView : UserControl
         ContentStack.Children.Clear();
         UpdateSelectionBar();
 
+        var trackCountByRoot = new Dictionary<Guid, int>();
+        foreach (var track in lib.Tracks)
+        {
+            trackCountByRoot.TryGetValue(track.RootId, out int c);
+            trackCountByRoot[track.RootId] = c + 1;
+        }
+
         foreach (var root in lib.Roots)
         {
             bool available = lib.IsAvailable(root);
-            int count = lib.Tracks.Count(t => t.RootId == root.Id);
+            int count = trackCountByRoot.GetValueOrDefault(root.Id);
             Guid rootId = root.Id;
 
             var card = new Border
@@ -465,78 +538,90 @@ public partial class FoldersView : UserControl
                 _currentPath = string.Empty;
                 _isSelectionMode = false;
                 ClearTracksList();
+                PrioritizeCurrentCloudFolder();
                 Refresh();
                 Win10Animations.AnimateSlideX(ContentStack, 24);
             };
 
-            var rootTracks = lib.GetTracksUnder(rootId, string.Empty, _ctx.Services.History);
-            var rootTrackIds = rootTracks.Select(t => t.Id).ToList();
-            card.ContextMenu = TrackMenuHelper.BuildTrackMenu(
-                _ctx.Services,
-                rootTrackIds,
-                null,
-                _ctx.OpenTextPrompt,
-                menu =>
-                {
-                    if (rootTrackIds.Count > 0)
+            LibraryRoot capturedRoot = root;
+            bool capturedAvailable = available;
+            card.ContextMenu = new ContextMenu();
+            card.ContextMenuOpening += (_, e) =>
+            {
+                if (_ctx is null) return;
+                var currentLib = _ctx.Services.Library;
+                var rootTracks = currentLib.GetTracksUnder(rootId, string.Empty, _ctx.Services.History);
+                var rootTrackIds = rootTracks.Select(t => t.Id).ToList();
+                var menu = TrackMenuHelper.BuildTrackMenu(
+                    _ctx.Services,
+                    rootTrackIds,
+                    null,
+                    _ctx.OpenTextPrompt,
+                    m =>
                     {
-                        menu.Items.Insert(0, TrackMenuHelper.CreateItem(
-                            L.Get("Common_Play"),
-                            "\uE768",
-                            () => _ctx.Services.Player.PlayInNamedQueue(L.DisplayRootName(root), rootTrackIds)));
-                        menu.Items.Insert(1, new Separator());
-                    }
-                    menu.Items.Add(new Separator());
-                    if (root.IsCloud)
-                    {
-                        menu.Items.Add(TrackMenuHelper.CreateItem(
-                            L.Get("Folders_SaveToLocal"),
-                            "\uE896",
-                            () => _ctx.OpenSaveCloudPlaylist?.Invoke(root, rootTracks, true),
-                            rootTracks.Count > 0 && available));
-                        if (!available && root.IsCloud)
+                        if (rootTrackIds.Count > 0)
                         {
-                            var recoveryMatches = lib.GetCompatibleRecoveryProviders(root);
-                            if (recoveryMatches.Count > 0)
-                            {
-                                string bestMatchId = recoveryMatches[0].ProviderId;
-                                menu.Items.Add(TrackMenuHelper.CreateItem(
-                                    L.Get("Folders_SwitchSource"),
-                                    "\uE8AB",
-                                    () => PromptEditCloudSource(root, string.Empty, bestMatchId)));
-                            }
+                            m.Items.Insert(0, TrackMenuHelper.CreateItem(
+                                L.Get("Common_Play"),
+                                "\uE768",
+                                () => _ctx.Services.Player.PlayInNamedQueue(L.DisplayRootName(capturedRoot), rootTrackIds)));
+                            m.Items.Insert(1, new Separator());
                         }
-                        menu.Items.Add(TrackMenuHelper.CreateItem(
-                            L.Get("Folders_EditCloudSource"),
-                            "\uE70F",
-                            () => PromptEditCloudSource(root, string.Empty)));
-                    }
-                    if (root.IsCloudTrackedLocal)
-                    {
-                        menu.Items.Add(TrackMenuHelper.CreateItem(
-                            L.Get("Folders_UpdateFromCloud"),
-                            "\uE896",
-                            () => OpenTrackedUpdate(root, string.Empty),
-                            available));
-                        menu.Items.Add(TrackMenuHelper.CreateItem(
-                            L.Get("Folders_EditCloudSource"),
-                            "\uE70F",
-                            () => PromptEditCloudSource(root, string.Empty)));
-                    }
-                    if (root.Kind == RootKind.Picked)
-                    {
-                        menu.Items.Add(TrackMenuHelper.CreateItem(L.Get("Folders_LocateAgain"), "\uE8DA", async () => await PickAndRelocateAsync(rootId)));
-                    }
-                    int excludedCount = root.ExcludedPaths?.Count ?? 0;
-                    if (excludedCount > 0)
-                    {
-                        menu.Items.Add(TrackMenuHelper.CreateItem(
-                            L.Format("Folders_RestoreRemovedSubfolders", excludedCount),
-                            "\uE7A7",
-                            async () => await lib.RestoreExcludedFoldersAsync(rootId)));
-                    }
-                    menu.Items.Add(TrackMenuHelper.CreateItem(L.Get("Folders_RemoveFolder"), "\uE74D", () => ConfirmRemoveRoot(root)));
-                });
+                        m.Items.Add(new Separator());
+                        if (capturedRoot.IsCloud)
+                        {
+                            m.Items.Add(TrackMenuHelper.CreateItem(
+                                L.Get("Folders_SaveToLocal"),
+                                "\uE896",
+                                () => _ctx.OpenSaveCloudPlaylist?.Invoke(capturedRoot, rootTracks, true),
+                                rootTracks.Count > 0 && capturedAvailable));
+                            if (!capturedAvailable && capturedRoot.IsCloud)
+                            {
+                                var recoveryMatches = currentLib.GetCompatibleRecoveryProviders(capturedRoot);
+                                if (recoveryMatches.Count > 0)
+                                {
+                                    string bestMatchId = recoveryMatches[0].ProviderId;
+                                    m.Items.Add(TrackMenuHelper.CreateItem(
+                                        L.Get("Folders_SwitchSource"),
+                                        "\uE8AB",
+                                        () => PromptEditCloudSource(capturedRoot, string.Empty, bestMatchId)));
+                                }
+                            }
+                            m.Items.Add(TrackMenuHelper.CreateItem(
+                                L.Get("Folders_EditCloudSource"),
+                                "\uE70F",
+                                () => PromptEditCloudSource(capturedRoot, string.Empty)));
+                        }
+                        if (capturedRoot.IsCloudTrackedLocal)
+                        {
+                            m.Items.Add(TrackMenuHelper.CreateItem(
+                                L.Get("Folders_UpdateFromCloud"),
+                                "\uE896",
+                                () => OpenTrackedUpdate(capturedRoot, string.Empty),
+                                capturedAvailable));
+                            m.Items.Add(TrackMenuHelper.CreateItem(
+                                L.Get("Folders_EditCloudSource"),
+                                "\uE70F",
+                                () => PromptEditCloudSource(capturedRoot, string.Empty)));
+                        }
+                        if (capturedRoot.Kind == RootKind.Picked)
+                        {
+                            m.Items.Add(TrackMenuHelper.CreateItem(L.Get("Folders_LocateAgain"), "\uE8DA", async () => await PickAndRelocateAsync(rootId)));
+                        }
+                        int excludedCount = capturedRoot.ExcludedPaths?.Count ?? 0;
+                        if (excludedCount > 0)
+                        {
+                            m.Items.Add(TrackMenuHelper.CreateItem(
+                                L.Format("Folders_RestoreRemovedSubfolders", excludedCount),
+                                "\uE7A7",
+                                async () => await currentLib.RestoreExcludedFoldersAsync(rootId)));
+                        }
+                        m.Items.Add(TrackMenuHelper.CreateItem(L.Get("Folders_RemoveFolder"), "\uE74D", () => ConfirmRemoveRoot(capturedRoot)));
+                    });
+                e.Handled = true;
+                menu.PlacementTarget = card;
+                menu.IsOpen = true;
+            };
 
             ContentStack.Children.Add(card);
         }
@@ -573,10 +658,6 @@ public partial class FoldersView : UserControl
         if (root is null) return;
 
         bool isSyncing = root.IsCloud && lib.GetCloudSyncProgress(rootId) is { IsCompleted: false };
-        if (root.IsCloud)
-        {
-            lib.PrioritizeCloudFolder(rootId, _currentPath);
-        }
 
         var currentTracking = root.IsLocal ? lib.GetCloudTracking(rootId, _currentPath) : null;
         string displayFolderPath = string.IsNullOrEmpty(_currentPath)
@@ -676,11 +757,14 @@ public partial class FoldersView : UserControl
         }
 
         // Subfolders
+        var subfolderCounts = subfolders.Count > 0
+            ? lib.GetDirectSubfolderCounts(rootId, _currentPath)
+            : new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (string folderName in subfolders)
         {
             string childPath = string.IsNullOrEmpty(_currentPath) ? folderName : $"{_currentPath}/{folderName}";
             string capturedFolderName = folderName;
-            var folderTracks = lib.GetTracksUnder(rootId, childPath, history);
+            int subfolderTrackCount = subfolderCounts.GetValueOrDefault(folderName);
             var subTracking = root.IsLocal ? lib.GetCloudTracking(rootId, childPath) : null;
             bool isTrackedSubfolder = subTracking is not null && subTracking.CloudKind.IsCloud();
 
@@ -738,7 +822,7 @@ public partial class FoldersView : UserControl
 
             var countTb = new TextBlock
             {
-                Text = L.SongsCount(folderTracks.Count),
+                Text = L.SongsCount(subfolderTrackCount),
                 FontFamily = (FontFamily)FindResource("Win10Font"),
                 FontSize = 12,
                 VerticalAlignment = VerticalAlignment.Center
@@ -808,44 +892,57 @@ public partial class FoldersView : UserControl
                 _currentPath = childPath;
                 _isSelectionMode = false;
                 ClearTracksList();
+                PrioritizeCurrentCloudFolder();
                 Refresh();
                 Win10Animations.AnimateSlideX(ContentStack, 24);
             };
 
-            var folderTrackIds = folderTracks.Select(t => t.Id).ToList();
-            row.ContextMenu = TrackMenuHelper.BuildTrackMenu(
-                _ctx.Services,
-                folderTrackIds,
-                null,
-                _ctx.OpenTextPrompt,
-                menu =>
-                {
-                    if (folderTrackIds.Count > 0)
+            LibraryRoot capturedSubRoot = root;
+            bool capturedIsTracked = isTrackedSubfolder;
+            row.ContextMenu = new ContextMenu();
+            row.ContextMenuOpening += (_, e) =>
+            {
+                if (_ctx is null) return;
+                var currentLib = _ctx.Services.Library;
+                var folderTracks = currentLib.GetTracksUnder(rootId, childPath, _ctx.Services.History);
+                var folderTrackIds = folderTracks.Select(t => t.Id).ToList();
+                var menu = TrackMenuHelper.BuildTrackMenu(
+                    _ctx.Services,
+                    folderTrackIds,
+                    null,
+                    _ctx.OpenTextPrompt,
+                    m =>
                     {
-                        menu.Items.Insert(0, TrackMenuHelper.CreateItem(
-                            L.Get("Common_Play"),
-                            "\uE768",
-                            () => _ctx.Services.Player.PlayInNamedQueue(capturedFolderName, folderTrackIds)));
-                        menu.Items.Insert(1, new Separator());
-                    }
-                    menu.Items.Add(new Separator());
-                    if (isTrackedSubfolder)
-                    {
-                        menu.Items.Add(TrackMenuHelper.CreateItem(
-                            L.Get("Folders_UpdateFromCloud"),
-                            "\uE896",
-                            () => OpenTrackedUpdate(root, childPath),
-                            lib.IsAvailable(root)));
-                        menu.Items.Add(TrackMenuHelper.CreateItem(
-                            L.Get("Folders_EditCloudSource"),
-                            "\uE70F",
-                            () => PromptEditCloudSource(root, childPath)));
-                    }
-                    menu.Items.Add(TrackMenuHelper.CreateItem(
-                        L.Get("Folders_RemoveFolder"),
-                        "\uE74D",
-                        () => ConfirmRemoveSubfolder(root, childPath, navigateUpOnConfirm: false)));
-                });
+                        if (folderTrackIds.Count > 0)
+                        {
+                            m.Items.Insert(0, TrackMenuHelper.CreateItem(
+                                L.Get("Common_Play"),
+                                "\uE768",
+                                () => _ctx.Services.Player.PlayInNamedQueue(capturedFolderName, folderTrackIds)));
+                            m.Items.Insert(1, new Separator());
+                        }
+                        m.Items.Add(new Separator());
+                        if (capturedIsTracked)
+                        {
+                            m.Items.Add(TrackMenuHelper.CreateItem(
+                                L.Get("Folders_UpdateFromCloud"),
+                                "\uE896",
+                                () => OpenTrackedUpdate(capturedSubRoot, childPath),
+                                currentLib.IsAvailable(capturedSubRoot)));
+                            m.Items.Add(TrackMenuHelper.CreateItem(
+                                L.Get("Folders_EditCloudSource"),
+                                "\uE70F",
+                                () => PromptEditCloudSource(capturedSubRoot, childPath)));
+                        }
+                        m.Items.Add(TrackMenuHelper.CreateItem(
+                            L.Get("Folders_RemoveFolder"),
+                            "\uE74D",
+                            () => ConfirmRemoveSubfolder(capturedSubRoot, childPath, navigateUpOnConfirm: false)));
+                    });
+                e.Handled = true;
+                menu.PlacementTarget = row;
+                menu.IsOpen = true;
+            };
 
             ContentStack.Children.Add(row);
         }
@@ -1067,14 +1164,14 @@ public partial class FoldersView : UserControl
 
         string[] segments = string.IsNullOrEmpty(_currentPath) ? Array.Empty<string>() : _currentPath.Split('/');
         AddCrumb(L.Get("Folders_Title"), ResetToRoots, false);
-        AddCrumb(L.DisplayRootName(root), () => { _currentPath = string.Empty; _isSelectionMode = false; ClearTracksList(); Refresh(); Win10Animations.AnimateSlideX(ContentStack, -24); }, segments.Length == 0);
+        AddCrumb(L.DisplayRootName(root), () => { _currentPath = string.Empty; _isSelectionMode = false; ClearTracksList(); PrioritizeCurrentCloudFolder(); Refresh(); Win10Animations.AnimateSlideX(ContentStack, -24); }, segments.Length == 0);
 
         string accum = string.Empty;
         for (int i = 0; i < segments.Length; i++)
         {
             accum = i == 0 ? segments[i] : $"{accum}/{segments[i]}";
             string target = accum;
-            AddCrumb(segments[i], () => { _currentPath = target; _isSelectionMode = false; ClearTracksList(); Refresh(); Win10Animations.AnimateSlideX(ContentStack, -24); }, i == segments.Length - 1);
+            AddCrumb(segments[i], () => { _currentPath = target; _isSelectionMode = false; ClearTracksList(); PrioritizeCurrentCloudFolder(); Refresh(); Win10Animations.AnimateSlideX(ContentStack, -24); }, i == segments.Length - 1);
         }
     }
 

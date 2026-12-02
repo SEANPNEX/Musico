@@ -61,11 +61,13 @@ public sealed class CloudMetadataProber : IDisposable
     private readonly Func<bool> _isEnabled;
     private readonly Action<string, TrackMetadata, string?, long?> _applyEnrichment;
     private readonly HttpMessageHandler? _httpHandler;
+    private readonly Action? _onIdle;
 
     private readonly object _lock = new();
     private readonly List<string> _pendingIds = new();
     private readonly HashSet<string> _queuedOrRunningIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _failedIds = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, HttpClient> _httpClients = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _disposeCts = new();
 
     private Guid? _priorityRootId;
@@ -84,7 +86,8 @@ public sealed class CloudMetadataProber : IDisposable
         Func<Guid, LibraryRoot?> rootLookup,
         Func<bool> isEnabled,
         Action<string, TrackMetadata, string?, long?> applyEnrichment,
-        HttpMessageHandler? httpHandler = null)
+        HttpMessageHandler? httpHandler = null,
+        Action? onIdle = null)
     {
         _providerRegistry = providerRegistry ?? throw new ArgumentNullException(nameof(providerRegistry));
         _extensions = extensions;
@@ -96,6 +99,7 @@ public sealed class CloudMetadataProber : IDisposable
         _isEnabled = isEnabled ?? throw new ArgumentNullException(nameof(isEnabled));
         _applyEnrichment = applyEnrichment ?? throw new ArgumentNullException(nameof(applyEnrichment));
         _httpHandler = httpHandler;
+        _onIdle = onIdle;
     }
 
     public int PendingCount
@@ -264,6 +268,26 @@ public sealed class CloudMetadataProber : IDisposable
         }
         finally
         {
+            bool shouldFlushIdle = false;
+            lock (_lock)
+            {
+                if (_activeWorkers == 1 && (_pendingIds.Count == 0 || !_isEnabled() || _disposed))
+                {
+                    shouldFlushIdle = true;
+                }
+            }
+            if (shouldFlushIdle)
+            {
+                try
+                {
+                    _onIdle?.Invoke();
+                }
+                catch
+                {
+                    // Best-effort idle flush.
+                }
+            }
+
             TaskCompletionSource<bool>? toComplete = null;
             lock (_lock)
             {
@@ -384,7 +408,7 @@ public sealed class CloudMetadataProber : IDisposable
         string? proxy = provider.SupportsProxy && !string.IsNullOrWhiteSpace(root?.ProxyUrl)
             ? root.ProxyUrl
             : null;
-        using var http = CloudHttpHelper.CreateClient(proxy, _httpHandler, TimeSpan.FromSeconds(25));
+        var http = GetOrCreateHttpClient(proxy);
 
         var probeResult = await AudioHeaderParser.ParseFromHttpRangeAsync(
             http,
@@ -425,8 +449,27 @@ public sealed class CloudMetadataProber : IDisposable
         return path.Replace('\\', '/').Trim().Trim('/');
     }
 
+    private HttpClient GetOrCreateHttpClient(string? proxyUrl)
+    {
+        string key = proxyUrl?.Trim() ?? string.Empty;
+        lock (_lock)
+        {
+            if (_httpClients.TryGetValue(key, out var existing))
+            {
+                return existing;
+            }
+            var created = CloudHttpHelper.CreateClient(
+                string.IsNullOrEmpty(key) ? null : key,
+                _httpHandler,
+                TimeSpan.FromSeconds(25));
+            _httpClients[key] = created;
+            return created;
+        }
+    }
+
     public void Dispose()
     {
+        List<HttpClient> clientsToDispose;
         lock (_lock)
         {
             if (_disposed) return;
@@ -436,11 +479,17 @@ public sealed class CloudMetadataProber : IDisposable
                 _queuedOrRunningIds.Remove(id);
             }
             _pendingIds.Clear();
+            clientsToDispose = _httpClients.Values.ToList();
+            _httpClients.Clear();
             _idleTcs?.TrySetResult(true);
             _idleTcs = null;
         }
 
         _disposeCts.Cancel();
         _disposeCts.Dispose();
+        foreach (var client in clientsToDispose)
+        {
+            client.Dispose();
+        }
     }
 }

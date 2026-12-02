@@ -795,4 +795,155 @@ public sealed class CloudMetadataParsingTests
         }
         return ms.ToArray();
     }
+
+    [Fact]
+    public async Task LargeGoogleDriveOAuthImportSkipsSubfolderMetadataAndFlushesDeferredEnrichment()
+    {
+        string stateDir = TestHelpers.MakeTempDir();
+        string musicDir = TestHelpers.MakeTempDir();
+
+        const int folderCount = 120;
+        const int tracksPerFolder = 10;
+        byte[] sampleFlac = CreateMinimalFlacWithTags("Probed Song", "Probed Artist", "Probed Album");
+
+        int rootMetaCalls = 0;
+        int subfolderMetaCalls = 0;
+
+        var handler = new StubHttpHandler((req, ct) =>
+        {
+            string uri = req.RequestUri!.AbsoluteUri;
+
+            // OAuth file metadata call: GET /drive/v3/files/{id}?fields=...
+            if (uri.StartsWith("https://www.googleapis.com/drive/v3/files/bigRoot?", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref rootMetaCalls);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"id":"bigRoot","name":"Big Library","mimeType":"application/vnd.google-apps.folder"}""", Encoding.UTF8, "application/json")
+                });
+            }
+            if (uri.StartsWith("https://www.googleapis.com/drive/v3/files/sub_", StringComparison.Ordinal) &&
+                !uri.Contains("alt=media", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref subfolderMetaCalls);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"id":"sub_x","name":"Sub","mimeType":"application/vnd.google-apps.folder"}""", Encoding.UTF8, "application/json")
+                });
+            }
+
+            // OAuth folder list call: GET /drive/v3/files?q=...
+            if (uri.StartsWith("https://www.googleapis.com/drive/v3/files?q=", StringComparison.Ordinal))
+            {
+                if (uri.Contains("bigRoot", StringComparison.Ordinal))
+                {
+                    var items = Enumerable.Range(0, folderCount)
+                        .Select(i => new { id = $"sub_{i:D3}", name = $"Album {i:D3}", mimeType = GoogleDriveClient.FolderMimeType });
+                    string json = JsonSerializer.Serialize(new { files = items });
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(json, Encoding.UTF8, "application/json")
+                    });
+                }
+
+                int subIdxStart = uri.IndexOf("sub_", StringComparison.Ordinal);
+                if (subIdxStart >= 0)
+                {
+                    string subId = uri.Substring(subIdxStart, 7);
+                    var items = Enumerable.Range(0, tracksPerFolder)
+                        .Select(j => new
+                        {
+                            id = $"{subId}_t{j:D2}",
+                            name = $"{j + 1:D2} - Track {j + 1}.flac",
+                            mimeType = "audio/flac",
+                            size = sampleFlac.Length.ToString()
+                        });
+                    string json = JsonSerializer.Serialize(new { files = items });
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(json, Encoding.UTF8, "application/json")
+                    });
+                }
+            }
+
+            // OAuth alt=media range probe (only probe first 2 tracks cleanly; 500 others to keep test fast)
+            if (uri.Contains("alt=media", StringComparison.Ordinal))
+            {
+                if (uri.Contains("/sub_000_t00?", StringComparison.Ordinal) || uri.Contains("/sub_000_t01?", StringComparison.Ordinal))
+                {
+                    var range = req.Headers.Range?.Ranges.FirstOrDefault();
+                    long from = range?.From ?? 0;
+                    long to = Math.Min(sampleFlac.Length - 1, range?.To ?? (sampleFlac.Length - 1));
+                    int len = (int)(to - from + 1);
+                    byte[] slice = new byte[len];
+                    Array.Copy(sampleFlac, from, slice, 0, len);
+                    var resp = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                    {
+                        Content = new ByteArrayContent(slice)
+                    };
+                    resp.Content.Headers.ContentType = new MediaTypeHeaderValue("audio/flac");
+                    resp.Content.Headers.ContentRange = new ContentRangeHeaderValue(from, to, sampleFlac.Length);
+                    return Task.FromResult(resp);
+                }
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+
+        var gdrive = new GoogleDriveClient(handler, oauthTokenProvider: (_, _) => Task.FromResult<string?>("test-oauth-token"));
+        var artwork = new ArtworkCache(Path.Combine(stateDir, "Artwork"));
+        var cloudCache = new CloudAudioCache(Path.Combine(stateDir, "CloudCache"));
+        using var store = new LibraryStore(
+            stateDir,
+            musicDir,
+            new TagLibMetadataReader(),
+            artwork,
+            cloudCache: cloudCache,
+            googleDriveClient: gdrive,
+            probeHandler: handler);
+
+        // Disable automatic prober during crawl timing test, then probe targeted tracks explicitly.
+        store.SetCloudMetadataProbeEnabled(false);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var root = await store.AddCloudRootAsync("https://drive.google.com/drive/folders/bigRoot");
+        await store.WaitForCloudSyncAsync(root.Id).WaitAsync(TimeSpan.FromSeconds(10));
+        sw.Stop();
+
+        Assert.Equal(folderCount * tracksPerFolder, store.Tracks.Count);
+        Assert.Equal(1, rootMetaCalls);
+        Assert.Equal(0, subfolderMetaCalls);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"Large Drive sync took too long: {sw.Elapsed}");
+
+        var subfolderCounts = store.GetDirectSubfolderCounts(root.Id, string.Empty);
+        Assert.Equal(folderCount, subfolderCounts.Count);
+        Assert.All(subfolderCounts.Values, c => Assert.Equal(tracksPerFolder, c));
+
+        // Now verify deferred prober enrichment flushes to Tracks, Albums, Artists, and library.json on idle.
+        store.SetCloudMetadataProbeEnabled(true);
+        var probeTargets = store.Tracks.Where(t => t.RemoteTrackId is "sub_000_t00" or "sub_000_t01").ToList();
+        Assert.Equal(2, probeTargets.Count);
+        store.MetadataProber.Enqueue(probeTargets);
+        await store.MetadataProber.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+        var enriched0 = store.Tracks.Single(t => t.RemoteTrackId == "sub_000_t00");
+        Assert.Equal("Probed Song", enriched0.Title);
+        Assert.Equal("Probed Artist", enriched0.Artist);
+        Assert.Contains(store.Albums, a => a.Title == "Probed Album");
+        Assert.Contains("Probed Artist", store.Artists);
+
+        // Reload from disk to verify deferred save flushed before WaitForIdleAsync resolved.
+        using var reloaded = new LibraryStore(
+            stateDir,
+            musicDir,
+            new TagLibMetadataReader(),
+            artwork,
+            cloudCache: cloudCache,
+            googleDriveClient: gdrive,
+            probeHandler: handler);
+        var persisted0 = reloaded.Tracks.Single(t => t.RemoteTrackId == "sub_000_t00");
+        Assert.Equal("Probed Song", persisted0.Title);
+        Assert.Equal("Probed Artist", persisted0.Artist);
+    }
 }

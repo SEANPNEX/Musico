@@ -28,6 +28,7 @@ public partial class TrackRowControl : UserControl
     private Action<int, int>? _onDropReorder;
     private Point _dragStartPoint;
     private bool _dragArmed;
+    private Func<ContextMenu>? _singleContextMenuFactory;
 
     public Func<ContextMenu?>? MultiSelectContextMenuFactory { get; set; }
     public Track? BoundTrack { get; private set; }
@@ -82,7 +83,7 @@ public partial class TrackRowControl : UserControl
             StateGlyph.Visibility = Visibility.Collapsed;
         }
 
-        ContextMenu = TrackMenuHelper.BuildTrackMenu(
+        _singleContextMenuFactory = () => TrackMenuHelper.BuildTrackMenu(
             services,
             [track.Id],
             track.IsEphemeral ? null : track.Id,
@@ -95,6 +96,7 @@ public partial class TrackRowControl : UserControl
             openDeleteChoice: openDeleteChoice,
             showToast: showToast,
             openBatchTagEdit: openBatchTagEdit);
+        ContextMenu ??= new ContextMenu();
     }
 
     public void SetSelectionState(bool isSelected, bool selectionModeActive, Action? onSelectionToggle = null)
@@ -312,6 +314,13 @@ public partial class TrackRowControl : UserControl
             e.Handled = true;
             multiMenu.PlacementTarget = this;
             multiMenu.IsOpen = true;
+            return;
+        }
+        if (_singleContextMenuFactory?.Invoke() is { } singleMenu)
+        {
+            e.Handled = true;
+            singleMenu.PlacementTarget = this;
+            singleMenu.IsOpen = true;
         }
     }
 }

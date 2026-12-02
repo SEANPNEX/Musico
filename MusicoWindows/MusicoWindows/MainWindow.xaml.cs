@@ -11,6 +11,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using MusicoWindows.Controls;
 using MusicoWindows.Core;
 using MusicoWindows.Localization;
@@ -39,6 +40,7 @@ public partial class MainWindow : Window
     private Guid? _activePlaylistId;
     private string? _cachedBgImagePath;
     private DateTime _cachedBgImageWriteUtc;
+    private bool _dynamicPlaylistsRefreshQueued;
 
     public MainWindow(AppServices services, bool isSmokeTest = false)
     {
@@ -273,7 +275,6 @@ public partial class MainWindow : Window
     {
         if (e.PropertyName is nameof(LibraryStore.Playlists) or nameof(LibraryStore.Favourites) or nameof(LibraryStore.Tracks))
         {
-            RebuildDynamicPlaylists();
             if (e.PropertyName == nameof(LibraryStore.Playlists) &&
                 _activeRoute == "user-playlist" &&
                 _activePlaylistId is Guid pid &&
@@ -281,6 +282,16 @@ public partial class MainWindow : Window
             {
                 NavPlaylists.IsChecked = true;
                 NavigateTo("playlists");
+            }
+
+            if (!_dynamicPlaylistsRefreshQueued)
+            {
+                _dynamicPlaylistsRefreshQueued = true;
+                Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+                {
+                    _dynamicPlaylistsRefreshQueued = false;
+                    RebuildDynamicPlaylists();
+                }));
             }
         }
     }

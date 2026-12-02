@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http;
@@ -63,14 +64,25 @@ public sealed class LibraryStore : ObservableStore, IDisposable
     }
 
     private readonly object _cloudSyncLock = new();
+    private readonly object _libraryMutationLock = new();
+    private readonly object _diskSaveLock = new();
+    private readonly object _saveScheduleLock = new();
+    private readonly object _enrichmentFlushLock = new();
     private readonly Dictionary<Guid, ActiveCloudSync> _activeCloudSyncs = new();
     private readonly Dictionary<Guid, CloudSyncProgress> _cloudSyncProgress = new();
     private readonly Dictionary<Guid, HashSet<string>> _knownCloudSubfolders = new();
 
     private readonly Dictionary<Guid, string> _rootPaths = new();
-    private Dictionary<string, Track> _byId = new();
+    private ConcurrentDictionary<string, Track> _byId = new(StringComparer.Ordinal);
     private readonly object _ephemeralLock = new();
     private Dictionary<string, Track> _ephemeralTracks = new(StringComparer.Ordinal);
+    private bool _saveDirty;
+    private Timer? _saveDebounceTimer;
+    private bool _enrichmentPublishDirty;
+    private Timer? _enrichmentFlushTimer;
+    private Guid? _lastPrioritizedRootId;
+    private string? _lastPrioritizedFolderPath;
+    private bool _disposed;
 
     private List<LibraryRoot> _roots = new();
     private List<Track> _tracks = new();
@@ -127,8 +139,13 @@ public sealed class LibraryStore : ObservableStore, IDisposable
             rootLookup: GetRoot,
             isEnabled: () => _probeSettings.IsEnabled,
             applyEnrichment: (trackId, meta, artKey, totalBytes) =>
-                ApplyCloudEnrichment(trackId, meta, artKey, totalBytes),
-            httpHandler: probeHandler);
+                ApplyCloudEnrichment(trackId, meta, artKey, totalBytes, deferIndexAndSave: true),
+            httpHandler: probeHandler,
+            onIdle: () =>
+            {
+                FlushPendingEnrichmentPublish(saveImmediately: true);
+                FlushPendingLibrarySave();
+            });
 
         var file = Persistence.Load<LibraryFile>(LibraryPath);
         _rereadAll = file is not null && file.ReaderVersion != CurrentReaderVersion;
@@ -236,8 +253,30 @@ public sealed class LibraryStore : ObservableStore, IDisposable
 
     private void SaveLibrary()
     {
+        lock (_saveScheduleLock)
+        {
+            _saveDirty = false;
+        }
+
         try
         {
+            List<LibraryRoot> rootsSnapshot;
+            List<Track> tracksSnapshot;
+            Dictionary<string, TrackMetadataOverride> overridesSnapshot;
+            Dictionary<string, FolderViewPrefs> prefsSnapshot;
+            bool rereadAll;
+            bool appFolderRemoved;
+
+            lock (_libraryMutationLock)
+            {
+                rootsSnapshot = new List<LibraryRoot>(_roots);
+                tracksSnapshot = new List<Track>(_tracks);
+                overridesSnapshot = new Dictionary<string, TrackMetadataOverride>(_metadataOverrides, StringComparer.Ordinal);
+                prefsSnapshot = new Dictionary<string, FolderViewPrefs>(_folderPrefs, StringComparer.Ordinal);
+                rereadAll = _rereadAll;
+                appFolderRemoved = _appFolderRemoved;
+            }
+
             Dictionary<string, Track>? ephemeralSnapshot = null;
             lock (_ephemeralLock)
             {
@@ -247,21 +286,97 @@ public sealed class LibraryStore : ObservableStore, IDisposable
                 }
             }
 
-            Persistence.Save(new LibraryFile
+            lock (_diskSaveLock)
             {
-                Roots = _roots,
-                Tracks = _tracks,
-                EphemeralTracks = ephemeralSnapshot,
-                ReaderVersion = _rereadAll ? null : CurrentReaderVersion,
-                AppFolderRemoved = _appFolderRemoved ? true : null,
-                MetadataOverrides = _metadataOverrides,
-                FolderPrefs = _folderPrefs
-            }, LibraryPath);
+                Persistence.Save(new LibraryFile
+                {
+                    Roots = rootsSnapshot,
+                    Tracks = tracksSnapshot,
+                    EphemeralTracks = ephemeralSnapshot,
+                    ReaderVersion = rereadAll ? null : CurrentReaderVersion,
+                    AppFolderRemoved = appFolderRemoved ? true : null,
+                    MetadataOverrides = overridesSnapshot,
+                    FolderPrefs = prefsSnapshot
+                }, LibraryPath);
+            }
         }
         catch
         {
             // Best-effort persistence on background/shutdown.
         }
+    }
+
+    private void ScheduleLibrarySave()
+    {
+        lock (_saveScheduleLock)
+        {
+            if (_disposed) return;
+            _saveDirty = true;
+            if (_saveDebounceTimer is null)
+            {
+                _saveDebounceTimer = new Timer(_ => FlushPendingLibrarySave(), null, 1500, Timeout.Infinite);
+            }
+            else
+            {
+                _saveDebounceTimer.Change(1500, Timeout.Infinite);
+            }
+        }
+    }
+
+    internal void FlushPendingLibrarySave()
+    {
+        bool shouldSave;
+        lock (_saveScheduleLock)
+        {
+            shouldSave = _saveDirty;
+            _saveDirty = false;
+        }
+        if (shouldSave)
+        {
+            SaveLibrary();
+        }
+    }
+
+    private void ScheduleEnrichmentPublish()
+    {
+        lock (_enrichmentFlushLock)
+        {
+            if (_disposed) return;
+            _enrichmentPublishDirty = true;
+            if (_enrichmentFlushTimer is null)
+            {
+                _enrichmentFlushTimer = new Timer(_ => FlushPendingEnrichmentPublish(saveImmediately: false), null, 600, Timeout.Infinite);
+            }
+            else
+            {
+                _enrichmentFlushTimer.Change(600, Timeout.Infinite);
+            }
+        }
+    }
+
+    internal void FlushPendingEnrichmentPublish(bool saveImmediately = false)
+    {
+        bool shouldFlush;
+        lock (_enrichmentFlushLock)
+        {
+            shouldFlush = _enrichmentPublishDirty;
+            _enrichmentPublishDirty = false;
+        }
+        if (!shouldFlush)
+        {
+            if (saveImmediately)
+            {
+                FlushPendingLibrarySave();
+            }
+            return;
+        }
+
+        List<Track> snapshot;
+        lock (_libraryMutationLock)
+        {
+            snapshot = new List<Track>(_tracks);
+        }
+        Publish(snapshot, saveToDisk: saveImmediately);
     }
 
     private void SavePlaylists()
@@ -1252,15 +1367,37 @@ public sealed class LibraryStore : ObservableStore, IDisposable
 
     public void PrioritizeCloudFolder(Guid rootId, string path)
     {
+        string normPath = LibraryRoot.NormalizeFolderPath(path);
         CloudTreeTraversalHandle? handle;
+        bool isSameSelection;
         lock (_cloudSyncLock)
         {
             _activeCloudSyncs.TryGetValue(rootId, out var active);
             handle = active?.Handle;
+            isSameSelection = _lastPrioritizedRootId == rootId &&
+                              string.Equals(_lastPrioritizedFolderPath, normPath, StringComparison.OrdinalIgnoreCase);
+            _lastPrioritizedRootId = rootId;
+            _lastPrioritizedFolderPath = normPath;
         }
-        handle?.PrioritizeFolder(path);
-        MetadataProber.SetPrioritizedFolder(rootId, path);
-        EnqueueCloudMetadataProbing(_tracks.Where(t => t.RootId == rootId));
+
+        handle?.PrioritizeFolder(normPath);
+        MetadataProber.SetPrioritizedFolder(rootId, normPath);
+
+        if (isSameSelection) return;
+
+        string prefix = string.IsNullOrEmpty(normPath) ? string.Empty : normPath + "/";
+        List<Track> folderTracks;
+        lock (_libraryMutationLock)
+        {
+            folderTracks = _tracks
+                .Where(t => t.RootId == rootId &&
+                            (string.IsNullOrEmpty(prefix) || t.RelativePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+        }
+        if (folderTracks.Count > 0)
+        {
+            EnqueueCloudMetadataProbing(folderTracks);
+        }
     }
 
     public Task WaitForCloudSyncAsync(Guid rootId)
@@ -1688,31 +1825,50 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         long lastUiNotifyMs = 0;
         int discoveredCount = initialTracks.Count;
 
-        void FlushPendingTracksLocked(bool force)
+        void FlushTracksBatch(List<Track> batchToFlush, bool forceNotify, bool saveToDisk)
         {
             if (!_roots.Any(r => r.Id == root.Id))
             {
-                pendingNewTracks.Clear();
                 return;
             }
 
-            if (pendingNewTracks.Count > 0)
+            if (batchToFlush.Count > 0)
             {
-                var existingById = new HashSet<string>(_tracks.Select(t => t.Id), StringComparer.Ordinal);
-                var toAdd = pendingNewTracks.Where(t => existingById.Add(t.Id)).ToList();
-                pendingNewTracks.Clear();
-                if (toAdd.Count > 0)
+                List<Track>? merged = null;
+                lock (_libraryMutationLock)
                 {
-                    Publish([.. _tracks, .. toAdd]);
+                    if (!_roots.Any(r => r.Id == root.Id)) return;
+                    var existingById = new HashSet<string>(_tracks.Select(t => t.Id), StringComparer.Ordinal);
+                    var toAdd = new List<Track>(batchToFlush.Count);
+                    foreach (var track in batchToFlush)
+                    {
+                        if (existingById.Add(track.Id))
+                        {
+                            toAdd.Add(track);
+                        }
+                    }
+                    if (toAdd.Count > 0)
+                    {
+                        merged = new List<Track>(_tracks.Count + toAdd.Count);
+                        merged.AddRange(_tracks);
+                        merged.AddRange(toAdd);
+                    }
                 }
-                else if (force)
+
+                if (merged is not null)
+                {
+                    Publish(merged, saveToDisk: saveToDisk);
+                }
+                else if (forceNotify)
                 {
                     OnPropertyChanged(nameof(Tracks));
+                    if (saveToDisk) SaveLibrary();
                 }
             }
-            else if (force)
+            else if (forceNotify)
             {
                 OnPropertyChanged(nameof(Tracks));
+                if (saveToDisk) SaveLibrary();
             }
         }
 
@@ -1724,6 +1880,7 @@ public sealed class LibraryStore : ObservableStore, IDisposable
                 if (!_roots.Any(r => r.Id == root.Id)) return;
 
                 var batchTracks = BuildCloudTracksSync(root, provider, batch.Items, root.Name);
+                List<Track>? toFlush = null;
                 bool shouldNotify = false;
                 lock (_cloudSyncLock)
                 {
@@ -1755,38 +1912,74 @@ public sealed class LibraryStore : ObservableStore, IDisposable
                         CurrentFolderPath: batch.FolderRelativePath);
 
                     long nowMs = syncTimer.ElapsedMilliseconds;
-                    if (batch.IsComplete || pendingNewTracks.Count >= 100 || (nowMs - lastUiNotifyMs) >= 300)
+                    if (batch.IsComplete || pendingNewTracks.Count >= 250 || (nowMs - lastUiNotifyMs) >= 750)
                     {
                         lastUiNotifyMs = nowMs;
                         shouldNotify = true;
-                        FlushPendingTracksLocked(force: batch.IsComplete);
+                        if (pendingNewTracks.Count > 0)
+                        {
+                            toFlush = new List<Track>(pendingNewTracks);
+                            pendingNewTracks.Clear();
+                        }
                     }
                 }
 
                 if (shouldNotify)
                 {
+                    if (toFlush is not null)
+                    {
+                        FlushTracksBatch(toFlush, forceNotify: batch.IsComplete, saveToDisk: false);
+                    }
+                    else if (batch.IsComplete)
+                    {
+                        OnPropertyChanged(nameof(Tracks));
+                    }
                     OnPropertyChanged(nameof(CloudSyncProgress));
-                    EnqueueCloudMetadataProbing(_tracks.Where(t => t.RootId == root.Id));
                 }
             }, ct).ConfigureAwait(false);
 
+            List<Track> remainingToFlush;
+            bool rootStillPresent;
             lock (_cloudSyncLock)
             {
-                if (_roots.Any(r => r.Id == root.Id))
-                {
-                    FlushPendingTracksLocked(force: true);
-                    _cloudSyncProgress[root.Id] = new CloudSyncProgress(
-                        RootId: root.Id,
-                        FoldersDone: finalResult.Items.Count > 0 ? Math.Max(1, _cloudSyncProgress.GetValueOrDefault(root.Id)?.FoldersDone ?? 1) : 1,
-                        FoldersTotal: Math.Max(1, _cloudSyncProgress.GetValueOrDefault(root.Id)?.FoldersTotal ?? 1),
-                        TracksDiscovered: _tracks.Count(t => t.RootId == root.Id),
-                        IsCompleted: true);
-                    UpdateCloudRootSynced(root.Id, finalResult.Title);
-                    SaveLibrary();
-                }
+                rootStillPresent = _roots.Any(r => r.Id == root.Id);
+                remainingToFlush = new List<Track>(pendingNewTracks);
+                pendingNewTracks.Clear();
             }
-            OnPropertyChanged(nameof(CloudSyncProgress));
-            EnqueueCloudMetadataProbing(_tracks.Where(t => t.RootId == root.Id));
+
+            if (rootStillPresent)
+            {
+                FlushTracksBatch(remainingToFlush, forceNotify: true, saveToDisk: false);
+                int finalTrackCount;
+                List<Track> rootTracksSnapshot;
+                lock (_libraryMutationLock)
+                {
+                    rootTracksSnapshot = _tracks.Where(t => t.RootId == root.Id).ToList();
+                    finalTrackCount = rootTracksSnapshot.Count;
+                }
+
+                lock (_cloudSyncLock)
+                {
+                    if (_roots.Any(r => r.Id == root.Id))
+                    {
+                        _cloudSyncProgress[root.Id] = new CloudSyncProgress(
+                            RootId: root.Id,
+                            FoldersDone: finalResult.Items.Count > 0 ? Math.Max(1, _cloudSyncProgress.GetValueOrDefault(root.Id)?.FoldersDone ?? 1) : 1,
+                            FoldersTotal: Math.Max(1, _cloudSyncProgress.GetValueOrDefault(root.Id)?.FoldersTotal ?? 1),
+                            TracksDiscovered: finalTrackCount,
+                            IsCompleted: true);
+                    }
+                }
+
+                UpdateCloudRootSynced(root.Id, finalResult.Title);
+                SaveLibrary();
+                OnPropertyChanged(nameof(CloudSyncProgress));
+                EnqueueCloudMetadataProbing(rootTracksSnapshot);
+            }
+            else
+            {
+                OnPropertyChanged(nameof(CloudSyncProgress));
+            }
         }
         catch (OperationCanceledException)
         {
@@ -1794,14 +1987,17 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         }
         catch
         {
+            List<Track> remainingToFlush;
             lock (_cloudSyncLock)
             {
-                FlushPendingTracksLocked(force: true);
+                remainingToFlush = new List<Track>(pendingNewTracks);
+                pendingNewTracks.Clear();
                 if (_cloudSyncProgress.TryGetValue(root.Id, out var prev))
                 {
                     _cloudSyncProgress[root.Id] = prev with { IsCompleted = true };
                 }
             }
+            FlushTracksBatch(remainingToFlush, forceNotify: true, saveToDisk: true);
             OnPropertyChanged(nameof(CloudSyncProgress));
         }
         finally
@@ -3001,10 +3197,16 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         return ApplyCloudEnrichment(trackId, enrichment.Value.Meta, enrichment.Value.ArtworkKey, TryGetFileLength(filePath));
     }
 
-    internal Track? ApplyCloudEnrichment(string trackId, TrackMetadata meta, string? artKey, long? remoteFileSize = null)
+    internal Track? ApplyCloudEnrichment(
+        string trackId,
+        TrackMetadata meta,
+        string? artKey,
+        long? remoteFileSize = null,
+        bool deferIndexAndSave = false)
     {
         Track? enriched;
-        lock (_cloudSyncLock)
+        List<Track>? immediatePublishTracks = null;
+        lock (_libraryMutationLock)
         {
             var current = GetTrack(trackId);
             if (current is null || !current.IsCloud) return null;
@@ -3012,8 +3214,27 @@ public sealed class LibraryStore : ObservableStore, IDisposable
             enriched = ApplyCloudEnrichmentToTrack(current, meta, artKey, remoteFileSize);
             if (Equals(enriched, current)) return current;
 
-            var nextTracks = _tracks.Select(t => t.Id == trackId ? enriched : t).ToList();
-            Publish(nextTracks);
+            int idx = _tracks.FindIndex(t => t.Id == trackId);
+            if (idx < 0) return null;
+
+            var nextTracks = new List<Track>(_tracks);
+            nextTracks[idx] = enriched;
+            _tracks = nextTracks;
+            _byId[trackId] = enriched;
+
+            if (!deferIndexAndSave)
+            {
+                immediatePublishTracks = nextTracks;
+            }
+        }
+
+        if (immediatePublishTracks is not null)
+        {
+            Publish(immediatePublishTracks, saveToDisk: true);
+        }
+        else
+        {
+            ScheduleEnrichmentPublish();
         }
 
         TrackUpdated?.Invoke(enriched);
@@ -3213,16 +3434,28 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         return $"{safe}{ext}";
     }
 
-    private void Publish(IEnumerable<Track> list)
+    private void Publish(IEnumerable<Track> list, bool saveToDisk = true)
     {
-        var activeRoots = _roots.ToDictionary(r => r.Id);
-        _tracks = list
-            .Where(t => activeRoots.TryGetValue(t.RootId, out var r) && !r.IsExcluded(t.RelativePath))
-            .OrderBy(t => t.Title, StringComparer.CurrentCultureIgnoreCase)
-            .ToList();
-        RebuildIndex();
+        lock (_libraryMutationLock)
+        {
+            var activeRoots = _roots.ToDictionary(r => r.Id);
+            _tracks = list
+                .Where(t => activeRoots.TryGetValue(t.RootId, out var r) && !r.IsExcluded(t.RelativePath))
+                .OrderBy(t => t.Title, StringComparer.CurrentCultureIgnoreCase)
+                .ToList();
+            RebuildIndexLocked();
+        }
+        OnPropertyChanged(nameof(Albums));
+        OnPropertyChanged(nameof(Artists));
         OnPropertyChanged(nameof(Tracks));
-        SaveLibrary();
+        if (saveToDisk)
+        {
+            SaveLibrary();
+        }
+        else
+        {
+            ScheduleLibrarySave();
+        }
     }
 
     private Track MakeTrack(LibraryRoot root, ScannedFile file, TrackMetadata metadata, string? artworkKey, DateTimeOffset dateAdded)
@@ -3330,8 +3563,27 @@ public sealed class LibraryStore : ObservableStore, IDisposable
 
     public void Dispose()
     {
+        _disposed = true;
         _providerRegistry.Changed -= OnCloudProvidersChanged;
+        Timer? saveTimer;
+        lock (_saveScheduleLock)
+        {
+            saveTimer = _saveDebounceTimer;
+            _saveDebounceTimer = null;
+        }
+        saveTimer?.Dispose();
+
+        Timer? enrichTimer;
+        lock (_enrichmentFlushLock)
+        {
+            enrichTimer = _enrichmentFlushTimer;
+            _enrichmentFlushTimer = null;
+        }
+        enrichTimer?.Dispose();
+
         MetadataProber.Dispose();
+        FlushPendingEnrichmentPublish(saveImmediately: true);
+        FlushPendingLibrarySave();
     }
 
     public Task<int> BatchUpdateTrackMetadataAsync(
@@ -3597,7 +3849,17 @@ public sealed class LibraryStore : ObservableStore, IDisposable
 
     private void RebuildIndex()
     {
-        var byId = new Dictionary<string, Track>(_tracks.Count);
+        lock (_libraryMutationLock)
+        {
+            RebuildIndexLocked();
+        }
+        OnPropertyChanged(nameof(Albums));
+        OnPropertyChanged(nameof(Artists));
+    }
+
+    private void RebuildIndexLocked()
+    {
+        var byId = new ConcurrentDictionary<string, Track>(StringComparer.Ordinal);
         var groups = new Dictionary<string, List<Track>>();
 
         foreach (var track in _tracks)
@@ -3639,9 +3901,6 @@ public sealed class LibraryStore : ObservableStore, IDisposable
             .Distinct(StringComparer.Ordinal)
             .OrderBy(a => a, StringComparer.CurrentCultureIgnoreCase)
             .ToList();
-
-        OnPropertyChanged(nameof(Albums));
-        OnPropertyChanged(nameof(Artists));
     }
 
     public Track? GetTrack(string id)
@@ -3877,6 +4136,30 @@ public sealed class LibraryStore : ObservableStore, IDisposable
             folders.OrderBy(f => f, StringComparer.CurrentCultureIgnoreCase).ToList(),
             orderedDirect
         );
+    }
+
+    /// <summary>Computes recursive track counts for each direct subfolder under (rootId, path) in a single pass.</summary>
+    public Dictionary<string, int> GetDirectSubfolderCounts(Guid rootId, string path)
+    {
+        string normPath = LibraryRoot.NormalizeFolderPath(path);
+        string prefix = string.IsNullOrEmpty(normPath) ? string.Empty : normPath + "/";
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        var snapshot = _tracks;
+
+        foreach (var track in snapshot)
+        {
+            if (track.RootId != rootId || !track.RelativePath.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            string rest = track.RelativePath[prefix.Length..];
+            int slash = rest.IndexOf('/');
+            if (slash > 0)
+            {
+                string directFolder = rest[..slash];
+                counts.TryGetValue(directFolder, out int count);
+                counts[directFolder] = count + 1;
+            }
+        }
+
+        return counts;
     }
 
     /// <summary>Every song in a folder and its subfolders, respecting persisted folder sort/custom order when present.</summary>

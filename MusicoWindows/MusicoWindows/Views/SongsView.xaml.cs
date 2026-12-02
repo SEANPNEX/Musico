@@ -7,6 +7,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using MusicoWindows.Cloud;
 using MusicoWindows.Controls;
 using MusicoWindows.Converters;
@@ -63,6 +64,7 @@ public partial class SongsView : UserControl
     private CloudSearchController? _searchController;
     private SongSort _sort = SongSort.Title;
     private SearchField _searchField = SearchField.Keyword;
+    private bool _refreshQueued;
     private bool _isProgrammaticSearch;
     private bool _suppressSortSelection;
     private bool _suppressSourceSelection;
@@ -190,9 +192,24 @@ public partial class SongsView : UserControl
         {
             if (_searchController?.IsCloudMode != true)
             {
-                Refresh();
+                ScheduleCoalescedRefresh();
             }
         }
+    }
+
+    private void ScheduleCoalescedRefresh()
+    {
+        if (_refreshQueued) return;
+        _refreshQueued = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            _refreshQueued = false;
+            if (_ctx is null) return;
+            if (_searchController?.IsCloudMode != true)
+            {
+                Refresh();
+            }
+        }));
     }
 
     private void OnPlayerChanged(object? sender, PropertyChangedEventArgs e)

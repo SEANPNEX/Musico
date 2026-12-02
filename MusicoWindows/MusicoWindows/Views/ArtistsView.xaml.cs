@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using MusicoWindows.Controls;
 using MusicoWindows.Localization;
 using MusicoWindows.Stores;
@@ -14,6 +15,7 @@ namespace MusicoWindows.Views;
 public partial class ArtistsView : UserControl
 {
     private ViewContext? _ctx;
+    private bool _refreshQueued;
 
     public ArtistsView()
     {
@@ -43,8 +45,16 @@ public partial class ArtistsView : UserControl
 
     private void OnLibraryChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(LibraryStore.Artists) or nameof(LibraryStore.Tracks))
-            Refresh();
+        if (e.PropertyName is nameof(LibraryStore.Artists))
+        {
+            if (_refreshQueued) return;
+            _refreshQueued = true;
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                _refreshQueued = false;
+                Refresh();
+            }));
+        }
     }
 
     public void Refresh()

@@ -6,6 +6,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using MusicoWindows.Controls;
 using MusicoWindows.Localization;
 using MusicoWindows.Models;
@@ -18,6 +19,7 @@ public partial class AlbumsView : UserControl
     private ViewContext? _ctx;
     private bool _isSelectionMode;
     private bool _suppressSelectionChanged;
+    private bool _refreshQueued;
 
     public AlbumsView()
     {
@@ -47,8 +49,16 @@ public partial class AlbumsView : UserControl
 
     private void OnLibraryChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(LibraryStore.Albums) or nameof(LibraryStore.Tracks))
-            Refresh();
+        if (e.PropertyName is nameof(LibraryStore.Albums))
+        {
+            if (_refreshQueued) return;
+            _refreshQueued = true;
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                _refreshQueued = false;
+                Refresh();
+            }));
+        }
     }
 
     public void Refresh()
