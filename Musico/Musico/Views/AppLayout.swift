@@ -22,3 +22,41 @@ enum AppLayout: Equatable {
 enum SidePanel: String {
     case queue, lyrics
 }
+
+/// Computes fixed-size grid columns on wide screens so toggling the inspector does not resize cards.
+struct StableCardGridLayout: Equatable {
+    let cardWidth: CGFloat
+    let horizontalSpacing: CGFloat
+    let compactMinimumWidth: CGFloat
+
+    static let playlists = StableCardGridLayout(cardWidth: 176, horizontalSpacing: 18, compactMinimumWidth: 156)
+    static let albums = StableCardGridLayout(cardWidth: 168, horizontalSpacing: 16, compactMinimumWidth: 150)
+
+    static func usesFixedCardSize(compactWidth: Bool, isMacCatalyst: Bool) -> Bool {
+        isMacCatalyst || !compactWidth
+    }
+
+    func columnCount(forAvailableWidth availableWidth: CGFloat) -> Int {
+        guard availableWidth.isFinite, availableWidth > 0 else { return 1 }
+        return max(1, Int(floor((availableWidth + horizontalSpacing) / (cardWidth + horizontalSpacing))))
+    }
+
+    func resolvedCardWidth(forAvailableWidth availableWidth: CGFloat) -> CGFloat {
+        guard availableWidth.isFinite, availableWidth > 0 else { return cardWidth }
+        return min(cardWidth, availableWidth)
+    }
+
+    func columns(forAvailableWidth availableWidth: CGFloat, usesFixedSize: Bool) -> [GridItem] {
+        guard usesFixedSize else {
+            return [GridItem(.adaptive(minimum: compactMinimumWidth), spacing: horizontalSpacing)]
+        }
+        guard availableWidth > 0 else {
+            return [GridItem(.adaptive(minimum: cardWidth, maximum: cardWidth), spacing: horizontalSpacing)]
+        }
+        let width = resolvedCardWidth(forAvailableWidth: availableWidth)
+        return Array(
+            repeating: GridItem(.fixed(width), spacing: horizontalSpacing, alignment: .top),
+            count: columnCount(forAvailableWidth: availableWidth)
+        )
+    }
+}

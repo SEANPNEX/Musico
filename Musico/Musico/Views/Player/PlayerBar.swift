@@ -294,12 +294,15 @@ struct PlayerBar: View {
             width: 36,
             height: 32
         ) {
-            withAnimation(MusicoMotion.panelToggle(reduceMotion: reduceMotion)) {
-                if panel == .queue && isQueueMainActive {
-                    sidePanel = nil
-                } else {
-                    sidePanel = isOn ? nil : panel
+            let nextPanel: SidePanel? = (panel == .queue && isQueueMainActive) ? nil : (isOn ? nil : panel)
+            if reduceMotion {
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    sidePanel = nextPanel
                 }
+            } else {
+                sidePanel = nextPanel
             }
         }
         .contentTransition(.symbolEffect(.replace))

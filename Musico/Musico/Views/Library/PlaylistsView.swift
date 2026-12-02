@@ -108,24 +108,39 @@ struct PlaylistsView: View {
     @Environment(LibraryStore.self) private var library
     @Environment(PlayerController.self) private var player
     @Environment(PlayHistoryStore.self) private var history
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.languageManager) private var languageManager
     @Environment(\.themeManager) private var themeManager
     @State private var showNew = false
     @State private var renaming: Playlist?
+    @State private var scrollWidth: CGFloat = 0
 
-    private var columns: [GridItem] {
-        [GridItem(.adaptive(minimum: 168, maximum: 220), spacing: 18)]
+    private var usesFixedCardSize: Bool {
+        #if targetEnvironment(macCatalyst)
+        return StableCardGridLayout.usesFixedCardSize(compactWidth: sizeClass == .compact, isMacCatalyst: true)
+        #else
+        return StableCardGridLayout.usesFixedCardSize(compactWidth: sizeClass == .compact, isMacCatalyst: false)
+        #endif
     }
 
     var body: some View {
         let favTracks = library.orderedFavourites(history: history)
+        let availableWidth = max(0, scrollWidth - 40)
+        let gridColumns = StableCardGridLayout.playlists.columns(
+            forAvailableWidth: availableWidth,
+            usesFixedSize: usesFixedCardSize
+        )
+        let fixedCardWidth: CGFloat? = usesFixedCardSize
+            ? StableCardGridLayout.playlists.resolvedCardWidth(forAvailableWidth: availableWidth)
+            : nil
         ScrollView {
-            LazyVGrid(columns: columns, spacing: 22) {
+            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 22) {
                 PlaylistGridCard(
                     ref: .favourites,
                     title: L10n.tr("Favourites"),
                     tracks: favTracks,
                     isFavourites: true,
+                    artworkSize: fixedCardWidth,
                     onPlay: {
                         let ids = favTracks.map(\.id)
                         guard !ids.isEmpty else { return }
@@ -146,6 +161,7 @@ struct PlaylistsView: View {
                         title: playlist.name,
                         tracks: playlistTracks,
                         isFavourites: false,
+                        artworkSize: fixedCardWidth,
                         onPlay: {
                             guard !resolvedIDs.isEmpty else { return }
                             player.playInNamedQueue(resolvedIDs, name: playlist.name, startAt: 0, shuffle: false)
@@ -169,13 +185,21 @@ struct PlaylistsView: View {
                 }
 
                 if library.playlists.isEmpty {
-                    NewPlaylistGridCard {
+                    NewPlaylistGridCard(artworkSize: fixedCardWidth) {
                         showNew = true
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
+            var transaction = Transaction()
+            transaction.animation = nil
+            withTransaction(transaction) {
+                scrollWidth = newWidth
+            }
         }
         .navigationTitle(L10n.tr("Playlists"))
         .navigationBarTitleDisplayMode(.inline)
@@ -223,6 +247,7 @@ private struct PlaylistGridCard: View {
     let title: String
     let tracks: [Track]
     let isFavourites: Bool
+    var artworkSize: CGFloat? = nil
     let onPlay: () -> Void
     let onShuffle: () -> Void
     var onRename: (() -> Void)? = nil
@@ -240,7 +265,7 @@ private struct PlaylistGridCard: View {
         VStack(alignment: .leading, spacing: 8) {
             ZStack(alignment: .bottomTrailing) {
                 NavigationLink(value: ref) {
-                    PlaylistArtworkView(tracks: tracks, isFavourites: isFavourites, cornerRadius: 12)
+                    PlaylistArtworkView(tracks: tracks, isFavourites: isFavourites, size: artworkSize, cornerRadius: 12)
                         .shadow(
                             color: .black.opacity(isHovered ? 0.18 : 0.06),
                             radius: isHovered ? 12 : 5,
@@ -308,6 +333,7 @@ private struct PlaylistGridCard: View {
                 }
             }
         }
+        .frame(width: artworkSize, alignment: .leading)
         .scaleEffect(!reduceMotion && isHovered ? 1.02 : 1.0)
         .animation(MusicoMotion.microInteraction(reduceMotion: reduceMotion), value: isHovered)
         .onHover { isHovered = $0 }
@@ -335,6 +361,7 @@ private struct PlaylistGridCard: View {
 }
 
 private struct NewPlaylistGridCard: View {
+    var artworkSize: CGFloat? = nil
     let action: () -> Void
     @Environment(\.themeManager) private var themeManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -346,6 +373,7 @@ private struct NewPlaylistGridCard: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(isHovered ? themeManager.accentColor.opacity(0.10) : Color.primary.opacity(0.04))
                     .aspectRatio(1, contentMode: .fit)
+                    .frame(width: artworkSize, height: artworkSize)
                     .overlay {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .strokeBorder(
@@ -371,6 +399,7 @@ private struct NewPlaylistGridCard: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .frame(width: artworkSize, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

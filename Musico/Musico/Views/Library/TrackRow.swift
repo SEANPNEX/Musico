@@ -669,10 +669,25 @@ struct TrackMenuItems: View {
 
 /// "Play" and "Shuffle" buttons shown at the top of a collection.
 struct PlayShuffleButtons: View {
+    static let desktopButtonWidth: CGFloat = 140
+
+    static func usesCompactWidth(compactWidth: Bool, isMacCatalyst: Bool) -> Bool {
+        isMacCatalyst || !compactWidth
+    }
+
     let ids: [String]
     var queueName: String? = nil
     @Environment(PlayerController.self) private var player
     @Environment(QueueStore.self) private var queues
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    private var usesCompactWidth: Bool {
+        #if targetEnvironment(macCatalyst)
+        return Self.usesCompactWidth(compactWidth: sizeClass == .compact, isMacCatalyst: true)
+        #else
+        return Self.usesCompactWidth(compactWidth: sizeClass == .compact, isMacCatalyst: false)
+        #endif
+    }
 
     var body: some View {
         Group {
@@ -682,11 +697,17 @@ struct PlayShuffleButtons: View {
                         .buttonStyle(.glassProminent)
                     shuffleButton
                         .buttonStyle(.glass)
+                    if usesCompactWidth {
+                        Spacer(minLength: 0)
+                    }
                 }
             } else {
                 HStack(spacing: 12) {
                     playButton
                     shuffleButton
+                    if usesCompactWidth {
+                        Spacer(minLength: 0)
+                    }
                 }
                 .buttonStyle(.bordered)
             }
@@ -704,10 +725,7 @@ struct PlayShuffleButtons: View {
                 player.play(ids, startAt: 0)
             }
         } label: {
-            Label(L10n.tr("Play"), systemImage: "play.fill")
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .frame(maxWidth: .infinity)
+            buttonLabel(title: L10n.tr("Play"), systemImage: "play.fill")
         }
     }
 
@@ -721,10 +739,23 @@ struct PlayShuffleButtons: View {
                 player.play(ids, startAt: startIndex)
             }
         } label: {
-            Label(L10n.tr("Shuffle"), systemImage: "shuffle")
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .frame(maxWidth: .infinity)
+            buttonLabel(title: L10n.tr("Shuffle"), systemImage: "shuffle")
+        }
+    }
+
+    @ViewBuilder
+    private func buttonLabel(title: String, systemImage: String) -> some View {
+        let content = HStack(spacing: 6) {
+            Image(systemName: systemImage)
+            Text(title)
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.85)
+
+        if usesCompactWidth {
+            content.frame(width: Self.desktopButtonWidth)
+        } else {
+            content.frame(maxWidth: .infinity)
         }
     }
 }

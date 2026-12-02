@@ -8,6 +8,13 @@ enum SidebarItem: Hashable {
 /// The main window on wide screens: sidebar, content, an optional queue or lyrics panel on the
 /// right, and the player bar along the bottom.
 struct SidebarRootView: View {
+    static let sidebarMinWidth: CGFloat = 224
+    static let sidebarIdealWidth: CGFloat = 224
+    static let sidebarMaxWidth: CGFloat = 280
+    static let inspectorMinWidth: CGFloat = 300
+    static let inspectorIdealWidth: CGFloat = 340
+    static let inspectorMaxWidth: CGFloat = 440
+
     let openPlayer: () -> Void
     @Environment(LibraryStore.self) private var library
     @Environment(PlayerController.self) private var player
@@ -82,9 +89,7 @@ struct SidebarRootView: View {
                     navigation.isSearchPresented = false
                 }
                 if newValue == .queues && navigation.sidePanel == .queue {
-                    withAnimation(MusicoMotion.panelToggle(reduceMotion: reduceMotion)) {
-                        navigation.sidePanel = nil
-                    }
+                    setSidePanel(nil)
                 }
             }
         }
@@ -92,6 +97,18 @@ struct SidebarRootView: View {
             if case .playlist(let id) = activeSelection, !ids.contains(id) {
                 navigation.selectSidebar(.playlists)
             }
+        }
+    }
+
+    private func setSidePanel(_ newValue: SidePanel?) {
+        if reduceMotion {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                navigation.sidePanel = newValue
+            }
+        } else {
+            navigation.sidePanel = newValue
         }
     }
 
@@ -107,9 +124,7 @@ struct SidebarRootView: View {
             navigation.isSearchPresented = false
         }
         if item == .queues && navigation.sidePanel == .queue {
-            withAnimation(MusicoMotion.panelToggle(reduceMotion: reduceMotion)) {
-                navigation.sidePanel = nil
-            }
+            setSidePanel(nil)
         }
         navigation.selectSidebar(item)
     }
@@ -126,11 +141,8 @@ struct SidebarRootView: View {
             }
         }
         .navigationSplitViewStyle(.balanced)
-        .inspector(isPresented: Binding(get: { navigation.sidePanel != nil }, set: {
-            let show = $0
-            withAnimation(MusicoMotion.panelToggle(reduceMotion: reduceMotion)) {
-                if !show { navigation.sidePanel = nil }
-            }
+        .inspector(isPresented: Binding(get: { navigation.sidePanel != nil }, set: { show in
+            if !show { setSidePanel(nil) }
         })) {
             inspectorContent
         }
@@ -139,7 +151,7 @@ struct SidebarRootView: View {
     @ViewBuilder
     private var inspectorContent: some View {
         let base = panel
-            .inspectorColumnWidth(min: 300, ideal: 360, max: 460)
+            .inspectorColumnWidth(min: Self.inspectorMinWidth, ideal: Self.inspectorIdealWidth, max: Self.inspectorMaxWidth)
             .environment(library)
             .environment(player)
             .environment(queues)
@@ -246,7 +258,7 @@ struct SidebarRootView: View {
             sidebarFooter
         }
         .navigationTitle("Musico")
-        .navigationSplitViewColumnWidth(min: 204, ideal: 232, max: 288)
+        .navigationSplitViewColumnWidth(min: Self.sidebarMinWidth, ideal: Self.sidebarIdealWidth, max: Self.sidebarMaxWidth)
         .sheet(item: $renamingPlaylist) { playlist in
             NamePromptSheet(
                 title: L10n.tr("Rename Playlist"),
@@ -348,9 +360,7 @@ struct SidebarRootView: View {
 
     private var panel: some View {
         let closePanel = {
-            withAnimation(MusicoMotion.panelToggle(reduceMotion: reduceMotion)) {
-                navigation.sidePanel = nil
-            }
+            setSidePanel(nil)
         }
         let activePanel = navigation.sidePanel ?? lastSidePanel
         return ZStack {

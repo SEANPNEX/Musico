@@ -23,11 +23,36 @@ struct AlbumsView: View {
 
 struct AlbumGrid: View {
     let albums: [LibraryStore.Album]
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @State private var availableWidth: CGFloat = 0
+
+    private var usesFixedCardSize: Bool {
+        #if targetEnvironment(macCatalyst)
+        return StableCardGridLayout.usesFixedCardSize(compactWidth: sizeClass == .compact, isMacCatalyst: true)
+        #else
+        return StableCardGridLayout.usesFixedCardSize(compactWidth: sizeClass == .compact, isMacCatalyst: false)
+        #endif
+    }
 
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 16)], spacing: 20) {
+        let gridColumns = StableCardGridLayout.albums.columns(
+            forAvailableWidth: availableWidth,
+            usesFixedSize: usesFixedCardSize
+        )
+        let fixedCardWidth: CGFloat? = usesFixedCardSize
+            ? StableCardGridLayout.albums.resolvedCardWidth(forAvailableWidth: availableWidth)
+            : nil
+        LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 20) {
             ForEach(albums) { album in
-                AlbumGridCard(album: album)
+                AlbumGridCard(album: album, artworkSize: fixedCardWidth)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
+            var transaction = Transaction()
+            transaction.animation = nil
+            withTransaction(transaction) {
+                availableWidth = newWidth
             }
         }
     }
@@ -35,13 +60,14 @@ struct AlbumGrid: View {
 
 private struct AlbumGridCard: View {
     let album: LibraryStore.Album
+    var artworkSize: CGFloat? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     var body: some View {
         NavigationLink(value: album) {
             VStack(alignment: .leading, spacing: 6) {
-                ArtworkView(artworkKey: album.artworkKey)
+                ArtworkView(artworkKey: album.artworkKey, size: artworkSize)
                     .shadow(
                         color: .black.opacity(isHovered ? 0.18 : 0.06),
                         radius: isHovered ? 10 : 4,
@@ -50,6 +76,7 @@ private struct AlbumGridCard: View {
                 Text(L10n.displayAlbum(album.title)).font(.subheadline.weight(.medium)).lineLimit(1)
                 Text(L10n.displayArtist(album.artist)).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
             }
+            .frame(width: artworkSize, alignment: .leading)
             .scaleEffect(!reduceMotion && isHovered ? 1.025 : 1.0)
             .animation(MusicoMotion.microInteraction(reduceMotion: reduceMotion), value: isHovered)
             .contentShape(Rectangle())

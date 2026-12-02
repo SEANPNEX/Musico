@@ -9,6 +9,8 @@ enum SongSort: String, CaseIterable, Identifiable {
 }
 
 struct SongsView: View {
+    private static let rowInsets = EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16)
+
     private struct PreviewTarget: Identifiable {
         let extensionDescriptor: CloudSearchExtensionDescriptor
         let item: CloudSearchResult
@@ -532,6 +534,7 @@ struct SongsView: View {
                 .buttonStyle(.borderless)
             }
             .listRowSeparator(.hidden)
+            .listRowInsets(Self.rowInsets)
         }
         if library.tracks.isEmpty {
             ContentUnavailableView(
@@ -544,6 +547,7 @@ struct SongsView: View {
         } else {
             if !isSearchingLocal {
                 PlayShuffleButtons(ids: songs.map(\.id), queueName: "Songs")
+                    .listRowInsets(Self.rowInsets)
             }
             TrackRows(
                 tracks: songs,
@@ -556,6 +560,7 @@ struct SongsView: View {
                 isSelecting: isSelecting,
                 selectedIDs: $selectedTrackIDs
             )
+            .listRowInsets(Self.rowInsets)
         }
     }
 
@@ -591,8 +596,10 @@ struct SongsView: View {
                 switch item.kind {
                 case .track:
                     cloudTrackRow(item: item, ext: ext, allTrackResults: loadedTrackResults, activeQuery: cloudSearch.activeQuery)
+                        .listRowInsets(Self.rowInsets)
                 case .playlist, .album:
                     cloudCollectionRow(item: item, ext: ext)
+                        .listRowInsets(Self.rowInsets)
                 }
             }
 
