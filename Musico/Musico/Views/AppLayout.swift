@@ -36,6 +36,12 @@ struct StableCardGridLayout: Equatable {
         isMacCatalyst || !compactWidth
     }
 
+    static func availableContentWidth(containerWidth: CGFloat, horizontalPadding: CGFloat) -> CGFloat {
+        guard containerWidth.isFinite else { return 0 }
+        let padding = horizontalPadding.isFinite ? max(0, horizontalPadding) : 0
+        return max(0, containerWidth - padding * 2)
+    }
+
     func columnCount(forAvailableWidth availableWidth: CGFloat) -> Int {
         guard availableWidth.isFinite, availableWidth > 0 else { return 1 }
         return max(1, Int(floor((availableWidth + horizontalSpacing) / (cardWidth + horizontalSpacing))))
@@ -51,11 +57,11 @@ struct StableCardGridLayout: Equatable {
             return [GridItem(.adaptive(minimum: compactMinimumWidth), spacing: horizontalSpacing)]
         }
         guard availableWidth > 0 else {
-            return [GridItem(.adaptive(minimum: cardWidth, maximum: cardWidth), spacing: horizontalSpacing)]
+            return [GridItem(.adaptive(minimum: compactMinimumWidth, maximum: cardWidth), spacing: horizontalSpacing)]
         }
         let width = resolvedCardWidth(forAvailableWidth: availableWidth)
         return Array(
-            repeating: GridItem(.fixed(width), spacing: horizontalSpacing, alignment: .top),
+            repeating: GridItem(.flexible(minimum: 0, maximum: width), spacing: horizontalSpacing, alignment: .top),
             count: columnCount(forAvailableWidth: availableWidth)
         )
     }

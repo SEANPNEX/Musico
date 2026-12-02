@@ -2,6 +2,7 @@ import SwiftUI
 
 struct AlbumsView: View {
     @Environment(LibraryStore.self) private var library
+    @State private var availableWidth: CGFloat = 0
 
     var body: some View {
         ScrollView {
@@ -10,9 +11,21 @@ struct AlbumsView: View {
                                        description: Text(L10n.tr("Albums appear once your library has songs.")))
                     .padding(.top, 80)
             } else {
-                AlbumGrid(albums: library.albums)
+                AlbumGrid(albums: library.albums, availableWidth: availableWidth)
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            StableCardGridLayout.availableContentWidth(
+                containerWidth: proxy.size.width,
+                horizontalPadding: 16
+            )
+        } action: { newWidth in
+            var transaction = Transaction()
+            transaction.animation = nil
+            withTransaction(transaction) {
+                availableWidth = newWidth
             }
         }
         .navigationTitle(L10n.tr("Albums"))
@@ -23,8 +36,9 @@ struct AlbumsView: View {
 
 struct AlbumGrid: View {
     let albums: [LibraryStore.Album]
+    var availableWidth: CGFloat? = nil
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @State private var availableWidth: CGFloat = 0
+    @State private var measuredWidth: CGFloat = 0
 
     private var usesFixedCardSize: Bool {
         #if targetEnvironment(macCatalyst)
@@ -35,12 +49,13 @@ struct AlbumGrid: View {
     }
 
     var body: some View {
+        let effectiveWidth = availableWidth ?? measuredWidth
         let gridColumns = StableCardGridLayout.albums.columns(
-            forAvailableWidth: availableWidth,
+            forAvailableWidth: effectiveWidth,
             usesFixedSize: usesFixedCardSize
         )
         let fixedCardWidth: CGFloat? = usesFixedCardSize
-            ? StableCardGridLayout.albums.resolvedCardWidth(forAvailableWidth: availableWidth)
+            ? StableCardGridLayout.albums.resolvedCardWidth(forAvailableWidth: effectiveWidth)
             : nil
         LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 20) {
             ForEach(albums) { album in
@@ -49,10 +64,11 @@ struct AlbumGrid: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
+            guard availableWidth == nil else { return }
             var transaction = Transaction()
             transaction.animation = nil
             withTransaction(transaction) {
-                availableWidth = newWidth
+                measuredWidth = newWidth
             }
         }
     }
@@ -67,7 +83,7 @@ private struct AlbumGridCard: View {
     var body: some View {
         NavigationLink(value: album) {
             VStack(alignment: .leading, spacing: 6) {
-                ArtworkView(artworkKey: album.artworkKey, size: artworkSize)
+                ArtworkView(artworkKey: album.artworkKey)
                     .shadow(
                         color: .black.opacity(isHovered ? 0.18 : 0.06),
                         radius: isHovered ? 10 : 4,
@@ -76,7 +92,7 @@ private struct AlbumGridCard: View {
                 Text(L10n.displayAlbum(album.title)).font(.subheadline.weight(.medium)).lineLimit(1)
                 Text(L10n.displayArtist(album.artist)).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
             }
-            .frame(width: artworkSize, alignment: .leading)
+            .frame(maxWidth: artworkSize, alignment: .leading)
             .scaleEffect(!reduceMotion && isHovered ? 1.025 : 1.0)
             .animation(MusicoMotion.microInteraction(reduceMotion: reduceMotion), value: isHovered)
             .contentShape(Rectangle())
@@ -439,6 +455,7 @@ struct ArtistDetailView: View {
     @Environment(PlayerController.self) private var player
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.themeManager) private var themeManager
+    @State private var availableWidth: CGFloat = 0
 
     private var usesWideHero: Bool {
         #if targetEnvironment(macCatalyst)
@@ -471,11 +488,23 @@ struct ArtistDetailView: View {
             }
             if !albums.isEmpty {
                 Section(L10n.tr("Albums")) {
-                    AlbumGrid(albums: albums).listRowSeparator(.hidden)
+                    AlbumGrid(albums: albums, availableWidth: availableWidth).listRowSeparator(.hidden)
                 }
             }
             Section(L10n.tr("Songs")) {
                 TrackRows(tracks: tracks, queueName: queueName) { L10n.displayAlbum($0.album) }
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            StableCardGridLayout.availableContentWidth(
+                containerWidth: proxy.size.width,
+                horizontalPadding: 16
+            )
+        } action: { newWidth in
+            var transaction = Transaction()
+            transaction.animation = nil
+            withTransaction(transaction) {
+                availableWidth = newWidth
             }
         }
         .listStyle(.plain)

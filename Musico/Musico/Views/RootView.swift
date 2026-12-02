@@ -60,7 +60,13 @@ struct RootView: View {
                     case .tabs:
                         tabs
                     case .sidebar:
-                        SidebarRootView {
+                        let activeSidebarSelection = navigation.sidebarSelection ?? .queues
+                        let initialInspectorPresented = navigation.sidePanel != nil
+                            && !(activeSidebarSelection == .queues && navigation.sidePanel == .queue)
+                        SidebarRootView(
+                            initialWindowWidth: proxy.size.width,
+                            initialInspectorPresented: initialInspectorPresented
+                        ) {
                             withAnimation(MusicoMotion.playerPresentation(reduceMotion: reduceMotion)) {
                                 showCompactLyrics = false
                                 localShowPlayer = true

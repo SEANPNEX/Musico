@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import XCTest
 @testable import Musico
 
@@ -68,6 +69,140 @@ final class AppLayoutTests: XCTestCase {
 
         XCTAssertEqual(playlists.resolvedCardWidth(forAvailableWidth: 120), 120)
         XCTAssertEqual(playlists.columnCount(forAvailableWidth: 120), 1)
+    }
+
+    func testStableCardGridAvailableContentWidthAccountsForPadding() {
+        XCTAssertEqual(
+            StableCardGridLayout.availableContentWidth(
+                containerWidth: 800,
+                horizontalPadding: 20
+            ),
+            760
+        )
+        XCTAssertEqual(
+            StableCardGridLayout.availableContentWidth(
+                containerWidth: 32,
+                horizontalPadding: 20
+            ),
+            0
+        )
+        XCTAssertEqual(
+            StableCardGridLayout.availableContentWidth(
+                containerWidth: .nan,
+                horizontalPadding: 20
+            ),
+            0
+        )
+    }
+
+    @MainActor
+    func testSidebarAutoCollapseThresholdForInspector() {
+        XCTAssertTrue(SidebarRootView.shouldCollapseLeadingSidebar(forWindowWidth: 834, inspectorPresented: true))
+        XCTAssertTrue(SidebarRootView.shouldCollapseLeadingSidebar(forWindowWidth: 939, inspectorPresented: true))
+        XCTAssertFalse(SidebarRootView.shouldCollapseLeadingSidebar(forWindowWidth: 834, inspectorPresented: false))
+        XCTAssertFalse(SidebarRootView.shouldCollapseLeadingSidebar(forWindowWidth: 940, inspectorPresented: true))
+        XCTAssertFalse(SidebarRootView.shouldCollapseLeadingSidebar(forWindowWidth: 1032, inspectorPresented: true))
+        XCTAssertFalse(SidebarRootView.shouldCollapseLeadingSidebar(forWindowWidth: 1200, inspectorPresented: true))
+        XCTAssertFalse(SidebarRootView.shouldCollapseLeadingSidebar(forWindowWidth: 0, inspectorPresented: true))
+    }
+
+    func testStableCardGridColumnsRemainCompressible() {
+        let layout = StableCardGridLayout.playlists
+        let columns = layout.columns(forAvailableWidth: 608, usesFixedSize: true)
+        XCTAssertEqual(columns.count, 3)
+        for column in columns {
+            if case .flexible(let minimum, let maximum) = column.size {
+                XCTAssertEqual(minimum, 0)
+                XCTAssertEqual(maximum, layout.cardWidth)
+            } else {
+                XCTFail("Expected .flexible GridItem, got \(column.size)")
+            }
+        }
+    }
+
+    @MainActor
+    func testPlaylistsAndAlbumsGridsShrinkCleanlyWithoutHorizontalOverflow() async throws {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            throw XCTSkip("No active UIWindowScene available")
+        }
+
+        let state = makeTempDir()
+        let docs = makeTempDir()
+        let library = LibraryStore(
+            directory: state,
+            documentsURL: docs,
+            reader: StubReader(),
+            artwork: ArtworkCache(directory: state.appendingPathComponent("Artwork"))
+        )
+        for index in 1...6 {
+            _ = library.createPlaylist(name: "Playlist \(index)")
+        }
+        let queues = QueueStore(directory: state)
+        let history = PlayHistoryStore(directory: state)
+        let player = PlayerController(
+            library: library,
+            queues: queues,
+            history: history,
+            engine: AudioEngine(),
+            settingsURL: state.appendingPathComponent("settings.json")
+        )
+        defer { player.shutdown() }
+
+        let savedAnimations = UIView.areAnimationsEnabled
+        UIView.setAnimationsEnabled(false)
+        defer { UIView.setAnimationsEnabled(savedAnimations) }
+
+        let views: [AnyView] = [
+            AnyView(NavigationStack { PlaylistsView() }),
+            AnyView(NavigationStack { AlbumsView() })
+        ]
+
+        for rootView in views {
+            let window = UIWindow(windowScene: scene)
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            window.frame = CGRect(x: 0, y: 0, width: 1000, height: 700)
+            window.rootViewController = UIHostingController(
+                rootView: rootView
+                    .environment(library)
+                    .environment(queues)
+                    .environment(player)
+                    .environment(history)
+            )
+            window.makeKeyAndVisible()
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(80))
+
+            for narrowedWidth in [CGFloat(452), CGFloat(260)] {
+                window.frame = CGRect(x: 0, y: 0, width: narrowedWidth, height: 700)
+                window.setNeedsLayout()
+                window.layoutIfNeeded()
+                try await Task.sleep(for: .milliseconds(80))
+                window.layoutIfNeeded()
+
+                let scrollViews = collectScrollViews(in: window)
+                for scrollView in scrollViews {
+                    XCTAssertLessThanOrEqual(
+                        scrollView.contentSize.width,
+                        window.bounds.width + 1,
+                        "Scroll view latched wider than window bounds (\(scrollView.contentSize.width) > \(window.bounds.width))"
+                    )
+                }
+            }
+        }
+    }
+
+    private func collectScrollViews(in root: UIView) -> [UIScrollView] {
+        var result: [UIScrollView] = []
+        if let scroll = root as? UIScrollView {
+            result.append(scroll)
+        }
+        for subview in root.subviews {
+            result.append(contentsOf: collectScrollViews(in: subview))
+        }
+        return result
     }
 
     @MainActor

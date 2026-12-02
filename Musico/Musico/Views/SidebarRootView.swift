@@ -14,6 +14,14 @@ struct SidebarRootView: View {
     static let inspectorMinWidth: CGFloat = 300
     static let inspectorIdealWidth: CGFloat = 340
     static let inspectorMaxWidth: CGFloat = 440
+    static let threeColumnMinWidth: CGFloat = 940
+
+    static func shouldCollapseLeadingSidebar(
+        forWindowWidth width: CGFloat,
+        inspectorPresented: Bool
+    ) -> Bool {
+        inspectorPresented && width.isFinite && width > 0 && width < threeColumnMinWidth
+    }
 
     let openPlayer: () -> Void
     @Environment(LibraryStore.self) private var library
@@ -35,12 +43,29 @@ struct SidebarRootView: View {
     #if targetEnvironment(macCatalyst)
     @Environment(\.updateManager) private var updateManager
     #endif
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var columnVisibility: NavigationSplitViewVisibility
+    @State private var rootWidth: CGFloat
+    @State private var didAutoHideSidebarForInspector: Bool
     @State private var lastValidSelection: SidebarItem = .queues
     @State private var lastSidePanel: SidePanel = .queue
     @State private var showDownloadsSheet = false
     @State private var renamingPlaylist: Playlist?
     @State private var isDropTargeted = false
+
+    init(
+        initialWindowWidth: CGFloat = 0,
+        initialInspectorPresented: Bool = false,
+        openPlayer: @escaping () -> Void
+    ) {
+        let shouldCollapse = Self.shouldCollapseLeadingSidebar(
+            forWindowWidth: initialWindowWidth,
+            inspectorPresented: initialInspectorPresented
+        )
+        _columnVisibility = State(initialValue: shouldCollapse ? .detailOnly : .all)
+        _rootWidth = State(initialValue: initialWindowWidth)
+        _didAutoHideSidebarForInspector = State(initialValue: shouldCollapse)
+        self.openPlayer = openPlayer
+    }
 
     private var activeSelection: SidebarItem {
         navigation.sidebarSelection ?? lastValidSelection
@@ -54,6 +79,15 @@ struct SidebarRootView: View {
                 sidePanel: $navigation.sidePanel,
                 isQueueMainActive: activeSelection == .queues,
                 onOpen: openPlayer
+            )
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            rootWidth = newWidth
+            syncSidebarVisibilityForInspector(
+                inspectorPresented: navigation.sidePanel != nil,
+                windowWidth: newWidth
             )
         }
         .overlay {
@@ -72,11 +106,19 @@ struct SidebarRootView: View {
             if activeSelection == .queues && navigation.sidePanel == .queue {
                 navigation.sidePanel = nil
             }
+            syncSidebarVisibilityForInspector(
+                inspectorPresented: navigation.sidePanel != nil,
+                windowWidth: rootWidth
+            )
         }
         .onChange(of: navigation.sidePanel) { _, newValue in
             if let newValue {
                 lastSidePanel = newValue
             }
+            syncSidebarVisibilityForInspector(
+                inspectorPresented: newValue != nil,
+                windowWidth: rootWidth
+            )
         }
         .onChange(of: navigation.sidebarSelection) { oldValue, newValue in
             guard let newValue else {
@@ -96,6 +138,26 @@ struct SidebarRootView: View {
         .onChange(of: library.playlists.map(\.id)) { _, ids in
             if case .playlist(let id) = activeSelection, !ids.contains(id) {
                 navigation.selectSidebar(.playlists)
+            }
+        }
+    }
+
+    private func syncSidebarVisibilityForInspector(
+        inspectorPresented: Bool,
+        windowWidth: CGFloat
+    ) {
+        if Self.shouldCollapseLeadingSidebar(
+            forWindowWidth: windowWidth,
+            inspectorPresented: inspectorPresented
+        ) {
+            if columnVisibility != .detailOnly {
+                didAutoHideSidebarForInspector = true
+                columnVisibility = .detailOnly
+            }
+        } else if didAutoHideSidebarForInspector {
+            didAutoHideSidebarForInspector = false
+            if columnVisibility == .detailOnly {
+                columnVisibility = .all
             }
         }
     }

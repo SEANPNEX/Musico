@@ -753,7 +753,7 @@ struct PlayShuffleButtons: View {
         .minimumScaleFactor(0.85)
 
         if usesCompactWidth {
-            content.frame(width: Self.desktopButtonWidth)
+            content.frame(minWidth: 0, maxWidth: Self.desktopButtonWidth)
         } else {
             content.frame(maxWidth: .infinity)
         }
