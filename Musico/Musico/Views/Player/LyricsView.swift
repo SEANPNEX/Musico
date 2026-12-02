@@ -381,6 +381,12 @@ struct LyricsView: View {
         }) ?? matchedIndex
     }
 
+    private func activeLineID(in lyrics: Lyrics, at time: TimeInterval) -> Int? {
+        activeLineIndex(in: lyrics, at: time).flatMap { idx in
+            lyrics.lines.indices.contains(idx) ? lyrics.lines[idx].id : nil
+        }
+    }
+
     private func timed(_ lyrics: Lyrics) -> some View {
         let currentTime = player?.currentTime ?? 0
         let activeIndex = activeLineIndex(in: lyrics, at: currentTime)
@@ -443,7 +449,7 @@ struct LyricsView: View {
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 6).onChanged { _ in
                         beginManualScrollGrace(proxy: proxy) {
-                            activeLineIndex(in: lyrics, at: player?.currentTime ?? 0)
+                            activeLineID(in: lyrics, at: player?.currentTime ?? 0)
                         }
                     }
                 )
@@ -453,7 +459,7 @@ struct LyricsView: View {
                         scroll.onScrollPhaseChange { _, newPhase in
                             if newPhase == .interacting || newPhase == .decelerating {
                                 beginManualScrollGrace(proxy: proxy) {
-                                    activeLineIndex(in: lyrics, at: player?.currentTime ?? 0)
+                                    activeLineID(in: lyrics, at: player?.currentTime ?? 0)
                                 }
                             }
                         }

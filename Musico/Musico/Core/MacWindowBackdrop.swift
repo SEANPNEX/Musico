@@ -37,7 +37,7 @@ struct MacWindowTransparencyApplier: UIViewRepresentable {
         var hasCustomSidebarColor = false
 
         private static let blurViewsByWindow = NSMapTable<NSObject, NSObject>.weakToWeakObjects()
-        private static let closeProxiesByWindow = NSMapTable<NSObject, NSObject>.weakToWeakObjects()
+        private static let closeProxiesByWindow = NSMapTable<NSObject, NSObject>.weakToStrongObjects()
         private static var becomeActiveObserver: NSObjectProtocol?
         private static var reopenDelegateProxy: AppReopenDelegateProxy?
 
@@ -219,6 +219,7 @@ struct MacWindowTransparencyApplier: UIViewRepresentable {
             for nsWindow in matched {
                 if closeProxiesByWindow.object(forKey: nsWindow) != nil { continue }
                 let existingDelegate = nsWindow.perform(delegateSel)?.takeUnretainedValue() as? NSObject
+                if existingDelegate is CloseInterceptorProxy { continue }
                 let proxy = CloseInterceptorProxy(targetWindow: nsWindow, forwardingDelegate: existingDelegate)
                 closeProxiesByWindow.setObject(proxy, forKey: nsWindow)
                 if nsWindow.responds(to: setDelegateSel) {
@@ -255,7 +256,12 @@ struct MacWindowTransparencyApplier: UIViewRepresentable {
         }
 
         private static func reopenHiddenMainWindowIfNeeded() {
-            let mainWindows = nsWindows().filter { !isMiniWindow($0) }
+            let trackedMainWindows = closeProxiesByWindow.keyEnumerator().allObjects
+                .compactMap { $0 as? NSObject }
+                .filter { !isMiniWindow($0) }
+            let mainWindows = trackedMainWindows.isEmpty
+                ? nsWindows().filter { !isMiniWindow($0) }
+                : trackedMainWindows
             guard !mainWindows.isEmpty else { return }
             let hasVisibleMain = mainWindows.contains { isWindowVisible($0) }
             if !hasVisibleMain, let firstWindow = mainWindows.first {

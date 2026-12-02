@@ -2,6 +2,10 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+struct ExtensionDetailRoute: Hashable {
+    let extensionID: String
+}
+
 private struct BatchExtensionReviewSelection: Identifiable {
     let id = UUID()
     let extensions: [InstalledExtension]
@@ -71,9 +75,7 @@ struct ExtensionsView: View {
             } else {
                 Section {
                     ForEach(extensionStore.extensions) { ext in
-                        NavigationLink {
-                            ExtensionDetailView(extensionID: ext.id, extensionStore: extensionStore)
-                        } label: {
+                        NavigationLink(value: ExtensionDetailRoute(extensionID: ext.id)) {
                             extensionRow(ext)
                         }
                     }
@@ -119,6 +121,9 @@ struct ExtensionsView: View {
             await extensionStore.refreshMissingAccountInfos()
         }
         .navigationTitle(L10n.tr("Extensions"))
+        .navigationDestination(for: ExtensionDetailRoute.self) { route in
+            ExtensionDetailView(extensionID: route.extensionID, extensionStore: extensionStore)
+        }
         #if targetEnvironment(macCatalyst)
         .navigationBarTitleDisplayMode(.inline)
         #endif

@@ -109,6 +109,7 @@ struct PlaylistsView: View {
     @Environment(PlayerController.self) private var player
     @Environment(PlayHistoryStore.self) private var history
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.languageManager) private var languageManager
     @Environment(\.themeManager) private var themeManager
     @State private var showNew = false
@@ -200,7 +201,11 @@ struct PlaylistsView: View {
             )
         } action: { newWidth in
             var transaction = Transaction()
-            transaction.animation = nil
+            transaction.animation = StableCardGridLayout.playlists.shouldAnimateColumnReflow(
+                previousAvailableWidth: availableWidth,
+                newAvailableWidth: newWidth,
+                usesFixedSize: usesFixedCardSize
+            ) ? MusicoMotion.gridReflow(reduceMotion: reduceMotion) : nil
             withTransaction(transaction) {
                 availableWidth = newWidth
             }
@@ -338,6 +343,7 @@ private struct PlaylistGridCard: View {
             }
         }
         .frame(maxWidth: artworkSize, alignment: .leading)
+        .geometryGroup()
         .scaleEffect(!reduceMotion && isHovered ? 1.02 : 1.0)
         .animation(MusicoMotion.microInteraction(reduceMotion: reduceMotion), value: isHovered)
         .onHover { isHovered = $0 }
@@ -403,6 +409,7 @@ private struct NewPlaylistGridCard: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(maxWidth: artworkSize, alignment: .leading)
+            .geometryGroup()
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

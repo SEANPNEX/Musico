@@ -12,6 +12,10 @@ enum MusicoMotion {
         reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.88)
     }
 
+    static func gridReflow(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.90)
+    }
+
     static func playerPresentation(reduceMotion: Bool) -> Animation? {
         reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.88)
     }

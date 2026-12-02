@@ -120,6 +120,32 @@ final class AppLayoutTests: XCTestCase {
         }
     }
 
+    func testStableCardGridShouldAnimateColumnReflowOnlyOnLineChanges() {
+        let albums = StableCardGridLayout.albums
+        XCTAssertFalse(albums.shouldAnimateColumnReflow(previousAvailableWidth: 0, newAvailableWidth: 752, usesFixedSize: true))
+        XCTAssertEqual(albums.columnCount(forAvailableWidth: 752), 4)
+        XCTAssertEqual(albums.columnCount(forAvailableWidth: 724), 4)
+        XCTAssertFalse(albums.shouldAnimateColumnReflow(previousAvailableWidth: 752, newAvailableWidth: 724, usesFixedSize: true))
+        XCTAssertTrue(albums.shouldAnimateColumnReflow(previousAvailableWidth: 752, newAvailableWidth: 452, usesFixedSize: true))
+        XCTAssertFalse(albums.shouldAnimateColumnReflow(previousAvailableWidth: 752, newAvailableWidth: 452, usesFixedSize: false))
+        XCTAssertFalse(albums.shouldAnimateColumnReflow(previousAvailableWidth: 150, newAvailableWidth: 100, usesFixedSize: true))
+
+        let playlists = StableCardGridLayout.playlists
+        XCTAssertTrue(playlists.shouldAnimateColumnReflow(previousAvailableWidth: 600, newAvailableWidth: 400, usesFixedSize: true))
+    }
+
+    @MainActor
+    func testSelectSidebarClearsPushedExtensionDetailRoute() {
+        let navigation = AppNavigation(defaults: nil)
+        navigation.selectSidebar(.extensions)
+        navigation.sidebarDetailPath.append(ExtensionDetailRoute(extensionID: "com.test.ext"))
+        XCTAssertFalse(navigation.sidebarDetailPath.isEmpty)
+
+        navigation.selectSidebar(.playlists)
+        XCTAssertTrue(navigation.sidebarDetailPath.isEmpty)
+        XCTAssertEqual(navigation.sidebarSelection, .playlists)
+    }
+
     @MainActor
     func testPlaylistsAndAlbumsGridsShrinkCleanlyWithoutHorizontalOverflow() async throws {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {

@@ -42,6 +42,20 @@ struct StableCardGridLayout: Equatable {
         return max(0, containerWidth - padding * 2)
     }
 
+    func shouldAnimateColumnReflow(
+        previousAvailableWidth: CGFloat,
+        newAvailableWidth: CGFloat,
+        usesFixedSize: Bool
+    ) -> Bool {
+        guard usesFixedSize,
+              previousAvailableWidth.isFinite, previousAvailableWidth > 0,
+              newAvailableWidth.isFinite, newAvailableWidth > 0 else {
+            return false
+        }
+        return columnCount(forAvailableWidth: previousAvailableWidth) != columnCount(forAvailableWidth: newAvailableWidth)
+            && resolvedCardWidth(forAvailableWidth: previousAvailableWidth) == resolvedCardWidth(forAvailableWidth: newAvailableWidth)
+    }
+
     func columnCount(forAvailableWidth availableWidth: CGFloat) -> Int {
         guard availableWidth.isFinite, availableWidth > 0 else { return 1 }
         return max(1, Int(floor((availableWidth + horizontalSpacing) / (cardWidth + horizontalSpacing))))

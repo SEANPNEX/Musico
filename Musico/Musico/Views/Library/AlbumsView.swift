@@ -2,7 +2,17 @@ import SwiftUI
 
 struct AlbumsView: View {
     @Environment(LibraryStore.self) private var library
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var availableWidth: CGFloat = 0
+
+    private var usesFixedCardSize: Bool {
+        #if targetEnvironment(macCatalyst)
+        return StableCardGridLayout.usesFixedCardSize(compactWidth: sizeClass == .compact, isMacCatalyst: true)
+        #else
+        return StableCardGridLayout.usesFixedCardSize(compactWidth: sizeClass == .compact, isMacCatalyst: false)
+        #endif
+    }
 
     var body: some View {
         ScrollView {
@@ -23,7 +33,11 @@ struct AlbumsView: View {
             )
         } action: { newWidth in
             var transaction = Transaction()
-            transaction.animation = nil
+            transaction.animation = StableCardGridLayout.albums.shouldAnimateColumnReflow(
+                previousAvailableWidth: availableWidth,
+                newAvailableWidth: newWidth,
+                usesFixedSize: usesFixedCardSize
+            ) ? MusicoMotion.gridReflow(reduceMotion: reduceMotion) : nil
             withTransaction(transaction) {
                 availableWidth = newWidth
             }
@@ -38,6 +52,7 @@ struct AlbumGrid: View {
     let albums: [LibraryStore.Album]
     var availableWidth: CGFloat? = nil
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var measuredWidth: CGFloat = 0
 
     private var usesFixedCardSize: Bool {
@@ -66,7 +81,11 @@ struct AlbumGrid: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
             guard availableWidth == nil else { return }
             var transaction = Transaction()
-            transaction.animation = nil
+            transaction.animation = StableCardGridLayout.albums.shouldAnimateColumnReflow(
+                previousAvailableWidth: measuredWidth,
+                newAvailableWidth: newWidth,
+                usesFixedSize: usesFixedCardSize
+            ) ? MusicoMotion.gridReflow(reduceMotion: reduceMotion) : nil
             withTransaction(transaction) {
                 measuredWidth = newWidth
             }
@@ -93,6 +112,7 @@ private struct AlbumGridCard: View {
                 Text(L10n.displayArtist(album.artist)).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
             }
             .frame(maxWidth: artworkSize, alignment: .leading)
+            .geometryGroup()
             .scaleEffect(!reduceMotion && isHovered ? 1.025 : 1.0)
             .animation(MusicoMotion.microInteraction(reduceMotion: reduceMotion), value: isHovered)
             .contentShape(Rectangle())
@@ -454,8 +474,17 @@ struct ArtistDetailView: View {
     @Environment(LibraryStore.self) private var library
     @Environment(PlayerController.self) private var player
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.themeManager) private var themeManager
     @State private var availableWidth: CGFloat = 0
+
+    private var usesFixedCardSize: Bool {
+        #if targetEnvironment(macCatalyst)
+        return StableCardGridLayout.usesFixedCardSize(compactWidth: sizeClass == .compact, isMacCatalyst: true)
+        #else
+        return StableCardGridLayout.usesFixedCardSize(compactWidth: sizeClass == .compact, isMacCatalyst: false)
+        #endif
+    }
 
     private var usesWideHero: Bool {
         #if targetEnvironment(macCatalyst)
@@ -502,7 +531,11 @@ struct ArtistDetailView: View {
             )
         } action: { newWidth in
             var transaction = Transaction()
-            transaction.animation = nil
+            transaction.animation = StableCardGridLayout.albums.shouldAnimateColumnReflow(
+                previousAvailableWidth: availableWidth,
+                newAvailableWidth: newWidth,
+                usesFixedSize: usesFixedCardSize
+            ) ? MusicoMotion.gridReflow(reduceMotion: reduceMotion) : nil
             withTransaction(transaction) {
                 availableWidth = newWidth
             }
