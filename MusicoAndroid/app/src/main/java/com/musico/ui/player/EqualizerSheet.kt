@@ -3,6 +3,7 @@ package com.musico.ui.player
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenuItem
@@ -91,13 +93,14 @@ fun EqualizerSheetContent(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp)
             .padding(bottom = 24.dp)
             .navigationBarsPadding(),
         verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -119,16 +122,21 @@ fun EqualizerSheetContent(
                 style = MaterialTheme.typography.titleLarge,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .padding(horizontal = 4.dp),
             )
             TextButton(onClick = onDismiss) {
                 Text(strings.done, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
         }
 
-        HorizontalDivider()
+        HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp))
 
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -144,7 +152,8 @@ fun EqualizerSheetContent(
 
         ExposedDropdownMenuBox(
             expanded = presetExpanded,
-            onExpandedChange = { if (eq.enabled) presetExpanded = it }
+            onExpandedChange = { if (eq.enabled) presetExpanded = it },
+            modifier = Modifier.padding(horizontal = 20.dp),
         ) {
             OutlinedTextField(
                 value = strings.eqPresetLabel(eq.presetName),
@@ -181,58 +190,81 @@ fun EqualizerSheetContent(
             }
         }
 
-        Row(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
+                .padding(horizontal = 8.dp)
                 .alpha(if (eq.enabled) 1f else 0.4f),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Bottom
         ) {
-            BAND_LABELS.forEachIndexed { index, label ->
-                val gain = eq.gains.getOrElse(index) { 0f }
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .semantics(mergeDescendants = true) {
+            val useHorizontalScroll = maxWidth < 360.dp || LocalDensity.current.fontScale > 1.15f
+            Row(
+                modifier = if (useHorizontalScroll) {
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                } else {
+                    Modifier.fillMaxWidth()
+                },
+                horizontalArrangement = if (useHorizontalScroll) {
+                    Arrangement.spacedBy(2.dp)
+                } else {
+                    Arrangement.SpaceBetween
+                },
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                BAND_LABELS.forEachIndexed { index, label ->
+                    val gain = eq.gains.getOrElse(index) { 0f }
+                    val bandModifier = if (useHorizontalScroll) {
+                        Modifier.widthIn(min = 36.dp)
+                    } else {
+                        Modifier.weight(1f)
+                    }
+                    Column(
+                        modifier = bandModifier.semantics(mergeDescendants = true) {
                             contentDescription = strings.bandAccessibility(label, formatGain(gain))
                         },
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = formatGain(gain),
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 10.sp,
-                            fontFeatureSettings = "tnum"
-                        ),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                        maxLines = 1
-                    )
-                    VerticalBandSlider(
-                        value = gain,
-                        enabled = eq.enabled,
-                        onValueChange = { newValue ->
-                            val updated = eq.gains.toMutableList()
-                            while (updated.size < 10) updated.add(0f)
-                            if (updated[index] != newValue) {
-                                updated[index] = newValue
-                                onUpdateEq(eq.copy(gains = updated, presetName = null))
-                            }
-                        },
-                        modifier = Modifier
-                            .height(176.dp)
-                            .width(28.dp)
-                    )
-                    Text(
-                        text = label,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Medium
-                        ),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1
-                    )
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = formatGain(gain),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                letterSpacing = 0.sp,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                        VerticalBandSlider(
+                            value = gain,
+                            enabled = eq.enabled,
+                            onValueChange = { newValue ->
+                                val updated = eq.gains.toMutableList()
+                                while (updated.size < 10) updated.add(0f)
+                                if (updated[index] != newValue) {
+                                    updated[index] = newValue
+                                    onUpdateEq(eq.copy(gains = updated, presetName = null))
+                                }
+                            },
+                            modifier = Modifier
+                                .height(176.dp)
+                                .width(28.dp)
+                        )
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                letterSpacing = 0.sp,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                 }
             }
         }
@@ -240,6 +272,7 @@ fun EqualizerSheetContent(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .padding(horizontal = 20.dp)
                 .alpha(if (eq.enabled) 1f else 0.4f),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {

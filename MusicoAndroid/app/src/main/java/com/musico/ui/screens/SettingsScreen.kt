@@ -62,9 +62,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -99,6 +96,7 @@ import com.musico.i18n.LocalStrings
 import com.musico.store.LibraryStore
 import com.musico.store.LibraryUiState
 import com.musico.ui.components.ColorRingSbPicker
+import com.musico.ui.components.CompactSegmentedControl
 import com.musico.ui.components.HsbGradientSlider
 import com.musico.ui.components.LanguageDialog
 import com.musico.ui.components.UpdateDialog
@@ -413,27 +411,13 @@ fun SettingsScreen(
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Medium,
                             )
-                            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                                AppThemeMode.entries.forEachIndexed { index, mode ->
-                                    SegmentedButton(
-                                        selected = appearance.themeMode == mode,
-                                        onClick = { themeStore.setThemeMode(mode) },
-                                        shape = SegmentedButtonDefaults.itemShape(
-                                            index = index,
-                                            count = AppThemeMode.entries.size,
-                                        ),
-                                        icon = {},
-                                        label = {
-                                            Text(
-                                                text = strings.themeModeLabel(mode),
-                                                maxLines = 1,
-                                                softWrap = false,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        },
-                                    )
-                                }
-                            }
+                            CompactSegmentedControl(
+                                options = AppThemeMode.entries,
+                                selected = appearance.themeMode,
+                                onSelect = { themeStore.setThemeMode(it) },
+                                label = { strings.themeModeLabel(it) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -489,7 +473,7 @@ fun SettingsScreen(
                             )
                             CenteredPresetGrid(
                                 items = ForegroundColorPreset.entries,
-                                phoneColumns = 4,
+                                phoneColumns = 3,
                             ) { preset, itemModifier ->
                                 val selected = appearance.foregroundPreset == preset
                                 val isCustom = preset == ForegroundColorPreset.CUSTOM
@@ -861,7 +845,10 @@ fun SettingsScreen(
                                     text = strings.accountStatusLabel,
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
+                                Spacer(Modifier.width(12.dp))
                                 Text(
                                     text = if (oauthState.isSignedIn) {
                                         oauthState.accountEmail ?: strings.googleDriveConnected
@@ -874,6 +861,10 @@ fun SettingsScreen(
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant
                                     },
+                                    textAlign = TextAlign.End,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
                                 )
                             }
 

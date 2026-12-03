@@ -130,12 +130,23 @@ fun QueuesScreen(
         contentWindowInsets = WindowInsets(0),
         topBar = {
             TopAppBar(
-                title = { Text(strings.queuesTitle) },
+                title = {
+                    Text(
+                        text = strings.queuesTitle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
                 colors = musicoTopAppBarColors(),
                 actions = {
                     if (viewed.trackIds.isNotEmpty()) {
                         TextButton(onClick = { editing = !editing }) {
-                            Text(if (editing) strings.done else strings.edit)
+                            Text(
+                                text = if (editing) strings.done else strings.edit,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                         IconButton(onClick = { confirmClear = true }) {
                             Icon(Icons.Rounded.DeleteSweep, contentDescription = strings.clearThisQueue)
@@ -632,7 +643,8 @@ fun QueuesContent(
                                                     queueId = viewed.id,
                                                 )
                                             },
-                                            enabled = index > 0
+                                            enabled = index > 0,
+                                            modifier = Modifier.size(36.dp),
                                         ) {
                                             Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = strings.moveUp)
                                         }
@@ -644,12 +656,14 @@ fun QueuesContent(
                                                     queueId = viewed.id,
                                                 )
                                             },
-                                            enabled = index < viewed.trackIds.lastIndex
+                                            enabled = index < viewed.trackIds.lastIndex,
+                                            modifier = Modifier.size(36.dp),
                                         ) {
                                             Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = strings.moveDown)
                                         }
                                         IconButton(
-                                            onClick = { removeQueueTrackWithUndo(index) }
+                                            onClick = { removeQueueTrackWithUndo(index) },
+                                            modifier = Modifier.size(36.dp),
                                         ) {
                                             Icon(
                                                 Icons.Rounded.DeleteOutline,

@@ -403,6 +403,7 @@ fun CloudTransferProgressSection(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                Spacer(Modifier.width(8.dp))
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -412,6 +413,8 @@ fun CloudTransferProgressSection(
                             text = formatTransferSpeed(job.bytesPerSecond),
                             style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                             color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
                     if (hasDeterminate) {
@@ -422,6 +425,8 @@ fun CloudTransferProgressSection(
                                 fontFeatureSettings = "tnum",
                             ),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
                 }

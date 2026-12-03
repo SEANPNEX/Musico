@@ -153,11 +153,13 @@ fun TrackRow(
                 )
                 Spacer(Modifier.width(8.dp))
             }
-            Text(
-                text = formatTime(track.durationSec),
-                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            if (trailingActions == null) {
+                Text(
+                    text = formatTime(track.durationSec),
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
             if (!selectionMode && trailingActions != null) {
                 trailingActions()
             }

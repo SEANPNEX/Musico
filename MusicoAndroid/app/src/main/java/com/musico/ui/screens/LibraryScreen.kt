@@ -9,9 +9,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -23,7 +20,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.musico.audio.PlayerUiState
 import com.musico.extensions.ExtensionStore
@@ -34,6 +30,7 @@ import com.musico.model.PlayQueue
 import com.musico.store.LibraryStore
 import com.musico.store.LibraryUiState
 import com.musico.store.PlayHistoryUiState
+import com.musico.ui.components.CompactSegmentedControl
 import com.musico.ui.components.TrackActionState
 import com.musico.ui.theme.LocalReduceMotion
 import com.musico.ui.theme.MusicoMotion
@@ -167,31 +164,15 @@ fun LibraryScreen(
                         .fillMaxSize()
                         .padding(innerPadding)
                 ) {
-                    SingleChoiceSegmentedButtonRow(
+                    CompactSegmentedControl(
+                        options = LibrarySection.entries,
+                        selected = section,
+                        onSelect = { section = it },
+                        label = { it.label(strings) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 4.dp)
-                    ) {
-                        LibrarySection.entries.forEachIndexed { index, item ->
-                            SegmentedButton(
-                                selected = section == item,
-                                onClick = { section = item },
-                                shape = SegmentedButtonDefaults.itemShape(
-                                    index = index,
-                                    count = LibrarySection.entries.size
-                                ),
-                                icon = {},
-                                label = {
-                                    Text(
-                                        text = item.label(strings),
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            )
-                        }
-                    }
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                    )
 
                     AnimatedContent(
                         targetState = section,

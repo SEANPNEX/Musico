@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -223,7 +225,12 @@ fun CloudLyricsPickerSheet(
                             }
                         },
                     ) {
-                        Text(strings.useLyrics, maxLines = 1)
+                        Text(
+                            text = strings.useLyrics,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
 
@@ -269,7 +276,12 @@ fun CloudLyricsPickerSheet(
                                     modifier = Modifier.size(18.dp),
                                 )
                                 Spacer(Modifier.width(6.dp))
-                                Text(strings.searchAction, maxLines = 1)
+                                Text(
+                                    text = strings.searchAction,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                     }
@@ -310,7 +322,12 @@ fun CloudLyricsPickerSheet(
                                 modifier = Modifier.size(18.dp),
                             )
                             Spacer(Modifier.width(6.dp))
-                            Text(strings.searchAction, maxLines = 1)
+                            Text(
+                                text = strings.searchAction,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
@@ -332,7 +349,14 @@ fun CloudLyricsPickerSheet(
                                     searchTrigger += 1
                                 }
                             },
-                            label = { Text(option.label, maxLines = 1) },
+                            label = {
+                                Text(
+                                    text = option.label,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
                         )
                     }
                 }
@@ -492,6 +516,7 @@ fun CloudLyricsPickerSheet(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CandidateListPane(
     candidates: List<CloudLyricsCandidate>,
@@ -557,20 +582,28 @@ private fun CandidateListPane(
                     }
                     Spacer(Modifier.height(4.dp))
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        BadgeChip(candidate.sourceName)
-                        BadgeChip(formatLabel)
-                        if (candidate.hasTranslation) {
-                            BadgeChip(strings.lyricsTranslatedBadge)
+                        FlowRow(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            BadgeChip(candidate.sourceName)
+                            BadgeChip(formatLabel)
+                            if (candidate.hasTranslation) {
+                                BadgeChip(strings.lyricsTranslatedBadge)
+                            }
                         }
                         if (durText != null) {
-                            Spacer(Modifier.weight(1f))
+                            Spacer(Modifier.width(8.dp))
                             Text(
                                 text = durText,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
                             )
                         }
                     }
@@ -624,7 +657,14 @@ private fun PreviewPane(
                                     )
                                 }
                             } else null,
-                            label = { Text(strings.includeTranslation, maxLines = 1) },
+                            label = {
+                                Text(
+                                    text = strings.includeTranslation,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
                         )
                     }
                 }
@@ -673,6 +713,8 @@ private fun BadgeChip(text: String) {
             text = text,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSecondaryContainer,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
         )
     }

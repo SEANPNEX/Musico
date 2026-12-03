@@ -416,7 +416,13 @@ fun SongsScreen(
                     InputChip(
                         selected = true,
                         onClick = { searchField = SearchField.KEYWORD },
-                        label = { Text("${strings.searchFieldLabel(searchField)}: ${query.trim()}") },
+                        label = {
+                            Text(
+                                text = "${strings.searchFieldLabel(searchField)}: ${query.trim()}",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
                         trailingIcon = {
                             Icon(
                                 imageVector = Icons.Rounded.Close,

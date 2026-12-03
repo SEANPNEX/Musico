@@ -11,6 +11,7 @@ import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -158,6 +159,7 @@ fun ExtensionWebLoginDialog(
                     title = {
                         Text(
                             text = strings.webLoginDialogTitle(extension.manifest.effectiveBadgeLabel),
+                            style = MaterialTheme.typography.titleMedium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -169,6 +171,7 @@ fun ExtensionWebLoginDialog(
                                 inspectCookies(null)
                                 saveAndDismiss()
                             },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                             modifier = Modifier.padding(end = 8.dp),
                         ) {
                             Text(

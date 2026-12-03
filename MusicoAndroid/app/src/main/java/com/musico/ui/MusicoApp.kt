@@ -64,6 +64,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.os.ConfigurationCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -347,7 +348,14 @@ private fun MusicoAppContent(
                                     selected = selectedDestination == dest,
                                     onClick = { selectedDestination = dest },
                                     icon = { Icon(dest.icon, contentDescription = destLabel) },
-                                    label = { Text(destLabel) }
+                                    label = {
+                                        Text(
+                                            text = destLabel,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 )
                             }
                         }
@@ -407,7 +415,14 @@ private fun MusicoAppContent(
                                     selectedDestination = dest
                                 },
                                 icon = { Icon(dest.icon, contentDescription = destLabel) },
-                                label = { Text(destLabel) }
+                                label = {
+                                    Text(
+                                        text = destLabel,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             )
                         }
                         Spacer(Modifier.weight(1f))
@@ -425,7 +440,14 @@ private fun MusicoAppContent(
                                     Icon(Icons.Rounded.Settings, contentDescription = strings.settingsLabel)
                                 }
                             },
-                            label = { Text(strings.settingsLabel) },
+                            label = {
+                                Text(
+                                    text = strings.settingsLabel,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
                         )
                     }
 

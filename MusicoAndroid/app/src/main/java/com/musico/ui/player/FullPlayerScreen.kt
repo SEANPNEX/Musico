@@ -667,6 +667,7 @@ private fun PlayerControlsPane(
                     playerState.availableStreamQualities.isNotEmpty() &&
                     !playerState.currentStreamQualityLabel.isNullOrBlank()
                 Row(
+                    modifier = Modifier.weight(1f, fill = false),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -675,6 +676,7 @@ private fun PlayerControlsPane(
                             onClick = { onOpenSheet(PlayerModalSheet.QUALITY) },
                             color = MaterialTheme.colorScheme.secondaryContainer,
                             shape = RoundedCornerShape(50),
+                            modifier = Modifier.weight(1f, fill = false),
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -694,6 +696,7 @@ private fun PlayerControlsPane(
                                     color = MaterialTheme.colorScheme.onSecondaryContainer,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
                                 )
                                 Icon(
                                     imageVector = Icons.Rounded.ArrowDropDown,
@@ -998,25 +1001,29 @@ private fun PlayerControlsPane(
                         label = strings.queue,
                         icon = Icons.AutoMirrored.Rounded.QueueMusic,
                         active = false,
-                        onClick = { onOpenSheet(PlayerModalSheet.QUEUE) }
+                        onClick = { onOpenSheet(PlayerModalSheet.QUEUE) },
+                        modifier = Modifier.weight(1f),
                     )
                     PlayerActionButton(
                         label = strings.lyrics,
                         icon = Icons.Rounded.Lyrics,
                         active = false,
-                        onClick = { onOpenSheet(PlayerModalSheet.LYRICS) }
+                        onClick = { onOpenSheet(PlayerModalSheet.LYRICS) },
+                        modifier = Modifier.weight(1f),
                     )
                     PlayerActionButton(
                         label = strings.equalizer,
                         icon = Icons.Rounded.Equalizer,
                         active = playerState.eq.enabled,
-                        onClick = { onOpenSheet(PlayerModalSheet.EQUALIZER) }
+                        onClick = { onOpenSheet(PlayerModalSheet.EQUALIZER) },
+                        modifier = Modifier.weight(1f),
                     )
                     PlayerActionButton(
                         label = strings.sleepTimer,
                         icon = Icons.Rounded.Bedtime,
                         active = playerState.sleepMode !is SleepMode.Off,
-                        onClick = { onOpenSheet(PlayerModalSheet.SLEEP) }
+                        onClick = { onOpenSheet(PlayerModalSheet.SLEEP) },
+                        modifier = Modifier.weight(1f),
                     )
                 }
             }
@@ -1039,13 +1046,14 @@ private fun PlayerActionButton(
     label: String,
     icon: ImageVector,
     active: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
     Column(
-        modifier = Modifier
+        modifier = modifier
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 6.dp),
+            .padding(horizontal = 4.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
@@ -1057,7 +1065,10 @@ private fun PlayerActionButton(
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = tint
+            color = tint,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

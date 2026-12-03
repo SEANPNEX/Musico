@@ -309,7 +309,7 @@ fun MusicoSwipeActionRow(
                         }
                     }
                     .background(effectiveBackBgColor)
-                    .padding(horizontal = 18.dp),
+                    .padding(horizontal = 12.dp),
                 contentAlignment = if (isLeftExposed) Alignment.CenterStart else Alignment.CenterEnd,
             ) {
                 Row(

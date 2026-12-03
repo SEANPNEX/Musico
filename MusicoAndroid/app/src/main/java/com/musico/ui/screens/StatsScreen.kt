@@ -31,9 +31,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -65,6 +62,7 @@ import com.musico.store.PlayHistoryStore
 import com.musico.store.PlayHistoryUiState
 import com.musico.ui.components.ArtistAvatar
 import com.musico.ui.components.ArtworkImage
+import com.musico.ui.components.CompactSegmentedControl
 import com.musico.ui.components.EmptyState
 import com.musico.ui.components.PlayShuffleButtons
 import com.musico.ui.components.TrackActionState
@@ -197,19 +195,19 @@ fun StatsScreen(
                         StatTotalCell(
                             value = historyState.totalPlays.toString(),
                             label = strings.statPlaysLabel(historyState.totalPlays),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(0.85f)
                         )
                         VerticalDivider(modifier = Modifier.fillMaxHeight())
                         StatTotalCell(
                             value = strings.formatListeningTime(historyState.totalSeconds),
                             label = strings.statListenedLabel,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1.3f)
                         )
                         VerticalDivider(modifier = Modifier.fillMaxHeight())
                         StatTotalCell(
                             value = neverPlayedCount.toString(),
                             label = strings.statNeverPlayedLabel,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(0.85f)
                         )
                     }
                 }
@@ -232,31 +230,15 @@ fun StatsScreen(
             }
 
             item(key = "section_picker") {
-                SingleChoiceSegmentedButtonRow(
+                CompactSegmentedControl(
+                    options = StatsSection.entries,
+                    selected = section,
+                    onSelect = { section = it },
+                    label = { it.label(strings) },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp)
-                ) {
-                    StatsSection.entries.forEachIndexed { index, item ->
-                        SegmentedButton(
-                            selected = section == item,
-                            onClick = { section = item },
-                            shape = SegmentedButtonDefaults.itemShape(
-                                index = index,
-                                count = StatsSection.entries.size
-                            ),
-                            icon = {},
-                            label = {
-                                Text(
-                                    text = item.label(strings),
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        )
-                    }
-                }
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                )
             }
 
             if (section == StatsSection.PLAYS) {
@@ -388,7 +370,7 @@ private fun StatTotalCell(
     ) {
         Text(
             text = value,
-            style = MaterialTheme.typography.titleLarge.copy(
+            style = MaterialTheme.typography.titleMedium.copy(
                 fontWeight = FontWeight.SemiBold,
                 fontFeatureSettings = "tnum"
             ),
@@ -399,7 +381,8 @@ private fun StatTotalCell(
             text = label,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -440,7 +423,11 @@ private fun StatsInsightsCard(
                         Text(
                             text = strings.statsLibraryExplored,
                             style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
+                        Spacer(Modifier.width(8.dp))
                         Text(
                             text = strings.libraryExploredSummary(
                                 percentText = formatPercentage(exploredFraction),
@@ -449,6 +436,8 @@ private fun StatsInsightsCard(
                             ),
                             style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
                     LinearProgressIndicator(

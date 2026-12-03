@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -1384,7 +1385,10 @@ private fun CloudSourceBadge(
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSecondaryContainer,
             maxLines = 1,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .widthIn(max = 140.dp)
+                .padding(horizontal = 6.dp, vertical = 2.dp),
         )
     }
 }
@@ -1505,7 +1509,11 @@ private fun DownloadsBottomSheet(
                 Text(
                     text = strings.downloadsTitle,
                     style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
+                Spacer(Modifier.width(8.dp))
                 TextButton(
                     enabled = hasFinished,
                     onClick = { cloudDownloadManager.clearFinished() },
@@ -1749,6 +1757,7 @@ private fun SaveCloudPlaylistDialog(
                                         pickedParentUri = uri
                                     }
                                 },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                             ) {
                                 Text(strings.chooseFolder, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                             }
@@ -2885,6 +2894,7 @@ private fun RootItemRow(
                         color = MaterialTheme.colorScheme.onErrorContainer,
                         modifier = Modifier.weight(1f)
                     )
+                    Spacer(Modifier.width(8.dp))
                     FilledTonalButton(onClick = onRelocate) {
                         Text(strings.relocate, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }

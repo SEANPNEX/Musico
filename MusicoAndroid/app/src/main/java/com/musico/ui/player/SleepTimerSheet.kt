@@ -186,41 +186,38 @@ fun SleepTimerSheetContent(
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            Text(
+                text = strings.customMinutes(customMinutes),
+                style = MaterialTheme.typography.bodyLarge.copy(fontFeatureSettings = "tnum"),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.End,
             ) {
-                Text(
-                    text = strings.customMinutes(customMinutes),
-                    style = MaterialTheme.typography.bodyLarge.copy(fontFeatureSettings = "tnum"),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = { customMinutes = (customMinutes - 1).coerceAtLeast(1) },
-                        enabled = customMinutes > 1
-                    ) {
-                        Icon(Icons.Rounded.Remove, contentDescription = strings.decreaseMinutes)
+                IconButton(
+                    onClick = { customMinutes = (customMinutes - 1).coerceAtLeast(1) },
+                    enabled = customMinutes > 1
+                ) {
+                    Icon(Icons.Rounded.Remove, contentDescription = strings.decreaseMinutes)
+                }
+                IconButton(
+                    onClick = { customMinutes = (customMinutes + 1).coerceAtMost(240) },
+                    enabled = customMinutes < 240
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = strings.increaseMinutes)
+                }
+                Spacer(Modifier.width(8.dp))
+                FilledTonalButton(
+                    onClick = {
+                        val target = System.currentTimeMillis() + customMinutes * 60_000L
+                        onSetSleep(SleepMode.Until(target))
+                        onDismiss()
                     }
-                    IconButton(
-                        onClick = { customMinutes = (customMinutes + 1).coerceAtMost(240) },
-                        enabled = customMinutes < 240
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = strings.increaseMinutes)
-                    }
-                    Spacer(Modifier.width(4.dp))
-                    FilledTonalButton(
-                        onClick = {
-                            val target = System.currentTimeMillis() + customMinutes * 60_000L
-                            onSetSleep(SleepMode.Until(target))
-                            onDismiss()
-                        }
-                    ) {
-                        Text(strings.start, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-                    }
+                ) {
+                    Text(strings.start, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
             }
             Slider(

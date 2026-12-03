@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -674,7 +675,8 @@ fun PlaylistDetailScreen(
                                             }
                                             libraryStore.movePlaylistTrack(ref.playlistId, index, index - 1)
                                         },
-                                        enabled = index > 0
+                                        enabled = index > 0,
+                                        modifier = Modifier.size(36.dp),
                                     ) {
                                         Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = strings.moveUp)
                                     }
@@ -685,7 +687,8 @@ fun PlaylistDetailScreen(
                                             }
                                             libraryStore.movePlaylistTrack(ref.playlistId, index, index + 1)
                                         },
-                                        enabled = index < tracks.lastIndex
+                                        enabled = index < tracks.lastIndex,
+                                        modifier = Modifier.size(36.dp),
                                     ) {
                                         Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = strings.moveDown)
                                     }
@@ -701,7 +704,8 @@ fun PlaylistDetailScreen(
                                                     libraryStore.restoreToPlaylist(ref.playlistId, removedId, targetIndex)
                                                 },
                                             )
-                                        }
+                                        },
+                                        modifier = Modifier.size(36.dp),
                                     ) {
                                         Icon(
                                             Icons.Rounded.DeleteOutline,
