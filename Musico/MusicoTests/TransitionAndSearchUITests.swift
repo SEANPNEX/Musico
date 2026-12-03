@@ -175,6 +175,51 @@ final class TransitionAndSearchUITests: XCTestCase {
         )
     }
 
+    func testMacToolbarSearchTransitionBoundsAndStaggeredReveal() {
+        for targetWidth in [CGFloat(140), CGFloat(180), CGFloat(240)] {
+            let start = MacToolbarSearchTransition.startWidth(forTargetWidth: targetWidth)
+            XCTAssertGreaterThanOrEqual(start, MacToolbarSearchTransition.collapsedStartWidth)
+            XCTAssertLessThanOrEqual(start, targetWidth)
+
+            var previousWidth: CGFloat = 0
+            for step in 0...20 {
+                let progress = Double(step) / 20.0
+                let width = MacToolbarSearchTransition.interpolatedWidth(
+                    progress: progress,
+                    startWidth: start,
+                    targetWidth: targetWidth
+                )
+                XCTAssertGreaterThanOrEqual(width, start)
+                XCTAssertLessThanOrEqual(width, targetWidth, "Width must never overshoot targetWidth \(targetWidth)")
+                XCTAssertGreaterThanOrEqual(width, previousWidth, "Open width interpolation must be monotonic")
+                previousWidth = width
+            }
+
+            XCTAssertEqual(
+                MacToolbarSearchTransition.interpolatedWidth(progress: 1.5, startWidth: start, targetWidth: targetWidth),
+                targetWidth
+            )
+            XCTAssertEqual(
+                MacToolbarSearchTransition.interpolatedWidth(progress: -0.5, startWidth: start, targetWidth: targetWidth),
+                start
+            )
+        }
+
+        // Anti-ghosting staggered reveal: text field reveals before close button, both reach 1.0 cleanly.
+        XCTAssertEqual(MacToolbarSearchTransition.textFieldAlpha(progress: 0.0), 0)
+        XCTAssertEqual(MacToolbarSearchTransition.textFieldAlpha(progress: 0.10), 0)
+        XCTAssertGreaterThan(MacToolbarSearchTransition.textFieldAlpha(progress: 0.45), 0)
+        XCTAssertEqual(MacToolbarSearchTransition.textFieldAlpha(progress: 1.0), 1)
+
+        XCTAssertEqual(MacToolbarSearchTransition.clearButtonAlpha(progress: 0.0), 0)
+        XCTAssertEqual(MacToolbarSearchTransition.clearButtonAlpha(progress: 0.30), 0)
+        XCTAssertGreaterThan(
+            MacToolbarSearchTransition.textFieldAlpha(progress: 0.45),
+            MacToolbarSearchTransition.clearButtonAlpha(progress: 0.45)
+        )
+        XCTAssertEqual(MacToolbarSearchTransition.clearButtonAlpha(progress: 1.0), 1)
+    }
+
     func testMacToolbarSearchStateCmdFAndDismissal() {
         var state = MacToolbarSearchState()
         XCTAssertEqual(

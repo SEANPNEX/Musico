@@ -1,5 +1,6 @@
 import SwiftUI
 #if targetEnvironment(macCatalyst)
+import QuartzCore
 import UIKit
 #endif
 
@@ -9,6 +10,43 @@ enum SongSort: String, CaseIterable, Identifiable {
 
     @MainActor
     var localizedTitle: String { L10n.tr(rawValue) }
+}
+
+enum MacToolbarSearchTransition {
+    static let duration: TimeInterval = 0.26
+    static let collapsedStartWidth: CGFloat = 76
+
+    static func startWidth(forTargetWidth targetWidth: CGFloat) -> CGFloat {
+        guard targetWidth.isFinite, targetWidth > 0 else {
+            return collapsedStartWidth
+        }
+        return min(targetWidth, collapsedStartWidth)
+    }
+
+    static func easedProgress(_ rawProgress: Double) -> Double {
+        let clamped = min(max(rawProgress, 0), 1)
+        return 1.0 - pow(1.0 - clamped, 3.2)
+    }
+
+    static func interpolatedWidth(
+        progress: Double,
+        startWidth: CGFloat,
+        targetWidth: CGFloat
+    ) -> CGFloat {
+        let eased = CGFloat(easedProgress(progress))
+        let width = startWidth + (targetWidth - startWidth) * eased
+        return min(targetWidth, max(startWidth, width))
+    }
+
+    static func textFieldAlpha(progress: Double) -> CGFloat {
+        let normalized = (progress - 0.15) / (0.70 - 0.15)
+        return CGFloat(min(max(normalized, 0), 1))
+    }
+
+    static func clearButtonAlpha(progress: Double) -> CGFloat {
+        let normalized = (progress - 0.35) / (0.85 - 0.35)
+        return CGFloat(min(max(normalized, 0), 1))
+    }
 }
 
 struct MacToolbarSearchState: Equatable {
@@ -283,6 +321,7 @@ struct SongsView: View {
                         accentColor: themeManager.accentColor,
                         colorScheme: colorScheme,
                         reduceMotion: reduceMotion,
+                        animateOnMount: macSearchState.isFocusProtected(),
                         focusRequestID: macSearchFocusRequestID,
                         onFocusChange: { focused in
                             let previous = macSearchIsFocused
@@ -302,7 +341,11 @@ struct SongsView: View {
                             collapseMacSearch()
                         }
                     )
-                    .frame(width: capsuleWidth, height: ToolbarSearchCapsuleView.fixedHeight)
+                    .frame(
+                        maxWidth: capsuleWidth,
+                        minHeight: ToolbarSearchCapsuleView.fixedHeight,
+                        maxHeight: ToolbarSearchCapsuleView.fixedHeight
+                    )
                     .fixedSize()
                 }
             } else {
@@ -614,8 +657,13 @@ struct SongsView: View {
         private let clearIconView = UIImageView()
 
         private var targetWidth: CGFloat
-        private var reduceMotion = false
+        private(set) var displayedWidth: CGFloat
+        private var reduceMotion: Bool
+        private var animateOnMount: Bool
         private var hasAnimatedIn = false
+        private var openDisplayLink: CADisplayLink?
+        private var openAnimationStartTime: CFTimeInterval = 0
+        private var openAnimationStartWidth: CGFloat = 0
         private var lastHandledFocusRequestID = 0
         private var pendingFocusRequest = false
 
@@ -625,10 +673,26 @@ struct SongsView: View {
 
         var onCollapse: (() -> Void)?
 
-        init(initialWidth: CGFloat) {
-            self.targetWidth = Self.clampWidth(initialWidth)
-            super.init(frame: CGRect(x: 0, y: 0, width: self.targetWidth, height: Self.fixedHeight))
+        private var shouldAnimateWidthOnOpen: Bool {
+            animateOnMount && !reduceMotion && UIView.areAnimationsEnabled
+        }
+
+        init(initialWidth: CGFloat, animateOnMount: Bool, reduceMotion: Bool) {
+            let clamped = Self.clampWidth(initialWidth)
+            self.targetWidth = clamped
+            self.animateOnMount = animateOnMount
+            self.reduceMotion = reduceMotion
+            if animateOnMount && !reduceMotion && UIView.areAnimationsEnabled {
+                let start = MacToolbarSearchTransition.startWidth(forTargetWidth: clamped)
+                self.displayedWidth = start
+                self.openAnimationStartWidth = start
+            } else {
+                self.displayedWidth = clamped
+                self.openAnimationStartWidth = clamped
+            }
+            super.init(frame: CGRect(x: 0, y: 0, width: self.displayedWidth, height: Self.fixedHeight))
             configureHierarchy()
+            prepareInitialAnimationStateIfNeeded()
         }
 
         @available(*, unavailable)
@@ -714,21 +778,36 @@ struct SongsView: View {
             contentStack.addArrangedSubview(clearButton)
             addSubview(contentStack)
 
+            let trailingConstraint = contentStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6)
+            trailingConstraint.priority = UILayoutPriority(999)
             NSLayoutConstraint.activate([
                 contentStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-                contentStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+                trailingConstraint,
                 contentStack.topAnchor.constraint(equalTo: topAnchor),
                 contentStack.bottomAnchor.constraint(equalTo: bottomAnchor),
                 contentStack.heightAnchor.constraint(equalToConstant: Self.fixedHeight)
             ])
         }
 
+        private func prepareInitialAnimationStateIfNeeded() {
+            guard animateOnMount && UIView.areAnimationsEnabled else { return }
+            if reduceMotion {
+                contentStack.alpha = 0
+            } else {
+                iconView.transform = CGAffineTransform(scaleX: 0.92, y: 0.92)
+                textField.alpha = 0
+                textField.transform = CGAffineTransform(translationX: 10, y: 0)
+                clearButton.alpha = 0
+                clearButton.transform = CGAffineTransform(scaleX: 0.78, y: 0.78)
+            }
+        }
+
         override var intrinsicContentSize: CGSize {
-            CGSize(width: targetWidth, height: Self.fixedHeight)
+            CGSize(width: displayedWidth, height: Self.fixedHeight)
         }
 
         override func sizeThatFits(_ size: CGSize) -> CGSize {
-            CGSize(width: targetWidth, height: Self.fixedHeight)
+            CGSize(width: displayedWidth, height: Self.fixedHeight)
         }
 
         override func didMoveToSuperview() {
@@ -738,6 +817,7 @@ struct SongsView: View {
 
         override func willMove(toWindow newWindow: UIWindow?) {
             if newWindow == nil {
+                stopOpenAnimation(snapToFinal: false)
                 clearHostWidthConstraints()
             }
             super.willMove(toWindow: newWindow)
@@ -746,6 +826,7 @@ struct SongsView: View {
         override func didMoveToWindow() {
             super.didMoveToWindow()
             guard window != nil else {
+                stopOpenAnimation(snapToFinal: false)
                 clearHostWidthConstraints()
                 return
             }
@@ -755,23 +836,101 @@ struct SongsView: View {
             }
             if !hasAnimatedIn {
                 hasAnimatedIn = true
-                if !reduceMotion {
-                    contentStack.alpha = 0.4
-                    contentStack.transform = CGAffineTransform(translationX: 6, y: 0)
-                    UIView.animate(
-                        withDuration: 0.22,
-                        delay: 0,
-                        usingSpringWithDamping: 0.90,
-                        initialSpringVelocity: 0,
-                        options: [.allowUserInteraction, .beginFromCurrentState]
-                    ) {
-                        self.contentStack.alpha = 1
-                        self.contentStack.transform = .identity
+                if !animateOnMount || !UIView.areAnimationsEnabled {
+                    finishOpenAnimation()
+                } else if reduceMotion {
+                    displayedWidth = targetWidth
+                    invalidateIntrinsicContentSize()
+                    syncHostWidthConstraints()
+                    contentStack.alpha = 0
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.window != nil else { return }
+                        UIView.animate(
+                            withDuration: 0.15,
+                            delay: 0,
+                            options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState]
+                        ) {
+                            self.contentStack.alpha = 1
+                        }
+                    }
+                } else {
+                    openAnimationStartWidth = MacToolbarSearchTransition.startWidth(forTargetWidth: targetWidth)
+                    displayedWidth = openAnimationStartWidth
+                    invalidateIntrinsicContentSize()
+                    syncHostWidthConstraints()
+                    DispatchQueue.main.async { [weak self] in
+                        self?.startOpenAnimation()
                     }
                 }
             }
             if pendingFocusRequest {
                 attemptFocus(forRequestID: lastHandledFocusRequestID)
+            }
+        }
+
+        private func startOpenAnimation() {
+            guard window != nil else { return }
+            stopOpenAnimation(snapToFinal: false)
+            openAnimationStartTime = CACurrentMediaTime()
+            let link = CADisplayLink(target: self, selector: #selector(handleOpenAnimationTick(_:)))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            link.add(to: .main, forMode: .common)
+            openDisplayLink = link
+        }
+
+        @objc private func handleOpenAnimationTick(_ link: CADisplayLink) {
+            guard window != nil else {
+                stopOpenAnimation(snapToFinal: false)
+                return
+            }
+            let elapsed = max(0, link.timestamp - openAnimationStartTime)
+            let progress = min(1.0, elapsed / MacToolbarSearchTransition.duration)
+            let eased = CGFloat(MacToolbarSearchTransition.easedProgress(progress))
+            let nextWidth = MacToolbarSearchTransition.interpolatedWidth(
+                progress: progress,
+                startWidth: openAnimationStartWidth,
+                targetWidth: targetWidth
+            )
+
+            displayedWidth = nextWidth
+            invalidateIntrinsicContentSize()
+            syncHostWidthConstraints()
+            constrainedHostView?.superview?.setNeedsLayout()
+
+            let iconScale = 0.92 + 0.08 * eased
+            iconView.transform = CGAffineTransform(scaleX: iconScale, y: iconScale)
+
+            let fieldAlpha = MacToolbarSearchTransition.textFieldAlpha(progress: progress)
+            textField.alpha = fieldAlpha
+            textField.transform = CGAffineTransform(translationX: 10 * (1 - eased), y: 0)
+
+            let closeAlpha = MacToolbarSearchTransition.clearButtonAlpha(progress: progress)
+            clearButton.alpha = closeAlpha
+            let closeScale = 0.78 + 0.22 * closeAlpha
+            clearButton.transform = CGAffineTransform(scaleX: closeScale, y: closeScale)
+
+            if progress >= 1.0 {
+                finishOpenAnimation()
+            }
+        }
+
+        private func finishOpenAnimation() {
+            stopOpenAnimation(snapToFinal: true)
+        }
+
+        func stopOpenAnimation(snapToFinal: Bool) {
+            openDisplayLink?.invalidate()
+            openDisplayLink = nil
+            if snapToFinal {
+                displayedWidth = targetWidth
+                contentStack.alpha = 1
+                iconView.transform = .identity
+                textField.alpha = 1
+                textField.transform = .identity
+                clearButton.alpha = 1
+                clearButton.transform = .identity
+                invalidateIntrinsicContentSize()
+                syncHostWidthConstraints()
             }
         }
 
@@ -807,9 +966,16 @@ struct SongsView: View {
 
         func updateTargetWidth(_ width: CGFloat) {
             let clamped = Self.clampWidth(width)
-            if clamped != targetWidth {
-                targetWidth = clamped
-                invalidateIntrinsicContentSize()
+            let widthChanged = clamped != targetWidth
+            targetWidth = clamped
+            if openDisplayLink == nil {
+                let desiredDisplayWidth = (!hasAnimatedIn && shouldAnimateWidthOnOpen)
+                    ? MacToolbarSearchTransition.startWidth(forTargetWidth: clamped)
+                    : clamped
+                if desiredDisplayWidth != displayedWidth || widthChanged {
+                    displayedWidth = desiredDisplayWidth
+                    invalidateIntrinsicContentSize()
+                }
             }
             syncHostWidthConstraints()
         }
@@ -854,6 +1020,7 @@ struct SongsView: View {
         }
 
         private func triggerCollapse() {
+            stopOpenAnimation(snapToFinal: false)
             pendingFocusRequest = false
             onCollapse?()
             _ = textField.resignFirstResponder()
@@ -874,6 +1041,7 @@ struct SongsView: View {
             }
             guard let hostView = findEnclosingBarButtonCustomView() else { return }
 
+            let appliedWidth = min(targetWidth, displayedWidth)
             let desiredMaxPriority: UILayoutPriority = hostView.translatesAutoresizingMaskIntoConstraints
                 ? UILayoutPriority(999)
                 : .required
@@ -883,8 +1051,8 @@ struct SongsView: View {
                let max = hostMaxWidthConstraint,
                exact.isActive,
                max.isActive,
-               exact.constant == targetWidth,
-               max.constant == targetWidth,
+               exact.constant == appliedWidth,
+               max.constant == appliedWidth,
                max.priority == desiredMaxPriority,
                hostView.contentHuggingPriority(for: .horizontal) == .required,
                hostView.contentCompressionResistancePriority(for: .horizontal) == .required {
@@ -902,15 +1070,15 @@ struct SongsView: View {
             if let exact = hostExactWidthConstraint,
                let max = hostMaxWidthConstraint,
                constrainedHostView === hostView {
-                exact.constant = targetWidth
-                max.constant = targetWidth
+                exact.constant = appliedWidth
+                max.constant = appliedWidth
                 max.priority = desiredMaxPriority
                 exact.isActive = true
                 max.isActive = true
             } else {
-                let maxConstraint = hostView.widthAnchor.constraint(lessThanOrEqualToConstant: targetWidth)
+                let maxConstraint = hostView.widthAnchor.constraint(lessThanOrEqualToConstant: appliedWidth)
                 maxConstraint.priority = desiredMaxPriority
-                let exactConstraint = hostView.widthAnchor.constraint(equalToConstant: targetWidth)
+                let exactConstraint = hostView.widthAnchor.constraint(equalToConstant: appliedWidth)
                 exactConstraint.priority = UILayoutPriority(999)
                 NSLayoutConstraint.activate([maxConstraint, exactConstraint])
                 constrainedHostView = hostView
@@ -982,6 +1150,7 @@ struct SongsView: View {
         let accentColor: Color
         let colorScheme: ColorScheme
         let reduceMotion: Bool
+        let animateOnMount: Bool
         let focusRequestID: Int
         let onFocusChange: (Bool) -> Void
         let onSubmit: () -> Void
@@ -1022,7 +1191,11 @@ struct SongsView: View {
         }
 
         func makeUIView(context: Context) -> ToolbarSearchCapsuleView {
-            let view = ToolbarSearchCapsuleView(initialWidth: capsuleWidth)
+            let view = ToolbarSearchCapsuleView(
+                initialWidth: capsuleWidth,
+                animateOnMount: animateOnMount,
+                reduceMotion: reduceMotion
+            )
             context.coordinator.capsuleView = view
             view.textField.delegate = context.coordinator
             view.textField.addTarget(
@@ -1065,6 +1238,7 @@ struct SongsView: View {
         }
 
         static func dismantleUIView(_ uiView: ToolbarSearchCapsuleView, coordinator: Coordinator) {
+            uiView.stopOpenAnimation(snapToFinal: false)
             uiView.clearHostWidthConstraints()
         }
 
@@ -1073,11 +1247,12 @@ struct SongsView: View {
             uiView: ToolbarSearchCapsuleView,
             context: Context
         ) -> CGSize? {
-            let clamped = min(
+            let maxAllowed = min(
                 MacToolbarSearchState.maxExpandedCapsuleWidth,
                 max(MacToolbarSearchState.minExpandedCapsuleWidth, capsuleWidth)
             )
-            return CGSize(width: clamped, height: ToolbarSearchCapsuleView.fixedHeight)
+            let width = min(maxAllowed, max(MacToolbarSearchTransition.collapsedStartWidth, uiView.displayedWidth))
+            return CGSize(width: width, height: ToolbarSearchCapsuleView.fixedHeight)
         }
     }
     #endif
