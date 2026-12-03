@@ -234,8 +234,7 @@ struct SongsView: View {
         .onAppear {
             cloudSearch.reconcileActiveExtensions(searchExtensions, navigation: navigation)
             if navigation.isSearchPresented {
-                isMacSearchExpanded = true
-                isSearchFieldFocused = true
+                syncFocusFromNavigation(presented: true)
             }
         }
         .onChange(of: searchExtensions) { _, updated in
@@ -287,12 +286,34 @@ struct SongsView: View {
     }
 
     private func syncFocusFromNavigation(presented: Bool) {
+        #if targetEnvironment(macCatalyst)
+        if presented {
+            let wasExpanded = shouldShowMacExpandedBar
+            isMacSearchExpanded = true
+            if wasExpanded {
+                if !isSearchFieldFocused {
+                    isSearchFieldFocused = true
+                }
+            } else {
+                DispatchQueue.main.async {
+                    if navigation.isSearchPresented {
+                        isSearchFieldFocused = true
+                    }
+                }
+            }
+            return
+        }
+        if isSearchFieldFocused {
+            isSearchFieldFocused = false
+        }
+        #else
         if presented {
             isMacSearchExpanded = true
         }
         if isSearchFieldFocused != presented {
             isSearchFieldFocused = presented
         }
+        #endif
     }
 
     private func syncNavigationFromFocus(focused: Bool) {
