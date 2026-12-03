@@ -50,7 +50,7 @@ struct FullPlayerView: View {
                             onClose: onClose
                         )
                         .frame(maxWidth: .infinity)
-                        Divider()
+                        CenteredFadingDivider()
                         sideColumn
                             .frame(maxWidth: .infinity)
                     }
@@ -209,6 +209,30 @@ struct FullPlayerView: View {
     }
 }
 
+private struct CenteredFadingDivider: View {
+    var body: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.14))
+            .frame(width: 1)
+            .frame(maxHeight: .infinity)
+            .mask {
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.0),
+                        .init(color: .black, location: 0.18),
+                        .init(color: .black, location: 0.82),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            .padding(.vertical, 28)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
 private struct PlayerPage: View {
     typealias Panel = FullPlayerView.Panel
 
@@ -274,7 +298,6 @@ private struct PlayerPage: View {
                     .onTapGesture { panel = .lyrics }
                     .accessibilityAddTraits(.isButton)
                     .accessibilityLabel(L10n.tr("Show lyrics"))
-                    .clipped()
                     .zIndex(0)
 
                 HStack(alignment: .center, spacing: 8) {

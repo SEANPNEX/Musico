@@ -445,6 +445,7 @@ struct LyricsView: View {
                     )
                 )
                 .scrollContentBackground(.hidden)
+                .scrollIndicators(.never)
                 .background(Color.clear)
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 6).onChanged { _ in
@@ -524,6 +525,7 @@ struct LyricsView: View {
             .padding(24)
         }
         .scrollContentBackground(.hidden)
+        .scrollIndicators(.never)
         .background(Color.clear)
     }
 }

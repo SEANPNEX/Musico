@@ -10,7 +10,6 @@ enum SongSort: String, CaseIterable, Identifiable {
 
 struct SongsView: View {
     private static let rowInsets = EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16)
-
     private struct PreviewTarget: Identifiable {
         let extensionDescriptor: CloudSearchExtensionDescriptor
         let item: CloudSearchResult
@@ -26,6 +25,7 @@ struct SongsView: View {
     @Environment(\.downloadManager) private var downloadManager
     @Environment(\.languageManager) private var languageManager
     @Environment(\.themeManager) private var themeManager
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("songSort") private var sort: SongSort = .title
 
@@ -36,9 +36,8 @@ struct SongsView: View {
     @State private var isSelecting = false
     @State private var selectedTrackIDs: Set<String> = []
     @State private var batchEditTarget: BatchTagEditTarget?
-    #if !targetEnvironment(macCatalyst)
+    @State private var isMacSearchExpanded = false
     @FocusState private var isSearchFieldFocused: Bool
-    #endif
 
     private var activeSearchExtensions: [CloudSearchExtensionDescriptor] {
         extensionStore.activeSearchExtensions
@@ -59,6 +58,10 @@ struct SongsView: View {
 
     private var isSearchingLocal: Bool {
         !isCloudMode && !trimmedQuery.isEmpty
+    }
+
+    private var shouldShowMacExpandedBar: Bool {
+        isMacSearchExpanded || isSearchFieldFocused || !navigation.searchQuery.isEmpty
     }
 
     private var songs: [Track] {
@@ -82,7 +85,6 @@ struct SongsView: View {
     }
 
     var body: some View {
-        @Bindable var navigation = navigation
         let cloudSearch = navigation.cloudSearch
         let searchExtensions = activeSearchExtensions
         let selectedExt = selectedCloudExtension
@@ -132,29 +134,29 @@ struct SongsView: View {
         }
         .navigationTitle(L10n.tr("Songs"))
         .navigationBarTitleDisplayMode(.inline)
-        #if targetEnvironment(macCatalyst)
-        .searchable(text: searchTextBinding, isPresented: $navigation.isSearchPresented, prompt: searchPrompt)
-        .onSubmit(of: .search) {
-            if let selectedExt {
-                cloudSearch.submitSearch(query: trimmedQuery, descriptor: selectedExt, extensionStore: extensionStore)
-            }
-        }
-        #else
         .onChange(of: navigation.isSearchPresented) { _, presented in
-            if isSearchFieldFocused != presented {
-                isSearchFieldFocused = presented
-            }
+            syncFocusFromNavigation(presented: presented)
         }
         .onChange(of: isSearchFieldFocused) { _, focused in
-            if navigation.isSearchPresented != focused {
-                navigation.isSearchPresented = focused
-            }
+            syncNavigationFromFocus(focused: focused)
         }
-        #endif
         .animation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion), value: sort)
         .animation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion), value: trimmedQuery)
         .animation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion), value: navigation.searchSource)
+        #if targetEnvironment(macCatalyst)
+        .animation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion), value: shouldShowMacExpandedBar)
+        #endif
         .toolbar {
+            #if targetEnvironment(macCatalyst)
+            ToolbarItem(placement: .topBarTrailing) {
+                macToolbarSearchCapsule(
+                    text: searchTextBinding,
+                    selectedExtension: selectedExt,
+                    cloudSearch: cloudSearch
+                )
+            }
+            #endif
+
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if !isCloudMode && !songs.isEmpty {
                     let selectableIDs = songs.filter { !$0.isEphemeral }.map(\.id)
@@ -231,11 +233,10 @@ struct SongsView: View {
         }
         .onAppear {
             cloudSearch.reconcileActiveExtensions(searchExtensions, navigation: navigation)
-            #if !targetEnvironment(macCatalyst)
             if navigation.isSearchPresented {
+                isMacSearchExpanded = true
                 isSearchFieldFocused = true
             }
-            #endif
         }
         .onChange(of: searchExtensions) { _, updated in
             cloudSearch.reconcileActiveExtensions(updated, navigation: navigation)
@@ -284,6 +285,129 @@ struct SongsView: View {
             Text(addFolderError ?? "")
         }
     }
+
+    private func syncFocusFromNavigation(presented: Bool) {
+        if presented {
+            isMacSearchExpanded = true
+        }
+        if isSearchFieldFocused != presented {
+            isSearchFieldFocused = presented
+        }
+    }
+
+    private func syncNavigationFromFocus(focused: Bool) {
+        if navigation.isSearchPresented != focused {
+            navigation.isSearchPresented = focused
+        }
+        if !focused && navigation.searchQuery.isEmpty {
+            isMacSearchExpanded = false
+        }
+    }
+
+    private func expandMacSearch() {
+        withAnimation(reduceMotion ? .none : .snappy(duration: 0.24, extraBounce: 0.04)) {
+            isMacSearchExpanded = true
+            navigation.isSearchPresented = true
+        }
+        DispatchQueue.main.async {
+            isSearchFieldFocused = true
+        }
+    }
+
+    private func collapseMacSearch() {
+        withAnimation(reduceMotion ? .none : .snappy(duration: 0.2, extraBounce: 0)) {
+            navigation.updateSearchQueryFromUser("")
+            isSearchFieldFocused = false
+            navigation.isSearchPresented = false
+            isMacSearchExpanded = false
+        }
+    }
+
+    // MARK: - macOS Toolbar Search Capsule
+
+    #if targetEnvironment(macCatalyst)
+    @ViewBuilder
+    private func macToolbarSearchCapsule(
+        text: Binding<String>,
+        selectedExtension: CloudSearchExtensionDescriptor?,
+        cloudSearch: CloudSearchController
+    ) -> some View {
+        if shouldShowMacExpandedBar {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(themeManager.accentColor)
+
+                TextField(searchPrompt, text: text)
+                    .textFieldStyle(.plain)
+                    .focused($isSearchFieldFocused)
+                    .frame(
+                        minWidth: shouldShowMacExpandedBar ? 160 : 0,
+                        idealWidth: shouldShowMacExpandedBar ? 220 : 0,
+                        maxWidth: shouldShowMacExpandedBar ? 260 : 0
+                    )
+                    .opacity(shouldShowMacExpandedBar ? 1 : 0)
+                    .onSubmit {
+                        if let selectedExtension {
+                            cloudSearch.submitSearch(
+                                query: trimmedQuery,
+                                descriptor: selectedExtension,
+                                extensionStore: extensionStore
+                            )
+                        }
+                    }
+
+                if !navigation.searchQuery.isEmpty {
+                    Button {
+                        collapseMacSearch()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 7, weight: .bold))
+                            .foregroundStyle(colorScheme == .dark ? Color.black.opacity(0.85) : .white)
+                            .frame(width: 16, height: 16)
+                            .background(Color.secondary.opacity(0.85), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.tr("Clear Filter"))
+                } else {
+                    Button {
+                        collapseMacSearch()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 7, weight: .bold))
+                            .foregroundStyle(colorScheme == .dark ? Color.black.opacity(0.75) : .white)
+                            .frame(width: 16, height: 16)
+                            .background(Color.secondary.opacity(0.25), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.tr("Close Search"))
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .contentShape(Capsule())
+            .transition(
+                reduceMotion
+                    ? .opacity
+                    : .asymmetric(
+                        insertion: .opacity.combined(with: .scale(scale: 0.94, anchor: .trailing)),
+                        removal: .opacity.combined(with: .scale(scale: 0.96, anchor: .trailing))
+                    )
+            )
+        } else {
+            Button {
+                expandMacSearch()
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(themeManager.accentColor)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.tr("Search"))
+            .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.92)))
+        }
+    }
+    #endif
 
     // MARK: - Search Source Switcher & Kind Pills
 
