@@ -71,6 +71,7 @@ data class PlayerUiState(
     val sleepMode: SleepMode = SleepMode.Off,
     val eq: EqSettings = EqSettings(),
     val isLoadingCloud: Boolean = false,
+    val isCloudAutoplayPending: Boolean = false,
     val currentStreamQualityLabel: String? = null,
     val currentStreamQualityId: String? = null,
     val availableStreamQualities: List<CloudQualityOption> = emptyList(),
@@ -119,6 +120,7 @@ class PlayerController(
     private var streamNeedsReloadOnResume: Boolean = false
     private var localRetryCount: Int = 0
     private var isRecoveringResume: Boolean = false
+    private var suppressTransientNotPlaying: Boolean = false
     private var mediaControllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
     private val trackQualityOverrides = ConcurrentHashMap<String, String>()
@@ -137,14 +139,18 @@ class PlayerController(
             }
         }
         engine.onIsPlayingChanged = { playing ->
-            if (playing) {
-                cloudRetryCount = 0
-                localRetryCount = 0
-                pausedAtEpochMs = 0L
-                streamNeedsReloadOnResume = false
-            }
-            if (_state.value.isPlaying != playing) {
-                _state.value = _state.value.copy(isPlaying = playing)
+            if (!playing && suppressTransientNotPlaying) {
+                // Ignore transient pause callbacks emitted while swapping media items for autoplay.
+            } else {
+                if (playing) {
+                    cloudRetryCount = 0
+                    localRetryCount = 0
+                    pausedAtEpochMs = 0L
+                    streamNeedsReloadOnResume = false
+                }
+                if (_state.value.isPlaying != playing) {
+                    _state.value = _state.value.copy(isPlaying = playing)
+                }
             }
         }
         engine.onPlaybackError = { message ->
@@ -162,6 +168,7 @@ class PlayerController(
                 _state.value = _state.value.copy(
                     isPlaying = false,
                     isLoadingCloud = false,
+                    isCloudAutoplayPending = false,
                     currentTimeSec = resumePos,
                 )
                 stopTicker()
@@ -191,6 +198,7 @@ class PlayerController(
                             _state.value = _state.value.copy(
                                 isPlaying = shouldPlay,
                                 isLoadingCloud = false,
+                                isCloudAutoplayPending = false,
                                 errorMessage = null,
                                 playbackError = null,
                             )
@@ -220,6 +228,7 @@ class PlayerController(
                     _state.value = _state.value.copy(
                         isPlaying = false,
                         isLoadingCloud = false,
+                        isCloudAutoplayPending = false,
                         currentTimeSec = resumePos,
                         errorMessage = message,
                         playbackError = PlaybackError.EngineError(message),
@@ -237,6 +246,7 @@ class PlayerController(
                     _state.value = _state.value.copy(
                         isPlaying = false,
                         isLoadingCloud = false,
+                        isCloudAutoplayPending = false,
                         currentTimeSec = resumePos,
                         errorMessage = message,
                         playbackError = PlaybackError.EngineError(message),
@@ -289,7 +299,7 @@ class PlayerController(
         engine.onIsPlayingChanged = null
         engine.onPlaybackError = null
         engine.unload()
-        _state.value = _state.value.copy(isPlaying = false)
+        _state.value = _state.value.copy(isPlaying = false, isCloudAutoplayPending = false)
         scope.cancel()
     }
 
@@ -406,45 +416,53 @@ class PlayerController(
         val uri = library.uriFor(track)
         val localFile = if (uri == null) library.localFileFor(track) else null
         if (uri == null && localFile == null) return false
+
+        val prevSuppress = suppressTransientNotPlaying
+        if (autoplay) suppressTransientNotPlaying = true
         try {
-            if (uri != null) {
-                engine.load(uri, buildMediaMetadata(track))
-            } else {
-                engine.loadFile(localFile!!, buildMediaMetadata(track))
+            try {
+                if (uri != null) {
+                    engine.load(uri, buildMediaMetadata(track))
+                } else {
+                    engine.loadFile(localFile!!, buildMediaMetadata(track))
+                }
+            } catch (_: Exception) {
+                return false
             }
-        } catch (_: Exception) {
-            return false
+
+            isLoaded = true
+            streamNeedsReloadOnResume = false
+            localRetryCount = 0
+            if (autoplay) pausedAtEpochMs = 0L
+            listenedSec = 0.0
+            playCounted = false
+            markedRecent = false
+
+            val resolvedDur = if (engine.durationSec > 0.0) engine.durationSec else track.durationSec
+            if (positionSec > 0.0 && (resolvedDur <= 0.0 || positionSec < resolvedDur - 1.0)) {
+                engine.seekTo(positionSec)
+            }
+            val currentPos = if (positionSec > 0.0) positionSec else engine.currentTimeSec
+
+            if (autoplay) {
+                ensureMediaServiceConnected()
+                engine.play()
+                startTicker()
+            } else {
+                stopTicker()
+            }
+
+            _state.value = _state.value.copy(
+                currentTrack = track,
+                durationSec = resolvedDur,
+                currentTimeSec = currentPos,
+                isPlaying = autoplay,
+                isLoadingCloud = false,
+                isCloudAutoplayPending = false,
+            )
+        } finally {
+            suppressTransientNotPlaying = prevSuppress
         }
-
-        isLoaded = true
-        streamNeedsReloadOnResume = false
-        localRetryCount = 0
-        if (autoplay) pausedAtEpochMs = 0L
-        listenedSec = 0.0
-        playCounted = false
-        markedRecent = false
-
-        val resolvedDur = if (engine.durationSec > 0.0) engine.durationSec else track.durationSec
-        if (positionSec > 0.0 && (resolvedDur <= 0.0 || positionSec < resolvedDur - 1.0)) {
-            engine.seekTo(positionSec)
-        }
-        val currentPos = if (positionSec > 0.0) positionSec else engine.currentTimeSec
-
-        if (autoplay) {
-            ensureMediaServiceConnected()
-            engine.play()
-            startTicker()
-        } else {
-            stopTicker()
-        }
-
-        _state.value = _state.value.copy(
-            currentTrack = track,
-            durationSec = resolvedDur,
-            currentTimeSec = currentPos,
-            isPlaying = autoplay,
-            isLoadingCloud = false,
-        )
         prefetchNextCloudTrack()
         return true
     }
@@ -542,6 +560,7 @@ class PlayerController(
             currentTimeSec = positionSec.coerceAtLeast(0.0),
             isPlaying = false,
             isLoadingCloud = true,
+            isCloudAutoplayPending = autoplay,
             currentStreamQualityLabel = initialTargetLabel,
             currentStreamQualityId = initialTargetQualityId,
             availableStreamQualities = initialQualities,
@@ -611,68 +630,75 @@ class PlayerController(
                     if (candidates.isEmpty()) {
                         throw IllegalStateException("No playable stream URL.")
                     }
-                    var loadErr: Exception? = null
-                    var loadedIndex = -1
-                    for (idx in candidates.indices) {
-                        currentStreamCandidateIndex = idx
-                        try {
-                            if (idx > 0) engine.unload()
-                            engine.loadStream(candidates[idx], stream.headers, streamMeta)
-                            loadedIndex = idx
-                            loadErr = null
-                            break
-                        } catch (err: Exception) {
-                            loadErr = err
-                        }
-                    }
-                    if (loadedIndex < 0) {
-                        throw loadErr ?: IllegalStateException("No playable stream URL.")
-                    }
-                    isLoaded = true
-                    currentStreamExpiresAtEpochMs = stream.expiresAtEpochMs
-                    currentStreamLoadedAtEpochMs = clockMs()
-                    streamNeedsReloadOnResume = false
-                    if (autoplay) pausedAtEpochMs = 0L
-                    listenedSec = 0.0
-                    playCounted = false
-                    markedRecent = false
-
-                    val resolvedDur = if (engine.durationSec > 0.0) engine.durationSec else track.durationSec
-                    if (positionSec > 0.0 && (resolvedDur <= 0.0 || positionSec < resolvedDur - 1.0)) {
-                        engine.seekTo(positionSec)
-                    }
-                    val currentPos = if (positionSec > 0.0) positionSec else engine.currentTimeSec
-
-                    if (autoplay) {
-                        ensureMediaServiceConnected()
-                        engine.play()
-                        startTicker()
-                    } else {
-                        stopTicker()
-                    }
-
-                    val actualQualityId = stream.actualQuality?.takeIf { it.isNotBlank() }
-                        ?: requestedQuality
-                        ?: cloudResolver.effectiveQualityId(track, root, CloudStreamPurpose.STREAM, null)
-                    val qualityLabel = if (availableQualities.isEmpty()) {
-                        null
-                    } else {
-                        stream.qualityLabel?.trim()?.takeIf { it.isNotEmpty() }
-                            ?: actualQualityId?.let { qId ->
-                                availableQualities.firstOrNull { it.id == qId }?.compactLabel ?: qId
+                    val prevSuppress = suppressTransientNotPlaying
+                    if (autoplay) suppressTransientNotPlaying = true
+                    try {
+                        var loadErr: Exception? = null
+                        var loadedIndex = -1
+                        for (idx in candidates.indices) {
+                            currentStreamCandidateIndex = idx
+                            try {
+                                if (idx > 0) engine.unload()
+                                engine.loadStream(candidates[idx], stream.headers, streamMeta)
+                                loadedIndex = idx
+                                loadErr = null
+                                break
+                            } catch (err: Exception) {
+                                loadErr = err
                             }
-                    }
+                        }
+                        if (loadedIndex < 0) {
+                            throw loadErr ?: IllegalStateException("No playable stream URL.")
+                        }
+                        isLoaded = true
+                        currentStreamExpiresAtEpochMs = stream.expiresAtEpochMs
+                        currentStreamLoadedAtEpochMs = clockMs()
+                        streamNeedsReloadOnResume = false
+                        if (autoplay) pausedAtEpochMs = 0L
+                        listenedSec = 0.0
+                        playCounted = false
+                        markedRecent = false
 
-                    _state.value = _state.value.copy(
-                        currentTrack = effectiveTrack,
-                        durationSec = resolvedDur,
-                        currentTimeSec = currentPos,
-                        isPlaying = autoplay,
-                        isLoadingCloud = false,
-                        currentStreamQualityLabel = qualityLabel,
-                        currentStreamQualityId = actualQualityId,
-                        availableStreamQualities = availableQualities,
-                    )
+                        val resolvedDur = if (engine.durationSec > 0.0) engine.durationSec else track.durationSec
+                        if (positionSec > 0.0 && (resolvedDur <= 0.0 || positionSec < resolvedDur - 1.0)) {
+                            engine.seekTo(positionSec)
+                        }
+                        val currentPos = if (positionSec > 0.0) positionSec else engine.currentTimeSec
+
+                        if (autoplay) {
+                            ensureMediaServiceConnected()
+                            engine.play()
+                            startTicker()
+                        } else {
+                            stopTicker()
+                        }
+
+                        val actualQualityId = stream.actualQuality?.takeIf { it.isNotBlank() }
+                            ?: requestedQuality
+                            ?: cloudResolver.effectiveQualityId(track, root, CloudStreamPurpose.STREAM, null)
+                        val qualityLabel = if (availableQualities.isEmpty()) {
+                            null
+                        } else {
+                            stream.qualityLabel?.trim()?.takeIf { it.isNotEmpty() }
+                                ?: actualQualityId?.let { qId ->
+                                    availableQualities.firstOrNull { it.id == qId }?.compactLabel ?: qId
+                                }
+                        }
+
+                        _state.value = _state.value.copy(
+                            currentTrack = effectiveTrack,
+                            durationSec = resolvedDur,
+                            currentTimeSec = currentPos,
+                            isPlaying = autoplay,
+                            isLoadingCloud = false,
+                            isCloudAutoplayPending = false,
+                            currentStreamQualityLabel = qualityLabel,
+                            currentStreamQualityId = actualQualityId,
+                            availableStreamQualities = availableQualities,
+                        )
+                    } finally {
+                        suppressTransientNotPlaying = prevSuppress
+                    }
                     prefetchNextCloudTrack()
                     return@launch
                 } catch (_: Exception) {
@@ -710,6 +736,7 @@ class PlayerController(
         _state.value = _state.value.copy(
             isPlaying = false,
             isLoadingCloud = false,
+            isCloudAutoplayPending = false,
             errorMessage = err.message,
             playbackError = PlaybackError.ExtensionUnavailable,
         )
@@ -733,6 +760,7 @@ class PlayerController(
         _state.value = _state.value.copy(
             isPlaying = false,
             isLoadingCloud = false,
+            isCloudAutoplayPending = false,
             errorMessage = message,
             playbackError = structuredError,
         )
@@ -794,6 +822,7 @@ class PlayerController(
             currentTrack = null,
             isPlaying = false,
             isLoadingCloud = false,
+            isCloudAutoplayPending = false,
             durationSec = 0.0,
             currentTimeSec = 0.0,
             currentStreamQualityLabel = null,
@@ -943,6 +972,7 @@ class PlayerController(
         _state.value = _state.value.copy(errorMessage = null, playbackError = null)
         if (_state.value.isLoadingCloud) {
             cloudAutoplayRequested = true
+            _state.value = _state.value.copy(isCloudAutoplayPending = true)
             return
         }
         val current = _state.value.currentTrack
@@ -1018,12 +1048,18 @@ class PlayerController(
     fun pause() {
         cloudAutoplayRequested = false
         pausedAtEpochMs = clockMs()
-        if (!_state.value.isPlaying) return
+        if (!_state.value.isPlaying) {
+            if (_state.value.isCloudAutoplayPending) {
+                _state.value = _state.value.copy(isCloudAutoplayPending = false)
+            }
+            return
+        }
         engine.pause()
         stopTicker()
         val nowPos = engine.currentTimeSec
         _state.value = _state.value.copy(
             isPlaying = false,
+            isCloudAutoplayPending = false,
             currentTimeSec = nowPos,
         )
         persistPosition()

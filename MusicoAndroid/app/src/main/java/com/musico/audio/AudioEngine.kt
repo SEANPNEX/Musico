@@ -84,6 +84,11 @@ class AudioEngine(
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            // Avoid emitting a transient pause dip while ExoPlayer is actively buffering
+            // the next track with playWhenReady = true.
+            if (!isPlaying && player.playWhenReady && player.playbackState == Player.STATE_BUFFERING) {
+                return
+            }
             this@AudioEngine.onIsPlayingChanged?.invoke(isPlaying)
         }
 

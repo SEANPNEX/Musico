@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
@@ -80,7 +81,6 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -410,7 +410,7 @@ fun FullPlayerScreen(
                                     .weight(1f)
                                     .fillMaxHeight()
                             )
-                            VerticalDivider()
+                            CenteredFadingDivider()
                             Column(
                                 modifier = Modifier
                                     .weight(1f)
@@ -598,6 +598,31 @@ fun FullPlayerScreen(
     }
 }
 
+private data class ArtworkVisualState(
+    val visualKey: String,
+    val artworkKey: String?,
+    val remoteArtworkUrl: String?,
+)
+
+@Composable
+private fun CenteredFadingDivider(modifier: Modifier = Modifier) {
+    val dividerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)
+    Box(
+        modifier = modifier
+            .fillMaxHeight()
+            .padding(vertical = 28.dp)
+            .width(1.dp)
+            .background(
+                Brush.verticalGradient(
+                    0f to Color.Transparent,
+                    0.18f to dividerColor,
+                    0.82f to dividerColor,
+                    1f to Color.Transparent,
+                )
+            )
+    )
+}
+
 @Composable
 private fun PlayerControlsPane(
     libraryStore: LibraryStore,
@@ -690,57 +715,49 @@ private fun PlayerControlsPane(
         }
 
         if (track != null) {
+            val isArtworkElevated = playerState.isPlaying ||
+                (playerState.isLoadingCloud && playerState.isCloudAutoplayPending)
             val artworkScale by animateFloatAsState(
-                targetValue = if (playerState.isPlaying) 1.0f else 0.92f,
+                targetValue = if (isArtworkElevated) 1.0f else 0.92f,
                 animationSpec = MusicoMotion.motionSpec(reduceMotion, MusicoMotion.ArtworkScaleSpring),
                 label = "artwork_scale"
             )
             val artworkElevation by animateDpAsState(
-                targetValue = if (playerState.isPlaying) 12.dp else 4.dp,
+                targetValue = if (isArtworkElevated) 12.dp else 4.dp,
                 animationSpec = MusicoMotion.motionSpec(
                     reduceMotion,
                     tween(durationMillis = 260, easing = MusicoMotion.EmphasizedEasing),
                 ),
                 label = "artwork_elevation"
             )
+            val artworkVisual = remember(track.id, track.artworkKey, track.remoteArtworkUrl) {
+                ArtworkVisualState(
+                    visualKey = when {
+                        !track.artworkKey.isNullOrBlank() -> "local:${track.artworkKey}"
+                        !track.remoteArtworkUrl.isNullOrBlank() -> "remote:${track.remoteArtworkUrl}"
+                        else -> "track:${track.id}"
+                    },
+                    artworkKey = track.artworkKey,
+                    remoteArtworkUrl = track.remoteArtworkUrl,
+                )
+            }
             val swipeX = remember(track.id) { Animatable(0f) }
             val swipeThresholdPx = with(density) { 72.dp.toPx() }
             val swipeFlingPx = with(density) { 500.dp.toPx() }
 
-            AnimatedContent(
-                targetState = track,
-                contentKey = { it.id },
-                transitionSpec = {
-                    if (reduceMotion) {
-                        androidx.compose.animation.EnterTransition.None togetherWith
-                            androidx.compose.animation.ExitTransition.None
-                    } else {
-                        (fadeIn(
-                            animationSpec = tween(
-                                durationMillis = MusicoMotion.ENTER_DURATION_MS,
-                                easing = MusicoMotion.EmphasizedDecelerateEasing,
-                            )
-                        ) + scaleIn(
-                            initialScale = 0.96f,
-                            animationSpec = tween(
-                                durationMillis = MusicoMotion.ENTER_DURATION_MS,
-                                easing = MusicoMotion.EmphasizedDecelerateEasing,
-                            )
-                        )) togetherWith fadeOut(
-                            animationSpec = tween(
-                                durationMillis = 120,
-                                easing = MusicoMotion.EmphasizedAccelerateEasing,
-                            )
-                        )
-                    }
-                },
-                label = "full_player_artwork",
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                shadowElevation = artworkElevation,
                 modifier = Modifier
                     .weight(1f, fill = false)
                     .padding(vertical = 8.dp)
                     .widthIn(max = 360.dp)
                     .aspectRatio(1f)
-                    .graphicsLayer { translationX = swipeX.value * 0.35f }
+                    .graphicsLayer {
+                        scaleX = artworkScale
+                        scaleY = artworkScale
+                        translationX = swipeX.value * 0.35f
+                    }
                     .draggable(
                         orientation = Orientation.Horizontal,
                         state = rememberDraggableState { delta ->
@@ -762,21 +779,34 @@ private fun PlayerControlsPane(
                             }
                         },
                     )
-            ) { currentTrack ->
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    shadowElevation = artworkElevation,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = artworkScale
-                            scaleY = artworkScale
+            ) {
+                AnimatedContent(
+                    targetState = artworkVisual,
+                    contentKey = { it.visualKey },
+                    transitionSpec = {
+                        if (reduceMotion) {
+                            EnterTransition.None togetherWith ExitTransition.None
+                        } else {
+                            fadeIn(
+                                animationSpec = tween(
+                                    durationMillis = MusicoMotion.ENTER_DURATION_MS,
+                                    easing = MusicoMotion.EmphasizedDecelerateEasing,
+                                )
+                            ) togetherWith fadeOut(
+                                animationSpec = tween(
+                                    durationMillis = 140,
+                                    easing = MusicoMotion.EmphasizedAccelerateEasing,
+                                )
+                            )
                         }
-                ) {
+                    },
+                    label = "full_player_artwork",
+                    modifier = Modifier.fillMaxSize(),
+                ) { visual ->
                     ArtworkImage(
-                        artworkKey = currentTrack.artworkKey,
+                        artworkKey = visual.artworkKey,
                         artworkCache = libraryStore.artwork,
-                        remoteArtworkUrl = currentTrack.remoteArtworkUrl,
+                        remoteArtworkUrl = visual.remoteArtworkUrl,
                         cornerRadius = 20.dp,
                         modifier = Modifier
                             .fillMaxSize()

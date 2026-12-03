@@ -107,6 +107,9 @@ class ArtworkCache(
         }.getOrNull()
     }
 
+    fun peekMemory(key: String?): Bitmap? =
+        if (key.isNullOrBlank()) null else memory.get(key)
+
     fun bitmap(key: String?): Bitmap? {
         if (key.isNullOrBlank()) return null
         memory.get(key)?.let { return it }

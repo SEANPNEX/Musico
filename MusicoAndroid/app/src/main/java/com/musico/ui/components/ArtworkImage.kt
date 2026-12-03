@@ -15,6 +15,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,12 +39,24 @@ fun rememberArtworkBitmap(
     remoteArtworkUrl: String? = null,
     thumbnailCache: CloudThumbnailCache? = LocalThumbnailCache.current,
 ): Bitmap? {
+    val cached = remember(artworkKey, remoteArtworkUrl, artworkCache, thumbnailCache) {
+        when {
+            artworkKey != null -> artworkCache.peekMemory(artworkKey)
+            !remoteArtworkUrl.isNullOrBlank() && thumbnailCache != null ->
+                thumbnailCache.peek(remoteArtworkUrl)
+            else -> null
+        }
+    }
     val bitmap by produceState<Bitmap?>(
-        initialValue = null,
+        initialValue = cached,
         key1 = artworkKey,
         key2 = remoteArtworkUrl,
         key3 = thumbnailCache,
     ) {
+        if (cached != null) {
+            value = cached
+            return@produceState
+        }
         value = when {
             artworkKey != null -> withContext(Dispatchers.IO) {
                 artworkCache.bitmap(artworkKey)
