@@ -379,11 +379,20 @@ public partial class SongsView : UserControl
         var primaryBrush = (Brush)FindResource("TextPrimaryBrush");
         Visibility checkVis = _isSelectionMode ? Visibility.Visible : Visibility.Collapsed;
 
+        var rootAvailability = new Dictionary<Guid, bool>(lib.Roots.Count);
+        foreach (var root in lib.Roots)
+        {
+            rootAvailability[root.Id] = lib.IsAvailable(root);
+        }
+
         var items = new List<SongRowItem>(_displayedTracks.Count);
         for (int i = 0; i < _displayedTracks.Count; i++)
         {
             var t = _displayedTracks[i];
             bool isCurr = t.Id == currentId;
+            bool isAvail = rootAvailability.TryGetValue(t.RootId, out bool rootAvail)
+                ? rootAvail
+                : lib.IsAvailable(t);
             items.Add(new SongRowItem
             {
                 Index = i,
@@ -398,7 +407,7 @@ public partial class SongsView : UserControl
                 ThumbnailCache = _ctx.Services.Thumbnails,
                 RemoteArtworkUrl = t.RemoteArtworkUrl,
                 PlaceholderGlyphSize = 15.0,
-                IsAvailable = lib.IsAvailable(t),
+                IsAvailable = isAvail,
                 IsCurrent = isCurr,
                 IsPlaying = isCurr && isPlaying,
                 RowBackground = isCurr ? accentSubtle : Brushes.Transparent,

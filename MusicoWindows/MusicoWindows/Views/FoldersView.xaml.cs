@@ -8,7 +8,9 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Win32;
+using MusicoWindows.Cloud;
 using MusicoWindows.Controls;
+using MusicoWindows.Converters;
 using MusicoWindows.Core;
 using MusicoWindows.Extensions;
 using MusicoWindows.Localization;
@@ -18,8 +20,82 @@ using MusicoWindows.Theme;
 
 namespace MusicoWindows.Views;
 
+public sealed class FolderBannerItem
+{
+    public required LibraryRoot Root { get; init; }
+    public string Title { get; init; } = string.Empty;
+    public string Description { get; init; } = string.Empty;
+    public string? BestRecoveryProviderId { get; init; }
+    public string SwitchSourceLabel { get; init; } = string.Empty;
+    public Visibility SwitchSourceVisibility => string.IsNullOrEmpty(BestRecoveryProviderId) ? Visibility.Collapsed : Visibility.Visible;
+    public string ManageExtensionsLabel { get; init; } = string.Empty;
+}
+
+public sealed class FolderSubfolderItem
+{
+    public required LibraryRoot Root { get; init; }
+    public string FolderName { get; init; } = string.Empty;
+    public string ChildPath { get; init; } = string.Empty;
+    public string CountText { get; init; } = string.Empty;
+    public bool IsTrackedSubfolder { get; init; }
+    public string CloudBadgeText { get; init; } = string.Empty;
+    public Visibility CloudBadgeVisibility => string.IsNullOrEmpty(CloudBadgeText) ? Visibility.Collapsed : Visibility.Visible;
+    public Visibility UpdateButtonVisibility => IsTrackedSubfolder ? Visibility.Visible : Visibility.Collapsed;
+    public bool IsUpdateEnabled { get; init; }
+    public string UpdateLabel { get; init; } = string.Empty;
+    public string UpdateTooltip { get; init; } = string.Empty;
+    public string RemoveLabel { get; init; } = string.Empty;
+    public string RemoveTooltip { get; init; } = string.Empty;
+}
+
+public sealed class FolderTrackItem : INotifyPropertyChanged
+{
+    private Visibility _selectionCheckVisibility = Visibility.Collapsed;
+
+    public int Index { get; init; }
+    public int TotalDirectTracks { get; init; }
+    public Guid RootId { get; init; }
+    public string FolderPath { get; init; } = string.Empty;
+    public string LeafName { get; init; } = string.Empty;
+    public required IReadOnlyList<string> DirectTrackIds { get; init; }
+    public required Track Track { get; init; }
+    public string Title { get; init; } = string.Empty;
+    public string Subtitle { get; init; } = string.Empty;
+    public string DurationText { get; init; } = string.Empty;
+    public ArtworkCache? ArtworkCache { get; init; }
+    public string? ArtworkKey { get; init; }
+    public CloudThumbnailCache? ThumbnailCache { get; init; }
+    public string? RemoteArtworkUrl { get; init; }
+    public bool IsCurrent { get; init; }
+    public bool IsPlaying { get; init; }
+    public bool IsAvailable { get; init; } = true;
+    public double RowOpacity => IsAvailable ? 1.0 : 0.42;
+    public Visibility ActiveVisibility => IsCurrent ? Visibility.Visible : Visibility.Collapsed;
+    public string StateGlyph => IsPlaying ? "\uE768" : "\uE769";
+    public Visibility StateVisibility => IsCurrent ? Visibility.Visible : Visibility.Collapsed;
+    public Brush RowBackground { get; init; } = Brushes.Transparent;
+    public Brush TitleBrush { get; init; } = Brushes.White;
+    public FontWeight TitleFontWeight => IsCurrent ? FontWeights.SemiBold : FontWeights.Normal;
+
+    public Visibility SelectionCheckVisibility
+    {
+        get => _selectionCheckVisibility;
+        set
+        {
+            if (_selectionCheckVisibility == value) return;
+            _selectionCheckVisibility = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(SelectionCheckVisibility)));
+        }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+}
+
 public partial class FoldersView : UserControl
 {
+    private const string FolderDragDataFormat = "MusicoWindows.FolderTrackReorder";
+    private sealed record FolderDragPayload(Guid RootId, string FolderPath, int SourceIndex);
+
     private ViewContext? _ctx;
     private Guid? _currentRootId;
     private string _currentPath = string.Empty;
@@ -29,6 +105,9 @@ public partial class FoldersView : UserControl
     private int _directTrackCount;
     private bool _refreshQueued;
     private DispatcherTimer? _syncRefreshTimer;
+    private List<FolderTrackItem> _currentTrackItems = new();
+    private Point _dragStartPoint;
+    private FolderTrackItem? _dragArmedItem;
 
     public FoldersView()
     {
@@ -136,7 +215,7 @@ public partial class FoldersView : UserControl
             {
                 _syncRefreshTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
                 {
-                    Interval = TimeSpan.FromMilliseconds(180)
+                    Interval = TimeSpan.FromMilliseconds(600)
                 };
                 _syncRefreshTimer.Tick += (_, _) =>
                 {
@@ -283,6 +362,7 @@ public partial class FoldersView : UserControl
         _directTrackCount = 0;
         ClearTracksList();
         ContentStack.Children.Clear();
+        RootsScroll.Visibility = Visibility.Visible;
         UpdateSelectionBar();
 
         var trackCountByRoot = new Dictionary<Guid, int>();
@@ -540,7 +620,7 @@ public partial class FoldersView : UserControl
                 ClearTracksList();
                 PrioritizeCurrentCloudFolder();
                 Refresh();
-                Win10Animations.AnimateSlideX(ContentStack, 24);
+                Win10Animations.AnimateSlideX(FolderItemsList.Visibility == Visibility.Visible ? (UIElement)FolderItemsList : RootsScroll, 24);
             };
 
             LibraryRoot capturedRoot = root;
@@ -703,26 +783,31 @@ public partial class FoldersView : UserControl
         _suppressSortSelection = false;
 
         var (subfolders, directTracks) = lib.GetFolderContents(rootId, _currentPath, history);
-        var allTracksUnder = lib.GetTracksUnder(rootId, _currentPath, history);
+        var subfolderCounts = subfolders.Count > 0
+            ? lib.GetDirectSubfolderCounts(rootId, _currentPath)
+            : new Dictionary<string, int>(StringComparer.Ordinal);
+        bool hasAnyTracksUnder = directTracks.Count > 0 || subfolderCounts.Values.Any(c => c > 0);
         var previouslySelectedIds = GetSelectedTrackIds();
         _directTrackCount = directTracks.Count;
 
         SortCombo.IsEnabled = directTracks.Count > 1;
-        PlayFolderButton.IsEnabled = allTracksUnder.Count > 0;
-        ShuffleFolderButton.IsEnabled = allTracksUnder.Count > 0;
+        PlayFolderButton.IsEnabled = hasAnyTracksUnder;
+        ShuffleFolderButton.IsEnabled = hasAnyTracksUnder;
         SelectTracksButton.Visibility = directTracks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        SaveCloudFolderButton.IsEnabled = root.IsCloud && lib.IsAvailable(root) && allTracksUnder.Count > 0;
+        SaveCloudFolderButton.IsEnabled = root.IsCloud && lib.IsAvailable(root) && hasAnyTracksUnder;
 
         ContentStack.Children.Clear();
         ClearTracksList();
 
-        if (root.IsCloud && !lib.IsAvailable(root))
-        {
-            ContentStack.Children.Add(BuildExtensionUnavailableBanner(root));
-        }
+        bool showExtensionBanner = root.IsCloud && !lib.IsAvailable(root);
 
-        if (allTracksUnder.Count == 0 && subfolders.Count == 0)
+        if (!hasAnyTracksUnder && subfolders.Count == 0)
         {
+            RootsScroll.Visibility = Visibility.Visible;
+            if (showExtensionBanner)
+            {
+                ContentStack.Children.Add(BuildExtensionUnavailableBanner(root));
+            }
             var empty = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 48, 0, 0) };
             empty.Children.Add(new TextBlock
             {
@@ -753,259 +838,129 @@ public partial class FoldersView : UserControl
             empty.Children.Add(t1);
             empty.Children.Add(t2);
             ContentStack.Children.Add(empty);
+            _isSelectionMode = false;
+            UpdateSelectionBar();
             return;
         }
 
-        // Subfolders
-        var subfolderCounts = subfolders.Count > 0
-            ? lib.GetDirectSubfolderCounts(rootId, _currentPath)
-            : new Dictionary<string, int>(StringComparer.Ordinal);
+        RootsScroll.Visibility = Visibility.Collapsed;
+        var listItems = new List<object>((showExtensionBanner ? 1 : 0) + subfolders.Count + directTracks.Count);
+
+        if (showExtensionBanner)
+        {
+            string providerLabel = CloudProviderRegistry.ResolveDisplayLabel(
+                _ctx.Services.CloudProviders,
+                root.EffectiveProviderId,
+                root.Kind);
+            var recoveryMatches = lib.GetCompatibleRecoveryProviders(root);
+            listItems.Add(new FolderBannerItem
+            {
+                Root = root,
+                Title = L.Format("Folders_ExtensionBannerTitle", providerLabel),
+                Description = recoveryMatches.Count > 0
+                    ? L.Format("Folders_ExtensionRecoveryBannerDesc", recoveryMatches[0].DisplayName)
+                    : L.Get("Folders_ExtensionBannerDesc"),
+                BestRecoveryProviderId = recoveryMatches.Count > 0 ? recoveryMatches[0].ProviderId : null,
+                SwitchSourceLabel = L.Get("Folders_SwitchSource"),
+                ManageExtensionsLabel = L.Get("Folders_ManageExtensions")
+            });
+        }
+
+        bool rootAvailable = lib.IsAvailable(root);
+        string updateLabel = L.Get("Folders_UpdateFromCloud");
+        string removeLabel = L.Get("Folders_RemoveFolder");
+        string removeTooltip = L.Get("Folders_RemoveFromLibraryTooltip");
+
         foreach (string folderName in subfolders)
         {
             string childPath = string.IsNullOrEmpty(_currentPath) ? folderName : $"{_currentPath}/{folderName}";
-            string capturedFolderName = folderName;
             int subfolderTrackCount = subfolderCounts.GetValueOrDefault(folderName);
             var subTracking = root.IsLocal ? lib.GetCloudTracking(rootId, childPath) : null;
             bool isTrackedSubfolder = subTracking is not null && subTracking.CloudKind.IsCloud();
-
-            var row = new Border
-            {
-                Background = Brushes.Transparent,
-                BorderBrush = Brushes.Transparent,
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(12, 10, 12, 10),
-                Margin = new Thickness(0, 0, 0, 2),
-                Cursor = Cursors.Hand
-            };
-
-            var rowGrid = new Grid();
-            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(32) });
-            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var icon = new TextBlock
-            {
-                Text = "\uE8B7",
-                FontFamily = (FontFamily)FindResource("Win10GlyphFont"),
-                FontSize = 16,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            icon.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
-
-            var nameTb = new TextBlock
-            {
-                Text = folderName,
-                FontFamily = (FontFamily)FindResource("Win10Font"),
-                FontSize = 14,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            nameTb.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
-
-            UIElement titleElement;
+            string badgeText = string.Empty;
             if (isTrackedSubfolder)
             {
-                var subTitlePanel = new StackPanel
-                {
-                    Orientation = Orientation.Horizontal,
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                subTitlePanel.Children.Add(nameTb);
-                subTitlePanel.Children.Add(CreateCloudBadge(subTracking!.ResolvedProviderId, subTracking.CloudKind, isLocal: true));
-                titleElement = subTitlePanel;
+                string cloudName = CloudProviderRegistry.ResolveDisplayLabel(
+                    _ctx.Services.CloudProviders,
+                    subTracking!.ResolvedProviderId,
+                    subTracking.CloudKind);
+                badgeText = L.Format("Folders_CloudLocalBadge", cloudName);
             }
-            else
-            {
-                titleElement = nameTb;
-            }
-            Grid.SetColumn(titleElement, 1);
 
-            var countTb = new TextBlock
+            listItems.Add(new FolderSubfolderItem
             {
-                Text = L.SongsCount(subfolderTrackCount),
-                FontFamily = (FontFamily)FindResource("Win10Font"),
-                FontSize = 12,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            countTb.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
-            Grid.SetColumn(countTb, 2);
-
-            var removeSubBtn = CreateCompactRowButton(
-                "\uE74D",
-                L.Get("Folders_RemoveFolder"),
-                L.Get("Folders_RemoveFromLibraryTooltip"),
-                new Thickness(isTrackedSubfolder ? 0 : 12, 0, 0, 0),
-                (_, e) =>
-                {
-                    e.Handled = true;
-                    ConfirmRemoveSubfolder(root, childPath, navigateUpOnConfirm: false);
-                });
-
-            UIElement actionElement;
-            if (isTrackedSubfolder)
-            {
-                var actionsPanel = new StackPanel
-                {
-                    Orientation = Orientation.Horizontal,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(12, 0, 0, 0)
-                };
-                var updateSubBtn = CreateCompactRowButton(
-                    "\uE896",
-                    L.Get("Folders_UpdateFromCloud"),
-                    L.Get("Folders_UpdateFromCloud"),
-                    new Thickness(0, 0, 8, 0),
-                    (_, e) =>
-                    {
-                        e.Handled = true;
-                        OpenTrackedUpdate(root, childPath);
-                    },
-                    isEnabled: lib.IsAvailable(root));
-                actionsPanel.Children.Add(updateSubBtn);
-                actionsPanel.Children.Add(removeSubBtn);
-                actionElement = actionsPanel;
-            }
-            else
-            {
-                actionElement = removeSubBtn;
-            }
-            Grid.SetColumn(actionElement, 3);
-
-            rowGrid.Children.Add(icon);
-            rowGrid.Children.Add(titleElement);
-            rowGrid.Children.Add(countTb);
-            rowGrid.Children.Add(actionElement);
-            row.Child = rowGrid;
-
-            row.MouseEnter += (_, _) =>
-            {
-                row.SetResourceReference(Border.BackgroundProperty, "SubtleHoverBrush");
-                row.SetResourceReference(Border.BorderBrushProperty, "RevealBorderBrush");
-            };
-            row.MouseLeave += (_, _) =>
-            {
-                row.Background = Brushes.Transparent;
-                row.BorderBrush = Brushes.Transparent;
-            };
-            row.MouseLeftButtonUp += (_, _) =>
-            {
-                _currentPath = childPath;
-                _isSelectionMode = false;
-                ClearTracksList();
-                PrioritizeCurrentCloudFolder();
-                Refresh();
-                Win10Animations.AnimateSlideX(ContentStack, 24);
-            };
-
-            LibraryRoot capturedSubRoot = root;
-            bool capturedIsTracked = isTrackedSubfolder;
-            row.ContextMenu = new ContextMenu();
-            row.ContextMenuOpening += (_, e) =>
-            {
-                if (_ctx is null) return;
-                var currentLib = _ctx.Services.Library;
-                var folderTracks = currentLib.GetTracksUnder(rootId, childPath, _ctx.Services.History);
-                var folderTrackIds = folderTracks.Select(t => t.Id).ToList();
-                var menu = TrackMenuHelper.BuildTrackMenu(
-                    _ctx.Services,
-                    folderTrackIds,
-                    null,
-                    _ctx.OpenTextPrompt,
-                    m =>
-                    {
-                        if (folderTrackIds.Count > 0)
-                        {
-                            m.Items.Insert(0, TrackMenuHelper.CreateItem(
-                                L.Get("Common_Play"),
-                                "\uE768",
-                                () => _ctx.Services.Player.PlayInNamedQueue(capturedFolderName, folderTrackIds)));
-                            m.Items.Insert(1, new Separator());
-                        }
-                        m.Items.Add(new Separator());
-                        if (capturedIsTracked)
-                        {
-                            m.Items.Add(TrackMenuHelper.CreateItem(
-                                L.Get("Folders_UpdateFromCloud"),
-                                "\uE896",
-                                () => OpenTrackedUpdate(capturedSubRoot, childPath),
-                                currentLib.IsAvailable(capturedSubRoot)));
-                            m.Items.Add(TrackMenuHelper.CreateItem(
-                                L.Get("Folders_EditCloudSource"),
-                                "\uE70F",
-                                () => PromptEditCloudSource(capturedSubRoot, childPath)));
-                        }
-                        m.Items.Add(TrackMenuHelper.CreateItem(
-                            L.Get("Folders_RemoveFolder"),
-                            "\uE74D",
-                            () => ConfirmRemoveSubfolder(capturedSubRoot, childPath, navigateUpOnConfirm: false)));
-                    });
-                e.Handled = true;
-                menu.PlacementTarget = row;
-                menu.IsOpen = true;
-            };
-
-            ContentStack.Children.Add(row);
+                Root = root,
+                FolderName = folderName,
+                ChildPath = childPath,
+                CountText = L.SongsCount(subfolderTrackCount),
+                IsTrackedSubfolder = isTrackedSubfolder,
+                CloudBadgeText = badgeText,
+                IsUpdateEnabled = rootAvailable,
+                UpdateLabel = updateLabel,
+                UpdateTooltip = updateLabel,
+                RemoveLabel = removeLabel,
+                RemoveTooltip = removeTooltip
+            });
         }
 
-        // Direct tracks in this folder
         var directIds = directTracks.Select(t => t.Id).ToList();
         var prevSelectedSet = new HashSet<string>(previouslySelectedIds, StringComparer.Ordinal);
-        TracksList.Visibility = directTracks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        var currentTrackId = _ctx.Services.Player.CurrentTrack?.Id;
+        bool playerIsPlaying = _ctx.Services.Player.IsPlaying;
+        var accentSubtle = (Brush)FindResource("AccentSubtleBrush");
+        var subtleFill = (Brush)FindResource("SubtleFillBrush");
+        var accentBrush = (Brush)FindResource("AccentBrush");
+        var primaryBrush = (Brush)FindResource("TextPrimaryBrush");
+        Visibility checkVis = _isSelectionMode ? Visibility.Visible : Visibility.Collapsed;
+
+        var trackItems = new List<FolderTrackItem>(directTracks.Count);
+        for (int i = 0; i < directTracks.Count; i++)
+        {
+            var track = directTracks[i];
+            bool isCurrent = currentTrackId == track.Id;
+            bool isPlaying = isCurrent && playerIsPlaying;
+            var item = new FolderTrackItem
+            {
+                Index = i,
+                TotalDirectTracks = directTracks.Count,
+                RootId = rootId,
+                FolderPath = _currentPath,
+                LeafName = leafName,
+                DirectTrackIds = directIds,
+                Track = track,
+                Title = track.Title,
+                Subtitle = track.IsCloud ? L.DisplayArtist(track.Artist) : track.FileName,
+                DurationText = TimeFormatter.Format(track.DurationSeconds),
+                ArtworkCache = lib.Artwork,
+                ArtworkKey = track.ArtworkKey,
+                ThumbnailCache = _ctx.Services.Thumbnails,
+                RemoteArtworkUrl = track.RemoteArtworkUrl,
+                IsCurrent = isCurrent,
+                IsPlaying = isPlaying,
+                IsAvailable = rootAvailable,
+                RowBackground = isCurrent ? accentSubtle : subtleFill,
+                TitleBrush = isCurrent ? accentBrush : primaryBrush,
+                SelectionCheckVisibility = checkVis
+            };
+            trackItems.Add(item);
+            listItems.Add(item);
+        }
+
+        _currentTrackItems = trackItems;
+        FolderItemsList.Visibility = Visibility.Visible;
 
         _suppressSelectionChanged = true;
         try
         {
-            for (int i = 0; i < directTracks.Count; i++)
+            FolderItemsList.ItemsSource = listItems;
+            if (prevSelectedSet.Count > 0)
             {
-                int idx = i;
-                var track = directTracks[i];
-                bool isCurrent = _ctx.Services.Player.CurrentTrack?.Id == track.Id;
-                bool isPlaying = isCurrent && _ctx.Services.Player.IsPlaying;
-                bool isAvail = lib.IsAvailable(track);
-
-                var row = new TrackRowControl();
-                row.Bind(
-                    _ctx.Services,
-                    track,
-                    track.IsCloud ? L.DisplayArtist(track.Artist) : track.FileName,
-                    isCurrent,
-                    isPlaying,
-                    isAvail,
-                    () => _ctx.Services.Player.PlayInNamedQueue(leafName, directIds, idx),
-                    _ctx.OpenTextPrompt,
-                    null,
-                    _ctx.OpenSaveCloudTrack,
-                    _ctx.OpenSongInfo,
-                    openDeleteChoice: _ctx.OpenDeleteChoice,
-                    showToast: _ctx.ShowToast,
-                    openBatchTagEdit: _ctx.OpenBatchTagEdit);
-
-                row.MultiSelectContextMenuFactory = () =>
+                foreach (var item in trackItems)
                 {
-                    var selectedTracks = GetSelectedTracks();
-                    if (selectedTracks.Count > 1 && selectedTracks.Any(t => t.Id == track.Id))
+                    if (prevSelectedSet.Contains(item.Track.Id))
                     {
-                        return TrackMenuHelper.BuildTrackMenu(
-                            _ctx.Services,
-                            selectedTracks.Select(t => t.Id).ToList(),
-                            null,
-                            _ctx.OpenTextPrompt,
-                            null,
-                            _ctx.OpenSaveCloudTrack,
-                            _ctx.OpenSongInfo,
-                            openDeleteChoice: _ctx.OpenDeleteChoice,
-                            showToast: _ctx.ShowToast,
-                            openBatchTagEdit: _ctx.OpenBatchTagEdit);
+                        FolderItemsList.SelectedItems.Add(item);
                     }
-                    return null;
-                };
-
-                row.EnableDragReorder($"folder:{rootId:D}:{_currentPath}", idx, directTracks.Count,
-                    (from, to) => lib.MoveFolderTrack(rootId, _currentPath, from, to, history));
-                TracksList.Items.Add(row);
-                if (prevSelectedSet.Contains(track.Id))
-                {
-                    TracksList.SelectedItems.Add(row);
                 }
             }
         }
@@ -1018,7 +973,6 @@ public partial class FoldersView : UserControl
         {
             _isSelectionMode = false;
         }
-        MultiSelectUiHelper.SyncTrackRowControls(TracksList, _isSelectionMode);
         UpdateSelectionBar();
     }
 
@@ -1027,9 +981,10 @@ public partial class FoldersView : UserControl
         _suppressSelectionChanged = true;
         try
         {
-            TracksList.UnselectAll();
-            TracksList.Items.Clear();
-            TracksList.Visibility = Visibility.Collapsed;
+            FolderItemsList.UnselectAll();
+            FolderItemsList.ItemsSource = null;
+            FolderItemsList.Visibility = Visibility.Collapsed;
+            _currentTrackItems = new List<FolderTrackItem>();
         }
         finally
         {
@@ -1038,14 +993,22 @@ public partial class FoldersView : UserControl
     }
 
     private List<Track> GetSelectedTracks() =>
-        TracksList.SelectedItems
-            .OfType<TrackRowControl>()
-            .Where(r => r.BoundTrack is not null)
-            .Select(r => r.BoundTrack!)
+        FolderItemsList.SelectedItems
+            .OfType<FolderTrackItem>()
+            .Select(r => r.Track)
             .ToList();
 
     private List<string> GetSelectedTrackIds() =>
         GetSelectedTracks().Select(t => t.Id).ToList();
+
+    private void UpdateTrackSelectionCheckVisibility()
+    {
+        Visibility checkVis = _isSelectionMode ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var item in _currentTrackItems)
+        {
+            item.SelectionCheckVisibility = checkVis;
+        }
+    }
 
     private void UpdateSelectionBar()
     {
@@ -1067,17 +1030,29 @@ public partial class FoldersView : UserControl
         }
         else
         {
-            MultiSelectUiHelper.SyncTrackRowControls(TracksList, true);
+            UpdateTrackSelectionCheckVisibility();
             UpdateSelectionBar();
         }
     }
 
     private void SelectAll_Click(object sender, RoutedEventArgs e)
     {
-        if (TracksList.Items.Count == 0) return;
+        if (_currentTrackItems.Count == 0) return;
         _isSelectionMode = true;
-        TracksList.SelectAll();
-        MultiSelectUiHelper.SyncTrackRowControls(TracksList, _isSelectionMode);
+        _suppressSelectionChanged = true;
+        try
+        {
+            FolderItemsList.UnselectAll();
+            foreach (var item in _currentTrackItems)
+            {
+                FolderItemsList.SelectedItems.Add(item);
+            }
+        }
+        finally
+        {
+            _suppressSelectionChanged = false;
+        }
+        UpdateTrackSelectionCheckVisibility();
         UpdateSelectionBar();
     }
 
@@ -1095,26 +1070,328 @@ public partial class FoldersView : UserControl
         _suppressSelectionChanged = true;
         try
         {
-            TracksList.UnselectAll();
+            FolderItemsList.UnselectAll();
         }
         finally
         {
             _suppressSelectionChanged = false;
         }
-        MultiSelectUiHelper.SyncTrackRowControls(TracksList, false);
+        UpdateTrackSelectionCheckVisibility();
         UpdateSelectionBar();
     }
 
-    private void TracksList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void FolderItemsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_suppressSelectionChanged) return;
-        MultiSelectUiHelper.SyncTrackRowControls(TracksList, _isSelectionMode);
         UpdateSelectionBar();
     }
 
-    private void TracksList_PreviewKeyDown(object sender, KeyEventArgs e)
+    private void FolderItemsList_PreviewKeyDown(object sender, KeyEventArgs e)
     {
-        MultiSelectUiHelper.HandleListKeyboardShortcuts(TracksList, e, () => CancelSelection_Click(sender, e));
+        if (e.Key == Key.A && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
+        {
+            SelectAll_Click(sender, e);
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Escape && (_isSelectionMode || GetSelectedTracks().Count > 0))
+        {
+            CancelSelection_Click(sender, e);
+            e.Handled = true;
+        }
+    }
+
+    private void BannerSwitchSource_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is Button { DataContext: FolderBannerItem item } && !string.IsNullOrEmpty(item.BestRecoveryProviderId))
+        {
+            PromptEditCloudSource(item.Root, string.Empty, item.BestRecoveryProviderId);
+        }
+    }
+
+    private void BannerManageExtensions_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        _ctx?.OpenExtensions?.Invoke();
+    }
+
+    private void SubfolderRow_MouseEnter(object sender, MouseEventArgs e)
+    {
+        if (sender is Border b)
+        {
+            b.SetResourceReference(Border.BackgroundProperty, "SubtleHoverBrush");
+            b.SetResourceReference(Border.BorderBrushProperty, "RevealBorderBrush");
+        }
+    }
+
+    private void SubfolderRow_MouseLeave(object sender, MouseEventArgs e)
+    {
+        if (sender is Border b)
+        {
+            b.Background = Brushes.Transparent;
+            b.BorderBrush = Brushes.Transparent;
+        }
+    }
+
+    private void SubfolderRow_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is not Border { DataContext: FolderSubfolderItem item }) return;
+        _currentPath = item.ChildPath;
+        _isSelectionMode = false;
+        ClearTracksList();
+        PrioritizeCurrentCloudFolder();
+        Refresh();
+        Win10Animations.AnimateSlideX(FolderItemsList.Visibility == Visibility.Visible ? (UIElement)FolderItemsList : RootsScroll, 24);
+        e.Handled = true;
+    }
+
+    private void SubfolderRow_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_ctx is null || sender is not Border { DataContext: FolderSubfolderItem item } row) return;
+        var currentLib = _ctx.Services.Library;
+        var folderTracks = currentLib.GetTracksUnder(item.Root.Id, item.ChildPath, _ctx.Services.History);
+        var folderTrackIds = folderTracks.Select(t => t.Id).ToList();
+        var menu = TrackMenuHelper.BuildTrackMenu(
+            _ctx.Services,
+            folderTrackIds,
+            null,
+            _ctx.OpenTextPrompt,
+            m =>
+            {
+                if (folderTrackIds.Count > 0)
+                {
+                    m.Items.Insert(0, TrackMenuHelper.CreateItem(
+                        L.Get("Common_Play"),
+                        "\uE768",
+                        () => _ctx.Services.Player.PlayInNamedQueue(item.FolderName, folderTrackIds)));
+                    m.Items.Insert(1, new Separator());
+                }
+                m.Items.Add(new Separator());
+                if (item.IsTrackedSubfolder)
+                {
+                    m.Items.Add(TrackMenuHelper.CreateItem(
+                        L.Get("Folders_UpdateFromCloud"),
+                        "\uE896",
+                        () => OpenTrackedUpdate(item.Root, item.ChildPath),
+                        currentLib.IsAvailable(item.Root)));
+                    m.Items.Add(TrackMenuHelper.CreateItem(
+                        L.Get("Folders_EditCloudSource"),
+                        "\uE70F",
+                        () => PromptEditCloudSource(item.Root, item.ChildPath)));
+                }
+                m.Items.Add(TrackMenuHelper.CreateItem(
+                    L.Get("Folders_RemoveFolder"),
+                    "\uE74D",
+                    () => ConfirmRemoveSubfolder(item.Root, item.ChildPath, navigateUpOnConfirm: false)));
+            });
+        menu.PlacementTarget = row;
+        menu.IsOpen = true;
+        e.Handled = true;
+    }
+
+    private void SubfolderUpdate_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is Button { DataContext: FolderSubfolderItem item })
+        {
+            OpenTrackedUpdate(item.Root, item.ChildPath);
+        }
+    }
+
+    private void SubfolderRemove_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is Button { DataContext: FolderSubfolderItem item })
+        {
+            ConfirmRemoveSubfolder(item.Root, item.ChildPath, navigateUpOnConfirm: false);
+        }
+    }
+
+    private void FolderTrackRow_MouseEnter(object sender, MouseEventArgs e)
+    {
+        if (sender is Border { DataContext: FolderTrackItem item } b)
+        {
+            if (FolderItemsList.SelectedItems.Contains(item)) return;
+            b.SetResourceReference(Border.BackgroundProperty, "SubtleHoverBrush");
+            b.SetResourceReference(Border.BorderBrushProperty, "RevealBorderBrush");
+        }
+    }
+
+    private void FolderTrackRow_MouseLeave(object sender, MouseEventArgs e)
+    {
+        if (sender is Border b)
+        {
+            b.ClearValue(Border.BackgroundProperty);
+            b.ClearValue(Border.BorderBrushProperty);
+        }
+    }
+
+    private void FolderTrackRow_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_isSelectionMode && !MultiSelectUiHelper.IsSelectionModifierHeld())
+        {
+            e.Handled = true;
+        }
+    }
+
+    private void FolderTrackRow_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_ctx is null || sender is not Border { DataContext: FolderTrackItem item }) return;
+        if (MultiSelectUiHelper.IsSelectionModifierHeld()) return;
+
+        if (_isSelectionMode)
+        {
+            MultiSelectUiHelper.ToggleListBoxItemSelection(FolderItemsList, item);
+            e.Handled = true;
+            return;
+        }
+
+        if (!item.IsAvailable) return;
+        _ctx.Services.Player.PlayInNamedQueue(item.LeafName, item.DirectTrackIds, item.Index);
+    }
+
+    private void FolderTrackRow_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_ctx is null || sender is not Border { DataContext: FolderTrackItem item } border) return;
+        var selectedTracks = GetSelectedTracks();
+        ContextMenu menu;
+        if (selectedTracks.Count > 1 && selectedTracks.Any(t => t.Id == item.Track.Id))
+        {
+            menu = TrackMenuHelper.BuildTrackMenu(
+                _ctx.Services,
+                selectedTracks.Select(t => t.Id).ToList(),
+                null,
+                _ctx.OpenTextPrompt,
+                null,
+                _ctx.OpenSaveCloudTrack,
+                _ctx.OpenSongInfo,
+                openDeleteChoice: _ctx.OpenDeleteChoice,
+                showToast: _ctx.ShowToast,
+                openBatchTagEdit: _ctx.OpenBatchTagEdit);
+        }
+        else
+        {
+            menu = TrackMenuHelper.BuildTrackMenu(
+                _ctx.Services,
+                [item.Track.Id],
+                item.Track.IsEphemeral ? null : item.Track.Id,
+                _ctx.OpenTextPrompt,
+                null,
+                _ctx.OpenSaveCloudTrack,
+                _ctx.OpenSongInfo,
+                explicitTrack: item.Track,
+                openDeleteChoice: _ctx.OpenDeleteChoice,
+                showToast: _ctx.ShowToast,
+                openBatchTagEdit: _ctx.OpenBatchTagEdit);
+        }
+        menu.PlacementTarget = border;
+        menu.IsOpen = true;
+        e.Handled = true;
+    }
+
+    private void FolderDragHandle_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: FolderTrackItem item })
+        {
+            _dragStartPoint = e.GetPosition(null);
+            _dragArmedItem = item;
+            e.Handled = true;
+        }
+    }
+
+    private void FolderDragHandle_PreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (_dragArmedItem is null || e.LeftButton != MouseButtonState.Pressed)
+        {
+            if (e.LeftButton != MouseButtonState.Pressed) _dragArmedItem = null;
+            return;
+        }
+
+        Point pos = e.GetPosition(null);
+        if (Math.Abs(pos.X - _dragStartPoint.X) < SystemParameters.MinimumHorizontalDragDistance &&
+            Math.Abs(pos.Y - _dragStartPoint.Y) < SystemParameters.MinimumVerticalDragDistance)
+        {
+            return;
+        }
+
+        var payload = new FolderDragPayload(_dragArmedItem.RootId, _dragArmedItem.FolderPath, _dragArmedItem.Index);
+        _dragArmedItem = null;
+        if (sender is DependencyObject dragSource)
+        {
+            var data = new DataObject(FolderDragDataFormat, payload);
+            DragDrop.DoDragDrop(dragSource, data, DragDropEffects.Move);
+        }
+    }
+
+    private void FolderTrackRow_DragOver(object sender, DragEventArgs e)
+    {
+        if (sender is not Border { DataContext: FolderTrackItem item } border) return;
+        if (!e.Data.GetDataPresent(FolderDragDataFormat) ||
+            e.Data.GetData(FolderDragDataFormat) is not FolderDragPayload payload ||
+            payload.RootId != item.RootId ||
+            !string.Equals(payload.FolderPath, item.FolderPath, StringComparison.Ordinal))
+        {
+            e.Effects = DragDropEffects.None;
+            SetFolderDropIndicators(border, false, false);
+            return;
+        }
+
+        e.Effects = DragDropEffects.Move;
+        e.Handled = true;
+        bool insertBefore = e.GetPosition(border).Y < border.ActualHeight / 2.0;
+        SetFolderDropIndicators(border, insertBefore, !insertBefore);
+    }
+
+    private void FolderTrackRow_DragLeave(object sender, DragEventArgs e)
+    {
+        if (sender is Border border)
+        {
+            SetFolderDropIndicators(border, false, false);
+        }
+    }
+
+    private void FolderTrackRow_Drop(object sender, DragEventArgs e)
+    {
+        if (sender is not Border { DataContext: FolderTrackItem item } border) return;
+        SetFolderDropIndicators(border, false, false);
+        if (_ctx is null ||
+            !e.Data.GetDataPresent(FolderDragDataFormat) ||
+            e.Data.GetData(FolderDragDataFormat) is not FolderDragPayload payload ||
+            payload.RootId != item.RootId ||
+            !string.Equals(payload.FolderPath, item.FolderPath, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        bool insertBefore = e.GetPosition(border).Y < border.ActualHeight / 2.0;
+        int fromIndex = payload.SourceIndex;
+        int targetIndex = insertBefore
+            ? (fromIndex < item.Index ? item.Index - 1 : item.Index)
+            : (fromIndex < item.Index ? item.Index : item.Index + 1);
+        targetIndex = Math.Clamp(targetIndex, 0, Math.Max(0, item.TotalDirectTracks - 1));
+
+        e.Handled = true;
+        if (fromIndex != targetIndex)
+        {
+            _ctx.Services.Library.MoveFolderTrack(item.RootId, item.FolderPath, fromIndex, targetIndex, _ctx.Services.History);
+        }
+    }
+
+    private static void SetFolderDropIndicators(Border rowBorder, bool topVisible, bool bottomVisible)
+    {
+        if (rowBorder.Parent is Grid parentGrid)
+        {
+            foreach (var child in parentGrid.Children)
+            {
+                if (child is Border indicator)
+                {
+                    if (indicator.Name == "DropTopIndicator")
+                        indicator.Visibility = topVisible ? Visibility.Visible : Visibility.Collapsed;
+                    else if (indicator.Name == "DropBottomIndicator")
+                        indicator.Visibility = bottomVisible ? Visibility.Visible : Visibility.Collapsed;
+                }
+            }
+        }
     }
 
     private void BuildBreadcrumbs(LibraryRoot root)
@@ -1164,14 +1441,14 @@ public partial class FoldersView : UserControl
 
         string[] segments = string.IsNullOrEmpty(_currentPath) ? Array.Empty<string>() : _currentPath.Split('/');
         AddCrumb(L.Get("Folders_Title"), ResetToRoots, false);
-        AddCrumb(L.DisplayRootName(root), () => { _currentPath = string.Empty; _isSelectionMode = false; ClearTracksList(); PrioritizeCurrentCloudFolder(); Refresh(); Win10Animations.AnimateSlideX(ContentStack, -24); }, segments.Length == 0);
+        AddCrumb(L.DisplayRootName(root), () => { _currentPath = string.Empty; _isSelectionMode = false; ClearTracksList(); PrioritizeCurrentCloudFolder(); Refresh(); Win10Animations.AnimateSlideX(FolderItemsList.Visibility == Visibility.Visible ? (UIElement)FolderItemsList : RootsScroll, -24); }, segments.Length == 0);
 
         string accum = string.Empty;
         for (int i = 0; i < segments.Length; i++)
         {
             accum = i == 0 ? segments[i] : $"{accum}/{segments[i]}";
             string target = accum;
-            AddCrumb(segments[i], () => { _currentPath = target; _isSelectionMode = false; ClearTracksList(); PrioritizeCurrentCloudFolder(); Refresh(); Win10Animations.AnimateSlideX(ContentStack, -24); }, i == segments.Length - 1);
+            AddCrumb(segments[i], () => { _currentPath = target; _isSelectionMode = false; ClearTracksList(); PrioritizeCurrentCloudFolder(); Refresh(); Win10Animations.AnimateSlideX(FolderItemsList.Visibility == Visibility.Visible ? (UIElement)FolderItemsList : RootsScroll, -24); }, i == segments.Length - 1);
         }
     }
 
@@ -1295,7 +1572,7 @@ public partial class FoldersView : UserControl
                 int slash = _currentPath.LastIndexOf('/');
                 _currentPath = slash >= 0 ? _currentPath[..slash] : string.Empty;
                 Refresh();
-                Win10Animations.AnimateSlideX(ContentStack, -24);
+                Win10Animations.AnimateSlideX(FolderItemsList.Visibility == Visibility.Visible ? (UIElement)FolderItemsList : RootsScroll, -24);
             }
         }
 

@@ -316,7 +316,7 @@
                          Padding="16,8"
                          ScrollViewer.CanContentScroll="True"
                          VirtualizingPanel.IsVirtualizing="True"
-                         VirtualizingPanel.VirtualizationMode="Standard"
+                         VirtualizingPanel.VirtualizationMode="Recycling"
                          SelectionChanged="SongsList_SelectionChanged"
                          PreviewKeyDown="SongsList_PreviewKeyDown">
                     <ListBox.ItemTemplate>

@@ -1,10 +1,11 @@
 using System;
-using System.Collections.Concurrent;
 using System.IO;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using MusicoWindows.Cloud;
 using MusicoWindows.Core;
 
@@ -12,8 +13,9 @@ namespace MusicoWindows.Controls;
 
 public partial class ArtworkImage : UserControl
 {
-    private static readonly ConcurrentDictionary<string, BitmapImage> ImageCache = new(StringComparer.Ordinal);
-    private CancellationTokenSource? _remoteCts;
+    private static readonly BitmapLruCache ImageCache = new(capacity: 400);
+    private CancellationTokenSource? _loadCts;
+    private string? _displayedCacheKey;
 
     public static readonly DependencyProperty ArtworkKeyProperty =
         DependencyProperty.Register(nameof(ArtworkKey), typeof(string), typeof(ArtworkImage),
@@ -42,7 +44,7 @@ public partial class ArtworkImage : UserControl
     public ArtworkImage()
     {
         InitializeComponent();
-        Unloaded += (_, _) => CancelRemoteLoad();
+        Unloaded += (_, _) => CancelPendingLoads();
     }
 
     public string? ArtworkKey
@@ -112,10 +114,10 @@ public partial class ArtworkImage : UserControl
         Refresh();
     }
 
-    private void CancelRemoteLoad()
+    private void CancelPendingLoads()
     {
-        var cts = _remoteCts;
-        _remoteCts = null;
+        var cts = _loadCts;
+        _loadCts = null;
         if (cts is not null)
         {
             try { cts.Cancel(); } catch { /* ignore */ }
@@ -125,59 +127,50 @@ public partial class ArtworkImage : UserControl
 
     private void Refresh()
     {
-        CancelRemoteLoad();
+        CancelPendingLoads();
         int bucket = DecodeSize <= 96 ? 96 : DecodeSize <= 240 ? 240 : 600;
+        string? localKey = ArtworkKey;
+        var localCache = ArtworkCache;
 
-        if (!string.IsNullOrWhiteSpace(ArtworkKey) && ArtworkCache is not null)
+        if (!string.IsNullOrWhiteSpace(localKey) && localCache is not null)
         {
-            string cacheKey = $"{ArtworkKey}:{bucket}";
-            if (ImageCache.TryGetValue(cacheKey, out var cached))
+            string cacheKey = $"{localKey}:{bucket}";
+            if (ImageCache.TryGet(cacheKey, out var cached) && cached is not null)
             {
+                _displayedCacheKey = cacheKey;
                 ShowBitmap(cached);
                 return;
             }
 
-            string? path = ArtworkCache.GetImagePath(ArtworkKey);
-            if (!string.IsNullOrEmpty(path) && File.Exists(path))
+            if (!string.Equals(_displayedCacheKey, cacheKey, StringComparison.Ordinal))
             {
-                try
-                {
-                    var bitmap = new BitmapImage();
-                    bitmap.BeginInit();
-                    bitmap.UriSource = new Uri(path, UriKind.Absolute);
-                    bitmap.CacheOption = BitmapCacheOption.OnLoad;
-                    bitmap.DecodePixelWidth = bucket;
-                    bitmap.EndInit();
-                    bitmap.Freeze();
-
-                    if (ImageCache.Count > 500)
-                    {
-                        ImageCache.Clear();
-                    }
-                    ImageCache.TryAdd(cacheKey, bitmap);
-
-                    ShowBitmap(bitmap);
-                    return;
-                }
-                catch
-                {
-                    // Fall through to remote or placeholder.
-                }
+                ShowPlaceholder();
             }
+
+            var cts = new CancellationTokenSource();
+            _loadCts = cts;
+            _ = LoadLocalOrRemoteAsync(localCache, localKey, bucket, cacheKey, RemoteArtworkUrl, ThumbnailCache, cts.Token);
+            return;
         }
 
-        if (CloudThumbnailCache.IsAllowedHttpsUrl(RemoteArtworkUrl) && ThumbnailCache is { } thumbCache)
+        TryLoadRemote(RemoteArtworkUrl, ThumbnailCache, bucket);
+    }
+
+    private void TryLoadRemote(string? remoteUrlRaw, CloudThumbnailCache? thumbCache, int bucket)
+    {
+        if (CloudThumbnailCache.IsAllowedHttpsUrl(remoteUrlRaw) && thumbCache is not null)
         {
-            string remoteUrl = RemoteArtworkUrl!.Trim();
+            string remoteUrl = remoteUrlRaw!.Trim();
             if (thumbCache.TryGetBitmap(remoteUrl, bucket, out var cachedRemote) && cachedRemote is not null)
             {
+                _displayedCacheKey = $"remote:{remoteUrl}:{bucket}";
                 ShowBitmap(cachedRemote);
                 return;
             }
 
             ShowPlaceholder();
             var cts = new CancellationTokenSource();
-            _remoteCts = cts;
+            _loadCts = cts;
             _ = LoadRemoteThumbnailAsync(thumbCache, remoteUrl, bucket, cts.Token);
             return;
         }
@@ -185,7 +178,76 @@ public partial class ArtworkImage : UserControl
         ShowPlaceholder();
     }
 
-    private async System.Threading.Tasks.Task LoadRemoteThumbnailAsync(
+    private async Task LoadLocalOrRemoteAsync(
+        ArtworkCache cache,
+        string key,
+        int bucket,
+        string cacheKey,
+        string? remoteUrlRaw,
+        CloudThumbnailCache? thumbCache,
+        CancellationToken ct)
+    {
+        BitmapImage? decoded = null;
+        try
+        {
+            decoded = await Task.Run(() => DecodeLocalBitmap(cache, key, bucket, ct), ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch
+        {
+            decoded = null;
+        }
+
+        if (ct.IsCancellationRequested) return;
+
+        if (decoded is not null)
+        {
+            ImageCache.Set(cacheKey, decoded);
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (ct.IsCancellationRequested) return;
+                int currentBucket = DecodeSize <= 96 ? 96 : DecodeSize <= 240 ? 240 : 600;
+                if (!string.Equals(ArtworkKey, key, StringComparison.Ordinal) || currentBucket != bucket) return;
+                _displayedCacheKey = cacheKey;
+                ShowBitmap(decoded);
+            }, DispatcherPriority.Background);
+            return;
+        }
+
+        if (CloudThumbnailCache.IsAllowedHttpsUrl(remoteUrlRaw) && thumbCache is not null)
+        {
+            string remoteUrl = remoteUrlRaw!.Trim();
+            await LoadRemoteThumbnailAsync(thumbCache, remoteUrl, bucket, ct).ConfigureAwait(false);
+        }
+    }
+
+    private static BitmapImage? DecodeLocalBitmap(ArtworkCache cache, string key, int bucket, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested) return null;
+        string? path = cache.GetImagePath(key);
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+
+        try
+        {
+            var bitmap = new BitmapImage();
+            bitmap.BeginInit();
+            bitmap.UriSource = new Uri(path, UriKind.Absolute);
+            bitmap.CacheOption = BitmapCacheOption.OnLoad;
+            bitmap.DecodePixelWidth = bucket;
+            bitmap.EndInit();
+            bitmap.Freeze();
+            return bitmap;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async Task LoadRemoteThumbnailAsync(
         CloudThumbnailCache cache,
         string url,
         int bucket,
@@ -193,12 +255,16 @@ public partial class ArtworkImage : UserControl
     {
         try
         {
-            var bmp = await cache.GetBitmapAsync(url, bucket, ct);
+            var bmp = await cache.GetBitmapAsync(url, bucket, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested || bmp is null) return;
-            if (!string.Equals(RemoteArtworkUrl?.Trim(), url, StringComparison.Ordinal)) return;
-            if (!string.IsNullOrWhiteSpace(ArtworkKey) && ArtworkCache?.GetImagePath(ArtworkKey) is not null) return;
 
-            ShowBitmap(bmp);
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (ct.IsCancellationRequested) return;
+                if (!string.Equals(RemoteArtworkUrl?.Trim(), url, StringComparison.Ordinal)) return;
+                _displayedCacheKey = $"remote:{url}:{bucket}";
+                ShowBitmap(bmp);
+            }, DispatcherPriority.Background);
         }
         catch
         {
@@ -215,6 +281,7 @@ public partial class ArtworkImage : UserControl
 
     private void ShowPlaceholder()
     {
+        _displayedCacheKey = null;
         CoverImage.Source = null;
         CoverImage.Visibility = Visibility.Collapsed;
         PlaceholderGlyph.Visibility = Visibility.Visible;

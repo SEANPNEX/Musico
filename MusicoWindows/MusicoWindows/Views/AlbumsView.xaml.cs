@@ -8,18 +8,47 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using MusicoWindows.Controls;
+using MusicoWindows.Core;
 using MusicoWindows.Localization;
 using MusicoWindows.Models;
 using MusicoWindows.Stores;
 
 namespace MusicoWindows.Views;
 
+public sealed class AlbumCardItem : INotifyPropertyChanged
+{
+    private bool _isSelected;
+
+    public int Index { get; init; }
+    public required AlbumInfo Album { get; init; }
+    public string DisplayTitle { get; init; } = string.Empty;
+    public string DisplayArtist { get; init; } = string.Empty;
+    public ArtworkCache? ArtworkCache { get; init; }
+    public string? ArtworkKey => Album.ArtworkKey;
+
+    public bool IsSelected
+    {
+        get => _isSelected;
+        set
+        {
+            if (_isSelected == value) return;
+            _isSelected = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsSelected)));
+        }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+}
+
 public partial class AlbumsView : UserControl
 {
     private ViewContext? _ctx;
     private bool _isSelectionMode;
-    private bool _suppressSelectionChanged;
     private bool _refreshQueued;
+    private int _lastColumnsPerRow = -1;
+    private int _lastClickedAlbumIndex = -1;
+    private List<AlbumCardItem> _allCardItems = new();
+    private readonly HashSet<string> _selectedAlbumIds = new(StringComparer.Ordinal);
 
     public AlbumsView()
     {
@@ -40,6 +69,7 @@ public partial class AlbumsView : UserControl
 
     private void Detach()
     {
+        _refreshQueued = false;
         LocalizationManager.LanguageChanged -= OnLanguageChanged;
         if (_ctx is null) return;
         _ctx.Services.Library.PropertyChanged -= OnLibraryChanged;
@@ -64,69 +94,154 @@ public partial class AlbumsView : UserControl
     public void Refresh()
     {
         if (_ctx is null) return;
-        var albums = _ctx.Services.Library.Albums;
+        var lib = _ctx.Services.Library;
+        var albums = lib.Albums;
         CountText.Text = L.AlbumsCount(albums.Count);
         SelectAlbumsButton.Visibility = albums.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
-        var prevSelectedIds = AlbumsList.SelectedItems
-            .OfType<Border>()
-            .Select(b => (b.Tag as AlbumInfo)?.Id)
-            .Where(id => !string.IsNullOrEmpty(id))
-            .ToHashSet(StringComparer.Ordinal);
-
-        _suppressSelectionChanged = true;
-        try
+        if (albums.Count == 0)
         {
-            AlbumsList.UnselectAll();
-            AlbumsList.Items.Clear();
-
-            if (albums.Count == 0)
-            {
-                _isSelectionMode = false;
-                GridScroll.Visibility = Visibility.Collapsed;
-                EmptyState.Visibility = Visibility.Visible;
-                UpdateSelectionBar();
-                return;
-            }
-
-            GridScroll.Visibility = Visibility.Visible;
-            EmptyState.Visibility = Visibility.Collapsed;
-
-            foreach (var album in albums)
-            {
-                var card = CreateAlbumCard(
-                    _ctx,
-                    album,
-                    isSelected: b => AlbumsList.SelectedItems.Contains(b),
-                    isSelectionMode: () => _isSelectionMode,
-                    onSelectionToggle: b => MultiSelectUiHelper.ToggleListBoxItemSelection(AlbumsList, b),
-                    multiSelectMenuFactory: b => BuildMultiSelectContextMenu(b));
-                AlbumsList.Items.Add(card);
-                if (prevSelectedIds.Contains(album.Id))
-                {
-                    AlbumsList.SelectedItems.Add(card);
-                }
-            }
-        }
-        finally
-        {
-            _suppressSelectionChanged = false;
+            _isSelectionMode = false;
+            _selectedAlbumIds.Clear();
+            _allCardItems = new List<AlbumCardItem>();
+            _lastClickedAlbumIndex = -1;
+            AlbumRowsList.ItemsSource = null;
+            AlbumRowsList.Visibility = Visibility.Collapsed;
+            EmptyState.Visibility = Visibility.Visible;
+            UpdateSelectionBar();
+            return;
         }
 
-        SyncAlbumCards();
+        AlbumRowsList.Visibility = Visibility.Visible;
+        EmptyState.Visibility = Visibility.Collapsed;
+
+        var validIds = new HashSet<string>(albums.Count, StringComparer.Ordinal);
+        var items = new List<AlbumCardItem>(albums.Count);
+        for (int i = 0; i < albums.Count; i++)
+        {
+            var album = albums[i];
+            validIds.Add(album.Id);
+            items.Add(new AlbumCardItem
+            {
+                Index = i,
+                Album = album,
+                DisplayTitle = L.DisplayAlbum(album.Title),
+                DisplayArtist = L.DisplayArtist(album.Artist),
+                ArtworkCache = lib.Artwork,
+                IsSelected = _selectedAlbumIds.Contains(album.Id)
+            });
+        }
+        _selectedAlbumIds.IntersectWith(validIds);
+        _allCardItems = items;
+        if (_lastClickedAlbumIndex >= items.Count)
+        {
+            _lastClickedAlbumIndex = -1;
+        }
+
+        RebuildRows(force: true);
         UpdateSelectionBar();
     }
 
-    public static Border CreateAlbumCard(ViewContext ctx, AlbumInfo album) =>
-        CreateAlbumCard(ctx, album, null, null, null, null);
+    private void RebuildRows(bool force)
+    {
+        double width = AlbumRowsList.ActualWidth > 0 ? AlbumRowsList.ActualWidth - 56 : 760;
+        int cols = AlbumGridHelper.ComputeColumns(width);
+        if (!force && cols == _lastColumnsPerRow)
+        {
+            return;
+        }
+        _lastColumnsPerRow = cols;
+        AlbumRowsList.ItemsSource = AlbumGridHelper.BuildRows(_allCardItems, cols);
+    }
 
-    private static Border CreateAlbumCard(
-        ViewContext ctx,
-        AlbumInfo album,
-        Func<Border, bool>? isSelected,
-        Func<bool>? isSelectionMode,
-        Action<Border>? onSelectionToggle,
-        Func<Border, ContextMenu?>? multiSelectMenuFactory)
+    private void AlbumRowsList_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_allCardItems.Count > 0 && Math.Abs(e.NewSize.Width - e.PreviousSize.Width) > 0.5)
+        {
+            RebuildRows(force: false);
+        }
+    }
+
+    private void AlbumCard_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_ctx is null || sender is not Border { DataContext: AlbumCardItem item }) return;
+
+        bool ctrlHeld = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
+        bool shiftHeld = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
+
+        if (shiftHeld && _lastClickedAlbumIndex >= 0 && _lastClickedAlbumIndex < _allCardItems.Count)
+        {
+            int start = Math.Min(_lastClickedAlbumIndex, item.Index);
+            int end = Math.Max(_lastClickedAlbumIndex, item.Index);
+            if (!ctrlHeld)
+            {
+                ClearSelectionItems();
+            }
+            for (int i = start; i <= end; i++)
+            {
+                SelectCardItem(_allCardItems[i], true);
+            }
+            UpdateSelectionBar();
+            e.Handled = true;
+            return;
+        }
+
+        if (ctrlHeld || _isSelectionMode)
+        {
+            bool nextState = !item.IsSelected;
+            SelectCardItem(item, nextState);
+            _lastClickedAlbumIndex = item.Index;
+            UpdateSelectionBar();
+            e.Handled = true;
+            return;
+        }
+
+        _lastClickedAlbumIndex = item.Index;
+        _ctx.OpenAlbum(item.Album);
+    }
+
+    private void AlbumCard_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_ctx is null || sender is not Border { DataContext: AlbumCardItem item } border) return;
+
+        IReadOnlyList<string> trackIds = _selectedAlbumIds.Count > 1 && _selectedAlbumIds.Contains(item.Album.Id)
+            ? GetSelectedTrackIds()
+            : item.Album.TrackIds;
+
+        var menu = TrackMenuHelper.BuildTrackMenu(
+            _ctx.Services,
+            trackIds,
+            null,
+            _ctx.OpenTextPrompt,
+            openBatchTagEdit: _ctx.OpenBatchTagEdit);
+        menu.PlacementTarget = border;
+        menu.IsOpen = true;
+        e.Handled = true;
+    }
+
+    private void SelectCardItem(AlbumCardItem item, bool selected)
+    {
+        item.IsSelected = selected;
+        if (selected)
+        {
+            _selectedAlbumIds.Add(item.Album.Id);
+        }
+        else
+        {
+            _selectedAlbumIds.Remove(item.Album.Id);
+        }
+    }
+
+    private void ClearSelectionItems()
+    {
+        _selectedAlbumIds.Clear();
+        foreach (var card in _allCardItems)
+        {
+            card.IsSelected = false;
+        }
+    }
+
+    public static Border CreateAlbumCard(ViewContext ctx, AlbumInfo album)
     {
         var card = new Border
         {
@@ -178,97 +293,41 @@ public partial class AlbumsView : UserControl
 
         card.MouseEnter += (_, _) =>
         {
-            if (isSelected?.Invoke(card) == true) return;
             card.SetResourceReference(Border.BackgroundProperty, "CardHoverBrush");
             card.SetResourceReference(Border.BorderBrushProperty, "RevealBorderBrush");
         };
         card.MouseLeave += (_, _) =>
         {
-            ApplyAlbumCardVisual(card, isSelected?.Invoke(card) == true);
-        };
-        card.MouseLeftButtonDown += (_, e) =>
-        {
-            if (isSelectionMode?.Invoke() == true && !MultiSelectUiHelper.IsSelectionModifierHeld())
-            {
-                e.Handled = true;
-            }
-        };
-        card.MouseLeftButtonUp += (_, e) =>
-        {
-            if (MultiSelectUiHelper.IsSelectionModifierHeld()) return;
-            if (isSelectionMode?.Invoke() == true)
-            {
-                onSelectionToggle?.Invoke(card);
-                e.Handled = true;
-                return;
-            }
-            ctx.OpenAlbum(album);
-        };
-
-        card.ContextMenu = TrackMenuHelper.BuildTrackMenu(
-            ctx.Services,
-            album.TrackIds,
-            null,
-            ctx.OpenTextPrompt,
-            openBatchTagEdit: ctx.OpenBatchTagEdit);
-
-        if (multiSelectMenuFactory is not null)
-        {
-            card.ContextMenuOpening += (_, e) =>
-            {
-                if (multiSelectMenuFactory(card) is { } multiMenu)
-                {
-                    e.Handled = true;
-                    multiMenu.PlacementTarget = card;
-                    multiMenu.IsOpen = true;
-                }
-            };
-        }
-
-        return card;
-    }
-
-    private static void ApplyAlbumCardVisual(Border card, bool selected)
-    {
-        if (selected)
-        {
-            card.SetResourceReference(Border.BackgroundProperty, "AccentSubtleBrush");
-            card.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
-        }
-        else
-        {
             card.SetResourceReference(Border.BackgroundProperty, "CardBackgroundBrush");
             card.SetResourceReference(Border.BorderBrushProperty, "ControlBorderBrush");
-        }
-    }
+        };
+        card.MouseLeftButtonUp += (_, _) => ctx.OpenAlbum(album);
 
-    private ContextMenu? BuildMultiSelectContextMenu(Border targetCard)
-    {
-        if (_ctx is null) return null;
-        if (AlbumsList.SelectedItems.Count <= 1 || !AlbumsList.SelectedItems.Contains(targetCard))
+        card.ContextMenu = new ContextMenu();
+        card.ContextMenuOpening += (_, e) =>
         {
-            return null;
-        }
+            var menu = TrackMenuHelper.BuildTrackMenu(
+                ctx.Services,
+                album.TrackIds,
+                null,
+                ctx.OpenTextPrompt,
+                openBatchTagEdit: ctx.OpenBatchTagEdit);
+            e.Handled = true;
+            menu.PlacementTarget = card;
+            menu.IsOpen = true;
+        };
 
-        var trackIds = GetSelectedTrackIds();
-        if (trackIds.Count == 0) return null;
-
-        return TrackMenuHelper.BuildTrackMenu(
-            _ctx.Services,
-            trackIds,
-            null,
-            _ctx.OpenTextPrompt,
-            openBatchTagEdit: _ctx.OpenBatchTagEdit);
+        return card;
     }
 
     private List<string> GetSelectedTrackIds()
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var ids = new List<string>();
-        foreach (var card in AlbumsList.SelectedItems.OfType<Border>())
+        foreach (var card in _allCardItems)
         {
-            if (card.Tag is not AlbumInfo album) continue;
-            foreach (var id in album.TrackIds)
+            if (!_selectedAlbumIds.Contains(card.Album.Id)) continue;
+            foreach (var id in card.Album.TrackIds)
             {
                 if (seen.Add(id)) ids.Add(id);
             }
@@ -284,36 +343,29 @@ public partial class AlbumsView : UserControl
             .ToList();
     }
 
-    private void SyncAlbumCards()
-    {
-        var selectedSet = new HashSet<object>(AlbumsList.SelectedItems.Cast<object>());
-        foreach (var card in AlbumsList.Items.OfType<Border>())
-        {
-            ApplyAlbumCardVisual(card, selectedSet.Contains(card));
-        }
-    }
-
     private void UpdateSelectionBar()
     {
-        int selectedAlbums = AlbumsList.SelectedItems.Count;
-        bool showBar = AlbumsList.Items.Count > 0 && (_isSelectionMode || selectedAlbums > 0);
+        int selectedAlbums = _selectedAlbumIds.Count;
+        bool showBar = _allCardItems.Count > 0 && (_isSelectionMode || selectedAlbums > 0);
         SelectionBar.Visibility = showBar ? Visibility.Visible : Visibility.Collapsed;
         SelectionCountText.Text = L.Format("Select_SelectedCount", selectedAlbums);
-        BatchEditTagsButton.IsEnabled = GetSelectedEditableTracks().Count > 0;
-        SelectAllButton.IsEnabled = AlbumsList.Items.Count > 0;
+        BatchEditTagsButton.IsEnabled = selectedAlbums > 0 && GetSelectedEditableTracks().Count > 0;
+        SelectAllButton.IsEnabled = _allCardItems.Count > 0;
         SelectAlbumsButton.Style = (Style)FindResource(_isSelectionMode ? "Win10PrimaryButtonStyle" : "Win10ButtonStyle");
     }
 
-    private void AlbumsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void AlbumRowsList_PreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (_suppressSelectionChanged) return;
-        SyncAlbumCards();
-        UpdateSelectionBar();
-    }
-
-    private void AlbumsList_PreviewKeyDown(object sender, KeyEventArgs e)
-    {
-        MultiSelectUiHelper.HandleListKeyboardShortcuts(AlbumsList, e, () => CancelSelection_Click(sender, e));
+        if (e.Key == Key.A && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
+        {
+            SelectAll_Click(sender, e);
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Escape && (_isSelectionMode || _selectedAlbumIds.Count > 0))
+        {
+            CancelSelection_Click(sender, e);
+            e.Handled = true;
+        }
     }
 
     private void SelectAlbums_Click(object sender, RoutedEventArgs e)
@@ -331,10 +383,12 @@ public partial class AlbumsView : UserControl
 
     private void SelectAll_Click(object sender, RoutedEventArgs e)
     {
-        if (AlbumsList.Items.Count == 0) return;
+        if (_allCardItems.Count == 0) return;
         _isSelectionMode = true;
-        AlbumsList.SelectAll();
-        SyncAlbumCards();
+        foreach (var card in _allCardItems)
+        {
+            SelectCardItem(card, true);
+        }
         UpdateSelectionBar();
     }
 
@@ -349,16 +403,7 @@ public partial class AlbumsView : UserControl
     private void CancelSelection_Click(object sender, RoutedEventArgs e)
     {
         _isSelectionMode = false;
-        _suppressSelectionChanged = true;
-        try
-        {
-            AlbumsList.UnselectAll();
-        }
-        finally
-        {
-            _suppressSelectionChanged = false;
-        }
-        SyncAlbumCards();
+        ClearSelectionItems();
         UpdateSelectionBar();
     }
 }

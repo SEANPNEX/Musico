@@ -49,7 +49,7 @@ public sealed class CloudMetadataProbeSettingsStore
 /// </summary>
 public sealed class CloudMetadataProber : IDisposable
 {
-    public const int MaxWorkers = 3;
+    public const int MaxWorkers = 2;
 
     private readonly CloudProviderRegistry _providerRegistry;
     private readonly ExtensionStore? _extensions;

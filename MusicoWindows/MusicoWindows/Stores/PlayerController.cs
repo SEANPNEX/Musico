@@ -403,6 +403,7 @@ public sealed class PlayerController : ObservableStore, IDisposable
                         _qualityOverrideId = null;
                     }
                     var root = Library.GetRoot(track.RootId);
+                    Library.ProbeCloudTrackOnDemand(track);
                     cloudProvider = CloudStreamResolver.GetProvider(_providerRegistry, track, root);
                     string? qualityOverride = GetTrackQualityOverride(track.Id);
                     requestedQuality = CloudStreamResolver.ResolveRequestedQuality(
@@ -693,6 +694,7 @@ public sealed class PlayerController : ObservableStore, IDisposable
 
         var nextTrack = Library.GetTrack(q.TrackIds[nextIdx]);
         if (nextTrack is null || !nextTrack.IsCloud) return;
+        Library.ProbeCloudTrackOnDemand(nextTrack);
 
         _prefetchCts?.Cancel();
         _prefetchCts?.Dispose();

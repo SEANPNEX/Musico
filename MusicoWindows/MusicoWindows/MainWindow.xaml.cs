@@ -8,6 +8,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
@@ -31,11 +32,18 @@ public partial class MainWindow : Window
     private readonly bool _isSmokeTest;
     private readonly List<RadioButton> _dynamicPlaylistButtons = new();
 
+    private const int WM_ENTERSIZEMOVE = 0x0231;
+    private const int WM_EXITSIZEMOVE = 0x0232;
+
     private MiniPlayerWindow? _miniPlayer;
+    private HwndSource? _hwndSource;
     private bool _navExpanded = true;
     private bool _userNavExpanded = true;
     private bool? _narrowNavOverride;
     private SidePanelKind? _sidePanel;
+    private SidePanelKind? _lastLayoutSidePanel;
+    private bool? _lastLayoutOverlaySidePanel;
+    private double _lastLayoutSidePanelWidth = -1;
     private string _activeRoute = "queues";
     private Guid? _activePlaylistId;
     private string? _cachedBgImagePath;
@@ -111,13 +119,24 @@ public partial class MainWindow : Window
 
         ThemeManager.AppearanceChanged += OnAppearanceChanged;
         LocalizationManager.LanguageChanged += OnLanguageChanged;
-        SourceInitialized += (_, _) => ThemeManager.ApplyBackdrop(this);
+        SourceInitialized += (_, _) =>
+        {
+            ThemeManager.ApplyBackdrop(this);
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero)
+            {
+                _hwndSource = HwndSource.FromHwnd(hwnd);
+                _hwndSource?.AddHook(WndProc);
+            }
+        };
         Loaded += OnMainWindowLoaded;
         SizeChanged += (_, _) => ApplyResponsiveShellLayout(ActualWidth, animate: false);
         StateChanged += (_, _) => UpdateMaximizedState();
         Closing += OnMainWindowClosing;
         Closed += (_, _) =>
         {
+            _hwndSource?.RemoveHook(WndProc);
+            _hwndSource = null;
             _miniPlayer?.Close();
             _miniPlayer = null;
             ThemeManager.AppearanceChanged -= OnAppearanceChanged;
@@ -128,11 +147,35 @@ public partial class MainWindow : Window
             _services.Downloads.Changed -= OnDownloadsChanged;
         };
 
+        NavFavourites.ContextMenu = new ContextMenu();
+        NavFavourites.ContextMenuOpening += OnNavFavouritesContextMenuOpening;
         RefreshBackgroundImageLayer();
         ApplySidebarTextOverrides();
         RebuildDynamicPlaylists();
         RefreshDownloadsFooter();
         RestoreWindowAndShellState();
+    }
+
+    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WM_ENTERSIZEMOVE)
+        {
+            ThemeManager.SetBackdropDragging(this, true);
+        }
+        else if (msg == WM_EXITSIZEMOVE)
+        {
+            ThemeManager.SetBackdropDragging(this, false);
+        }
+        return IntPtr.Zero;
+    }
+
+    private void OnNavFavouritesContextMenuOpening(object sender, ContextMenuEventArgs e)
+    {
+        var favIds = _services.Library.GetFavouriteTracks(_services.History).Select(t => t.Id).ToList();
+        var menu = BuildSidebarPlaylistMenu(L.Get("Nav_Favourites"), favIds);
+        e.Handled = true;
+        menu.PlacementTarget = NavFavourites;
+        menu.IsOpen = true;
     }
 
     private void OnAppearanceChanged(AppearanceSettings _)
@@ -233,13 +276,15 @@ public partial class MainWindow : Window
             }
 
             WindowBackgroundImage.Opacity = settings.BackgroundImageOpacity;
-            WindowBackgroundImage.Effect = settings.BackgroundImageBlur > 0.05
+            bool hasBlur = settings.BackgroundImageBlur > 0.05;
+            WindowBackgroundImage.Effect = hasBlur
                 ? new BlurEffect
                 {
                     Radius = settings.BackgroundImageBlur,
                     KernelType = KernelType.Gaussian
                 }
                 : null;
+            WindowBackgroundImage.CacheMode = hasBlur ? new BitmapCache() : null;
             WindowBackgroundImage.Visibility = Visibility.Visible;
 
             ThemePalette? palette = ThemeManager.CurrentPalette;
@@ -273,7 +318,7 @@ public partial class MainWindow : Window
 
     private void OnLibraryChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(LibraryStore.Playlists) or nameof(LibraryStore.Favourites) or nameof(LibraryStore.Tracks))
+        if (e.PropertyName is nameof(LibraryStore.Playlists) or nameof(LibraryStore.Favourites))
         {
             if (e.PropertyName == nameof(LibraryStore.Playlists) &&
                 _activeRoute == "user-playlist" &&
@@ -411,15 +456,13 @@ public partial class MainWindow : Window
 
     private void RebuildDynamicPlaylists()
     {
-        var favIds = _services.Library.GetFavouriteTracks(_services.History).Select(t => t.Id).ToList();
-        NavFavourites.ContextMenu = BuildSidebarPlaylistMenu(L.Get("Nav_Favourites"), favIds);
-
         DynamicPlaylistsStack.Children.Clear();
         _dynamicPlaylistButtons.Clear();
 
         foreach (var pl in _services.Library.Playlists)
         {
             Guid pid = pl.Id;
+            string playlistName = pl.Name;
             var rb = new RadioButton
             {
                 Style = (Style)FindResource("Win10NavItemStyle"),
@@ -439,7 +482,7 @@ public partial class MainWindow : Window
             });
             var label = new TextBlock
             {
-                Text = pl.Name,
+                Text = playlistName,
                 Margin = new Thickness(12, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
@@ -455,27 +498,34 @@ public partial class MainWindow : Window
                 ShowPlaylistDetail(PlaylistRef.User(pid), showBack: false);
             };
 
-            var plTrackIds = _services.Library.GetPlaylistTracks(pid, _services.History).Select(t => t.Id).ToList();
-            rb.ContextMenu = BuildSidebarPlaylistMenu(
-                pl.Name,
-                plTrackIds,
-                menu =>
-                {
-                    menu.Items.Add(new Separator());
-                    menu.Items.Add(TrackMenuHelper.CreateItem(L.Get("Common_RenameEllipsis"), "\uE70F", () =>
+            rb.ContextMenu = new ContextMenu();
+            rb.ContextMenuOpening += (_, e) =>
+            {
+                var plTrackIds = _services.Library.GetPlaylistTracks(pid, _services.History).Select(t => t.Id).ToList();
+                var menu = BuildSidebarPlaylistMenu(
+                    playlistName,
+                    plTrackIds,
+                    m =>
                     {
-                        ShowTextPrompt(L.Get("Playlists_RenameTitle"), L.Get("Playlists_RenameMessage"), pl.Name, L.Get("Common_Rename"),
-                            name => _services.Library.RenamePlaylist(pid, name));
-                    }));
-                    menu.Items.Add(TrackMenuHelper.CreateItem(L.Get("Common_Delete"), "\uE74D", () =>
-                    {
-                        ShowConfirmDialog(L.Format("Playlists_DeleteConfirmTitle", pl.Name),
-                            L.Get("Playlists_DeleteConfirmMessage"),
-                            L.Get("Common_Delete"),
-                            () => _services.Library.DeletePlaylist(pid),
-                            true);
-                    }));
-                });
+                        m.Items.Add(new Separator());
+                        m.Items.Add(TrackMenuHelper.CreateItem(L.Get("Common_RenameEllipsis"), "\uE70F", () =>
+                        {
+                            ShowTextPrompt(L.Get("Playlists_RenameTitle"), L.Get("Playlists_RenameMessage"), playlistName, L.Get("Common_Rename"),
+                                name => _services.Library.RenamePlaylist(pid, name));
+                        }));
+                        m.Items.Add(TrackMenuHelper.CreateItem(L.Get("Common_Delete"), "\uE74D", () =>
+                        {
+                            ShowConfirmDialog(L.Format("Playlists_DeleteConfirmTitle", playlistName),
+                                L.Get("Playlists_DeleteConfirmMessage"),
+                                L.Get("Common_Delete"),
+                                () => _services.Library.DeletePlaylist(pid),
+                                true);
+                        }));
+                    });
+                e.Handled = true;
+                menu.PlacementTarget = rb;
+                menu.IsOpen = true;
+            };
 
             DynamicPlaylistsStack.Children.Add(rb);
             _dynamicPlaylistButtons.Add(rb);
@@ -807,6 +857,16 @@ public partial class MainWindow : Window
 
         if (_sidePanel is not null)
         {
+            if (_lastLayoutSidePanel == _sidePanel &&
+                _lastLayoutOverlaySidePanel == shellState.OverlaySidePanel &&
+                Math.Abs(_lastLayoutSidePanelWidth - shellState.SidePanelWidth) < 0.5)
+            {
+                return;
+            }
+            _lastLayoutSidePanel = _sidePanel;
+            _lastLayoutOverlaySidePanel = shellState.OverlaySidePanel;
+            _lastLayoutSidePanelWidth = shellState.SidePanelWidth;
+
             if (shellState.OverlaySidePanel)
             {
                 SidePanelColumn.BeginAnimation(ColumnDefinition.WidthProperty, null);
@@ -825,6 +885,12 @@ public partial class MainWindow : Window
                 SidePanelColumn.BeginAnimation(ColumnDefinition.WidthProperty, null);
                 SidePanelColumn.Width = new GridLength(shellState.SidePanelWidth);
             }
+        }
+        else
+        {
+            _lastLayoutSidePanel = null;
+            _lastLayoutOverlaySidePanel = null;
+            _lastLayoutSidePanelWidth = -1;
         }
     }
 

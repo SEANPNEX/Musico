@@ -255,21 +255,42 @@ public static class ThemeManager
 
     public static void ApplyBackdrop(Window window)
     {
+        var args = ResolveBackdropArgs();
+        AcrylicBackdrop.Apply(
+            window,
+            args.IsDark,
+            args.TintColor,
+            args.BackgroundOpacity,
+            args.HasCustomBg,
+            args.HasBgImage,
+            args.EffectiveSidebarOpacity,
+            args.HasCustomSidebarBg);
+    }
+
+    public static void SetBackdropDragging(Window window, bool dragging)
+    {
+        var args = ResolveBackdropArgs();
+        AcrylicBackdrop.SetDragPerformanceMode(
+            window,
+            dragging,
+            args.IsDark,
+            args.TintColor,
+            args.BackgroundOpacity,
+            args.HasCustomBg,
+            args.HasBgImage,
+            args.EffectiveSidebarOpacity,
+            args.HasCustomSidebarBg);
+    }
+
+    private static (bool IsDark, Color TintColor, double BackgroundOpacity, bool HasCustomBg, bool HasBgImage, double EffectiveSidebarOpacity, bool HasCustomSidebarBg) ResolveBackdropArgs()
+    {
         ThemePalette palette = CurrentPalette ?? ColorMath.BuildPalette(CurrentSettings, ReadWindowsAppsUseLightTheme(), false);
         Color tintColor = Color.FromRgb(palette.AcrylicTintBase.R, palette.AcrylicTintBase.G, palette.AcrylicTintBase.B);
         bool hasCustomBg = AppearancePresets.ResolveBackgroundColor(CurrentSettings) is not null;
         bool hasCustomSidebarBg = AppearancePresets.ResolveSidebarBackgroundColor(CurrentSettings) is not null;
         bool hasBgImage = !string.IsNullOrEmpty(ResolveBackgroundImagePath());
         double effectiveSidebarOpacity = CurrentSettings.ResolveEffectiveSidebarOpacity();
-        AcrylicBackdrop.Apply(
-            window,
-            palette.IsDark,
-            tintColor,
-            CurrentSettings.BackgroundOpacity,
-            hasCustomBg,
-            hasBgImage,
-            effectiveSidebarOpacity,
-            hasCustomSidebarBg);
+        return (palette.IsDark, tintColor, CurrentSettings.BackgroundOpacity, hasCustomBg, hasBgImage, effectiveSidebarOpacity, hasCustomSidebarBg);
     }
 
     public static bool ReadWindowsAppsUseLightTheme()

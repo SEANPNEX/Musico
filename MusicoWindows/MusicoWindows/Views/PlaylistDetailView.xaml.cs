@@ -5,6 +5,9 @@ using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Threading;
+using MusicoWindows.Cloud;
 using MusicoWindows.Controls;
 using MusicoWindows.Converters;
 using MusicoWindows.Core;
@@ -14,14 +17,71 @@ using MusicoWindows.Stores;
 
 namespace MusicoWindows.Views;
 
+public sealed class PlaylistTrackRowItem : INotifyPropertyChanged
+{
+    private Visibility _selectionCheckVisibility = Visibility.Collapsed;
+
+    public int Index { get; init; }
+    public int TotalCount { get; init; }
+    public bool IsUserPlaylist { get; init; }
+    public Guid UserPlaylistId { get; init; }
+    public string QueueTitle { get; init; } = string.Empty;
+    public required IReadOnlyList<string> AllTrackIds { get; init; }
+    public required Track Track { get; init; }
+    public string Title { get; init; } = string.Empty;
+    public string Subtitle { get; init; } = string.Empty;
+    public string DurationText { get; init; } = string.Empty;
+    public ArtworkCache? ArtworkCache { get; init; }
+    public string? ArtworkKey { get; init; }
+    public CloudThumbnailCache? ThumbnailCache { get; init; }
+    public string? RemoteArtworkUrl { get; init; }
+    public bool IsCurrent { get; init; }
+    public bool IsPlaying { get; init; }
+    public bool IsAvailable { get; init; } = true;
+    public double RowOpacity => IsAvailable ? 1.0 : 0.42;
+    public Visibility ActiveVisibility => IsCurrent ? Visibility.Visible : Visibility.Collapsed;
+    public string StateGlyph => IsPlaying ? "\uE768" : "\uE769";
+    public Visibility StateVisibility => IsCurrent ? Visibility.Visible : Visibility.Collapsed;
+    public Brush RowBackground { get; init; } = Brushes.Transparent;
+    public Brush TitleBrush { get; init; } = Brushes.White;
+    public FontWeight TitleFontWeight => IsCurrent ? FontWeights.SemiBold : FontWeights.Normal;
+    public Visibility UserActionsVisibility => IsUserPlaylist ? Visibility.Visible : Visibility.Collapsed;
+    public bool CanMoveUp => Index > 0;
+    public bool CanMoveDown => Index < TotalCount - 1;
+    public string MoveUpTooltip { get; init; } = string.Empty;
+    public string MoveDownTooltip { get; init; } = string.Empty;
+    public string RemoveTooltip { get; init; } = string.Empty;
+
+    public Visibility SelectionCheckVisibility
+    {
+        get => _selectionCheckVisibility;
+        set
+        {
+            if (_selectionCheckVisibility == value) return;
+            _selectionCheckVisibility = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(SelectionCheckVisibility)));
+        }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+}
+
 public partial class PlaylistDetailView : UserControl
 {
+    private const string PlaylistDragDataFormat = "MusicoWindows.PlaylistTrackReorder";
+    private sealed record PlaylistDragPayload(string ScopeKey, int SourceIndex);
+
     private ViewContext? _ctx;
     private PlaylistRef _ref = PlaylistRef.Favourites;
     private IReadOnlyList<Track> _tracks = Array.Empty<Track>();
+    private List<PlaylistTrackRowItem> _rowItems = new();
     private bool _suppressSortSelection;
     private bool _isSelectionMode;
     private bool _suppressSelectionChanged;
+    private bool _refreshQueued;
+    private bool _pendingSyncNamedQueue;
+    private Point _dragStartPoint;
+    private PlaylistTrackRowItem? _dragArmedItem;
 
     public event Action? BackRequested;
 
@@ -70,6 +130,8 @@ public partial class PlaylistDetailView : UserControl
 
     private void Detach()
     {
+        _refreshQueued = false;
+        _pendingSyncNamedQueue = false;
         LocalizationManager.LanguageChanged -= OnLanguageChanged;
         if (_ctx is null) return;
         _ctx.Services.Library.PropertyChanged -= OnLibraryChanged;
@@ -86,14 +148,33 @@ public partial class PlaylistDetailView : UserControl
     {
         if (e.PropertyName is nameof(LibraryStore.Playlists) or nameof(LibraryStore.Favourites) or nameof(LibraryStore.Tracks))
         {
-            Refresh(syncNamedQueue: e.PropertyName is nameof(LibraryStore.Playlists) or nameof(LibraryStore.Favourites));
+            if (e.PropertyName is nameof(LibraryStore.Playlists) or nameof(LibraryStore.Favourites))
+            {
+                _pendingSyncNamedQueue = true;
+            }
+            ScheduleCoalescedRefresh();
         }
     }
 
     private void OnPlayerChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName is nameof(PlayerController.CurrentTrack) or nameof(PlayerController.IsPlaying))
-            Refresh(syncNamedQueue: false);
+        {
+            ScheduleCoalescedRefresh();
+        }
+    }
+
+    private void ScheduleCoalescedRefresh()
+    {
+        if (_refreshQueued) return;
+        _refreshQueued = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            _refreshQueued = false;
+            bool sync = _pendingSyncNamedQueue;
+            _pendingSyncNamedQueue = false;
+            Refresh(syncNamedQueue: sync);
+        }));
     }
 
     public void Refresh() => Refresh(syncNamedQueue: false);
@@ -148,101 +229,98 @@ public partial class PlaylistDetailView : UserControl
         ShuffleAllButton.IsEnabled = _tracks.Count > 0;
         SelectTracksButton.Visibility = _tracks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
-        var previouslySelectedIds = GetSelectedTrackIds();
-        var prevSelectedSet = new HashSet<string>(previouslySelectedIds, StringComparer.Ordinal);
+        var prevSelectedSet = new HashSet<string>(GetSelectedTrackIds(), StringComparer.Ordinal);
 
+        if (_tracks.Count == 0)
+        {
+            _isSelectionMode = false;
+            ClearTracksList();
+            TracksList.Visibility = Visibility.Collapsed;
+            EmptyState.Visibility = Visibility.Visible;
+            UpdateSelectionBar();
+            return;
+        }
+
+        TracksList.Visibility = Visibility.Visible;
+        EmptyState.Visibility = Visibility.Collapsed;
+
+        var ids = _tracks.Select(t => t.Id).ToList();
+        if (syncNamedQueue && ids.Count > 0)
+        {
+            _ctx.Services.Player.SyncNamedQueue(TitleText.Text, ids);
+        }
+
+        bool isUser = _ref.Kind == PlaylistKind.User && _ref.Id.HasValue;
+        Guid userPlaylistId = _ref.Id ?? Guid.Empty;
+        string queueTitle = TitleText.Text;
+        var currentTrackId = _ctx.Services.Player.CurrentTrack?.Id;
+        bool playerIsPlaying = _ctx.Services.Player.IsPlaying;
+        var accentSubtle = (Brush)FindResource("AccentSubtleBrush");
+        var subtleFill = (Brush)FindResource("SubtleFillBrush");
+        var accentBrush = (Brush)FindResource("AccentBrush");
+        var primaryBrush = (Brush)FindResource("TextPrimaryBrush");
+        Visibility checkVis = _isSelectionMode ? Visibility.Visible : Visibility.Collapsed;
+        string moveUpTooltip = L.Get("Common_MoveUp");
+        string moveDownTooltip = L.Get("Common_MoveDown");
+        string removeTooltip = L.Get("PlaylistDetail_RemoveFromPlaylist");
+
+        var rootAvailability = new Dictionary<Guid, bool>(lib.Roots.Count);
+        foreach (var root in lib.Roots)
+        {
+            rootAvailability[root.Id] = lib.IsAvailable(root);
+        }
+
+        var items = new List<PlaylistTrackRowItem>(_tracks.Count);
+        for (int i = 0; i < _tracks.Count; i++)
+        {
+            var track = _tracks[i];
+            bool isCurrent = currentTrackId == track.Id;
+            bool isPlaying = isCurrent && playerIsPlaying;
+            bool isAvail = rootAvailability.TryGetValue(track.RootId, out bool avail)
+                ? avail
+                : lib.IsAvailable(track);
+
+            items.Add(new PlaylistTrackRowItem
+            {
+                Index = i,
+                TotalCount = _tracks.Count,
+                IsUserPlaylist = isUser,
+                UserPlaylistId = userPlaylistId,
+                QueueTitle = queueTitle,
+                AllTrackIds = ids,
+                Track = track,
+                Title = track.Title,
+                Subtitle = L.DisplayArtist(track.Artist),
+                DurationText = TimeFormatter.Format(track.DurationSeconds),
+                ArtworkCache = lib.Artwork,
+                ArtworkKey = track.ArtworkKey,
+                ThumbnailCache = _ctx.Services.Thumbnails,
+                RemoteArtworkUrl = track.RemoteArtworkUrl,
+                IsCurrent = isCurrent,
+                IsPlaying = isPlaying,
+                IsAvailable = isAvail,
+                RowBackground = isCurrent ? accentSubtle : subtleFill,
+                TitleBrush = isCurrent ? accentBrush : primaryBrush,
+                MoveUpTooltip = moveUpTooltip,
+                MoveDownTooltip = moveDownTooltip,
+                RemoveTooltip = removeTooltip,
+                SelectionCheckVisibility = checkVis
+            });
+        }
+
+        _rowItems = items;
         _suppressSelectionChanged = true;
         try
         {
-            TracksList.UnselectAll();
-            TracksList.Items.Clear();
-
-            if (_tracks.Count == 0)
+            TracksList.ItemsSource = items;
+            if (prevSelectedSet.Count > 0)
             {
-                _isSelectionMode = false;
-                TracksScroll.Visibility = Visibility.Collapsed;
-                EmptyState.Visibility = Visibility.Visible;
-                UpdateSelectionBar();
-                return;
-            }
-
-            TracksScroll.Visibility = Visibility.Visible;
-            EmptyState.Visibility = Visibility.Collapsed;
-
-            var ids = _tracks.Select(t => t.Id).ToList();
-            if (syncNamedQueue && ids.Count > 0)
-            {
-                _ctx.Services.Player.SyncNamedQueue(TitleText.Text, ids);
-            }
-
-            bool isUser = _ref.Kind == PlaylistKind.User && _ref.Id.HasValue;
-            Guid userPlaylistId = _ref.Id ?? Guid.Empty;
-
-            for (int i = 0; i < _tracks.Count; i++)
-            {
-                int idx = i;
-                var track = _tracks[i];
-                bool isCurrent = _ctx.Services.Player.CurrentTrack?.Id == track.Id;
-                bool isPlaying = isCurrent && _ctx.Services.Player.IsPlaying;
-
-                var row = new TrackRowControl();
-                row.Bind(
-                    _ctx.Services,
-                    track,
-                    L.DisplayArtist(track.Artist),
-                    isCurrent,
-                    isPlaying,
-                    lib.IsAvailable(track),
-                    () => _ctx.Services.Player.PlayInNamedQueue(TitleText.Text, ids, startAt: idx),
-                    _ctx.OpenTextPrompt,
-                    isUser ? menu =>
-                    {
-                        menu.Items.Add(new Separator());
-                        menu.Items.Add(TrackMenuHelper.CreateItem(L.Get("PlaylistDetail_RemoveFromPlaylist"), "\uE74D",
-                            () => RemoveFromPlaylistWithUndo(userPlaylistId, idx, track.Title, history)));
-                    } : null,
-                    _ctx.OpenSaveCloudTrack,
-                    _ctx.OpenSongInfo,
-                    showToast: _ctx.ShowToast,
-                    openBatchTagEdit: _ctx.OpenBatchTagEdit);
-
-                row.MultiSelectContextMenuFactory = () =>
+                foreach (var item in items)
                 {
-                    var selectedTracks = GetSelectedTracks();
-                    if (selectedTracks.Count > 1 && selectedTracks.Any(t => t.Id == track.Id))
+                    if (prevSelectedSet.Contains(item.Track.Id))
                     {
-                        return TrackMenuHelper.BuildTrackMenu(
-                            _ctx.Services,
-                            selectedTracks.Select(t => t.Id).ToList(),
-                            null,
-                            _ctx.OpenTextPrompt,
-                            null,
-                            _ctx.OpenSaveCloudTrack,
-                            _ctx.OpenSongInfo,
-                            showToast: _ctx.ShowToast,
-                            openBatchTagEdit: _ctx.OpenBatchTagEdit);
+                        TracksList.SelectedItems.Add(item);
                     }
-                    return null;
-                };
-
-                if (isUser)
-                {
-                    row.EnableDragReorder($"playlist:{userPlaylistId:D}", idx, _tracks.Count,
-                        (from, to) => lib.MovePlaylistTrack(userPlaylistId, from, to, history));
-                    row.AddRowActionButton("\uE74A", L.Get("Common_MoveUp"), () => lib.MovePlaylistTrack(userPlaylistId, idx, idx - 1, history), idx > 0);
-                    row.AddRowActionButton("\uE74B", L.Get("Common_MoveDown"), () => lib.MovePlaylistTrack(userPlaylistId, idx, idx + 1, history), idx < _tracks.Count - 1);
-                    row.AddRowActionButton("\uE711", L.Get("PlaylistDetail_RemoveFromPlaylist"), () => RemoveFromPlaylistWithUndo(userPlaylistId, idx, track.Title, history));
-                }
-                else
-                {
-                    row.EnableDragReorder("playlist:favourites", idx, _tracks.Count,
-                        (from, to) => lib.MoveFavouriteTrack(from, to, history));
-                }
-
-                TracksList.Items.Add(row);
-                if (prevSelectedSet.Contains(track.Id))
-                {
-                    TracksList.SelectedItems.Add(row);
                 }
             }
         }
@@ -251,7 +329,6 @@ public partial class PlaylistDetailView : UserControl
             _suppressSelectionChanged = false;
         }
 
-        MultiSelectUiHelper.SyncTrackRowControls(TracksList, _isSelectionMode);
         UpdateSelectionBar();
     }
 
@@ -261,7 +338,8 @@ public partial class PlaylistDetailView : UserControl
         try
         {
             TracksList.UnselectAll();
-            TracksList.Items.Clear();
+            TracksList.ItemsSource = null;
+            _rowItems = new List<PlaylistTrackRowItem>();
         }
         finally
         {
@@ -271,13 +349,21 @@ public partial class PlaylistDetailView : UserControl
 
     private List<Track> GetSelectedTracks() =>
         TracksList.SelectedItems
-            .OfType<TrackRowControl>()
-            .Where(r => r.BoundTrack is not null)
-            .Select(r => r.BoundTrack!)
+            .OfType<PlaylistTrackRowItem>()
+            .Select(r => r.Track)
             .ToList();
 
     private List<string> GetSelectedTrackIds() =>
         GetSelectedTracks().Select(t => t.Id).ToList();
+
+    private void UpdateSelectionCheckVisibility()
+    {
+        Visibility checkVis = _isSelectionMode ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var item in _rowItems)
+        {
+            item.SelectionCheckVisibility = checkVis;
+        }
+    }
 
     private void UpdateSelectionBar()
     {
@@ -293,7 +379,6 @@ public partial class PlaylistDetailView : UserControl
     private void TracksList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_suppressSelectionChanged) return;
-        MultiSelectUiHelper.SyncTrackRowControls(TracksList, _isSelectionMode);
         UpdateSelectionBar();
     }
 
@@ -311,7 +396,7 @@ public partial class PlaylistDetailView : UserControl
         }
         else
         {
-            MultiSelectUiHelper.SyncTrackRowControls(TracksList, true);
+            UpdateSelectionCheckVisibility();
             UpdateSelectionBar();
         }
     }
@@ -321,7 +406,7 @@ public partial class PlaylistDetailView : UserControl
         if (TracksList.Items.Count == 0) return;
         _isSelectionMode = true;
         TracksList.SelectAll();
-        MultiSelectUiHelper.SyncTrackRowControls(TracksList, _isSelectionMode);
+        UpdateSelectionCheckVisibility();
         UpdateSelectionBar();
     }
 
@@ -345,8 +430,227 @@ public partial class PlaylistDetailView : UserControl
         {
             _suppressSelectionChanged = false;
         }
-        MultiSelectUiHelper.SyncTrackRowControls(TracksList, false);
+        UpdateSelectionCheckVisibility();
         UpdateSelectionBar();
+    }
+
+    private void TrackRow_MouseEnter(object sender, MouseEventArgs e)
+    {
+        if (sender is Border { DataContext: PlaylistTrackRowItem item } b)
+        {
+            if (TracksList.SelectedItems.Contains(item)) return;
+            b.SetResourceReference(Border.BackgroundProperty, "SubtleHoverBrush");
+            b.SetResourceReference(Border.BorderBrushProperty, "RevealBorderBrush");
+        }
+    }
+
+    private void TrackRow_MouseLeave(object sender, MouseEventArgs e)
+    {
+        if (sender is Border b)
+        {
+            b.ClearValue(Border.BackgroundProperty);
+            b.ClearValue(Border.BorderBrushProperty);
+        }
+    }
+
+    private void TrackRow_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_isSelectionMode && !MultiSelectUiHelper.IsSelectionModifierHeld())
+        {
+            e.Handled = true;
+        }
+    }
+
+    private void TrackRow_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_ctx is null || sender is not Border { DataContext: PlaylistTrackRowItem item }) return;
+        if (MultiSelectUiHelper.IsSelectionModifierHeld()) return;
+
+        if (_isSelectionMode)
+        {
+            MultiSelectUiHelper.ToggleListBoxItemSelection(TracksList, item);
+            e.Handled = true;
+            return;
+        }
+
+        if (!item.IsAvailable) return;
+        _ctx.Services.Player.PlayInNamedQueue(item.QueueTitle, item.AllTrackIds, startAt: item.Index);
+    }
+
+    private void TrackRow_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_ctx is null || sender is not Border { DataContext: PlaylistTrackRowItem item } border) return;
+        var selectedTracks = GetSelectedTracks();
+        ContextMenu menu;
+        if (selectedTracks.Count > 1 && selectedTracks.Any(t => t.Id == item.Track.Id))
+        {
+            menu = TrackMenuHelper.BuildTrackMenu(
+                _ctx.Services,
+                selectedTracks.Select(t => t.Id).ToList(),
+                null,
+                _ctx.OpenTextPrompt,
+                null,
+                _ctx.OpenSaveCloudTrack,
+                _ctx.OpenSongInfo,
+                showToast: _ctx.ShowToast,
+                openBatchTagEdit: _ctx.OpenBatchTagEdit);
+        }
+        else
+        {
+            menu = TrackMenuHelper.BuildTrackMenu(
+                _ctx.Services,
+                [item.Track.Id],
+                item.Track.IsEphemeral ? null : item.Track.Id,
+                _ctx.OpenTextPrompt,
+                item.IsUserPlaylist ? m =>
+                {
+                    m.Items.Add(new Separator());
+                    m.Items.Add(TrackMenuHelper.CreateItem(L.Get("PlaylistDetail_RemoveFromPlaylist"), "\uE74D",
+                        () => RemoveFromPlaylistWithUndo(item.UserPlaylistId, item.Index, item.Track.Title, _ctx.Services.History)));
+                } : null,
+                _ctx.OpenSaveCloudTrack,
+                _ctx.OpenSongInfo,
+                explicitTrack: item.Track,
+                showToast: _ctx.ShowToast,
+                openBatchTagEdit: _ctx.OpenBatchTagEdit);
+        }
+        menu.PlacementTarget = border;
+        menu.IsOpen = true;
+        e.Handled = true;
+    }
+
+    private void MoveUp_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (_ctx is null || sender is not Button { DataContext: PlaylistTrackRowItem item } || !item.IsUserPlaylist || !item.CanMoveUp) return;
+        _ctx.Services.Library.MovePlaylistTrack(item.UserPlaylistId, item.Index, item.Index - 1, _ctx.Services.History);
+    }
+
+    private void MoveDown_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (_ctx is null || sender is not Button { DataContext: PlaylistTrackRowItem item } || !item.IsUserPlaylist || !item.CanMoveDown) return;
+        _ctx.Services.Library.MovePlaylistTrack(item.UserPlaylistId, item.Index, item.Index + 1, _ctx.Services.History);
+    }
+
+    private void RemoveRow_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (_ctx is null || sender is not Button { DataContext: PlaylistTrackRowItem item } || !item.IsUserPlaylist) return;
+        RemoveFromPlaylistWithUndo(item.UserPlaylistId, item.Index, item.Track.Title, _ctx.Services.History);
+    }
+
+    private static string GetDragScopeKey(PlaylistTrackRowItem item) =>
+        item.IsUserPlaylist ? $"playlist:{item.UserPlaylistId:D}" : "playlist:favourites";
+
+    private void DragHandle_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: PlaylistTrackRowItem item })
+        {
+            _dragStartPoint = e.GetPosition(null);
+            _dragArmedItem = item;
+            e.Handled = true;
+        }
+    }
+
+    private void DragHandle_PreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (_dragArmedItem is null || e.LeftButton != MouseButtonState.Pressed)
+        {
+            if (e.LeftButton != MouseButtonState.Pressed) _dragArmedItem = null;
+            return;
+        }
+
+        Point pos = e.GetPosition(null);
+        if (Math.Abs(pos.X - _dragStartPoint.X) < SystemParameters.MinimumHorizontalDragDistance &&
+            Math.Abs(pos.Y - _dragStartPoint.Y) < SystemParameters.MinimumVerticalDragDistance)
+        {
+            return;
+        }
+
+        var payload = new PlaylistDragPayload(GetDragScopeKey(_dragArmedItem), _dragArmedItem.Index);
+        _dragArmedItem = null;
+        if (sender is DependencyObject dragSource)
+        {
+            var data = new DataObject(PlaylistDragDataFormat, payload);
+            DragDrop.DoDragDrop(dragSource, data, DragDropEffects.Move);
+        }
+    }
+
+    private void TrackRow_DragOver(object sender, DragEventArgs e)
+    {
+        if (sender is not Border { DataContext: PlaylistTrackRowItem item } border) return;
+        if (!e.Data.GetDataPresent(PlaylistDragDataFormat) ||
+            e.Data.GetData(PlaylistDragDataFormat) is not PlaylistDragPayload payload ||
+            !string.Equals(payload.ScopeKey, GetDragScopeKey(item), StringComparison.Ordinal))
+        {
+            e.Effects = DragDropEffects.None;
+            SetDropIndicators(border, false, false);
+            return;
+        }
+
+        e.Effects = DragDropEffects.Move;
+        e.Handled = true;
+        bool insertBefore = e.GetPosition(border).Y < border.ActualHeight / 2.0;
+        SetDropIndicators(border, insertBefore, !insertBefore);
+    }
+
+    private void TrackRow_DragLeave(object sender, DragEventArgs e)
+    {
+        if (sender is Border border)
+        {
+            SetDropIndicators(border, false, false);
+        }
+    }
+
+    private void TrackRow_Drop(object sender, DragEventArgs e)
+    {
+        if (sender is not Border { DataContext: PlaylistTrackRowItem item } border) return;
+        SetDropIndicators(border, false, false);
+        if (_ctx is null ||
+            !e.Data.GetDataPresent(PlaylistDragDataFormat) ||
+            e.Data.GetData(PlaylistDragDataFormat) is not PlaylistDragPayload payload ||
+            !string.Equals(payload.ScopeKey, GetDragScopeKey(item), StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        bool insertBefore = e.GetPosition(border).Y < border.ActualHeight / 2.0;
+        int fromIndex = payload.SourceIndex;
+        int targetIndex = insertBefore
+            ? (fromIndex < item.Index ? item.Index - 1 : item.Index)
+            : (fromIndex < item.Index ? item.Index : item.Index + 1);
+        targetIndex = Math.Clamp(targetIndex, 0, Math.Max(0, item.TotalCount - 1));
+
+        e.Handled = true;
+        if (fromIndex != targetIndex)
+        {
+            if (item.IsUserPlaylist)
+            {
+                _ctx.Services.Library.MovePlaylistTrack(item.UserPlaylistId, fromIndex, targetIndex, _ctx.Services.History);
+            }
+            else
+            {
+                _ctx.Services.Library.MoveFavouriteTrack(fromIndex, targetIndex, _ctx.Services.History);
+            }
+        }
+    }
+
+    private static void SetDropIndicators(Border rowBorder, bool topVisible, bool bottomVisible)
+    {
+        if (rowBorder.Parent is Grid parentGrid)
+        {
+            foreach (var child in parentGrid.Children)
+            {
+                if (child is Border indicator)
+                {
+                    if (indicator.Name == "DropTopIndicator")
+                        indicator.Visibility = topVisible ? Visibility.Visible : Visibility.Collapsed;
+                    else if (indicator.Name == "DropBottomIndicator")
+                        indicator.Visibility = bottomVisible ? Visibility.Visible : Visibility.Collapsed;
+                }
+            }
+        }
     }
 
     private void SortCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)

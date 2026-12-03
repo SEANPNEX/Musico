@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Runtime.CompilerServices;
 #if WINDOWS
 using System.Windows;
+using System.Windows.Threading;
 #endif
 
 namespace MusicoWindows.Stores;
@@ -44,7 +45,7 @@ public abstract class ObservableStore : INotifyPropertyChanged
             }
             else
             {
-                dispatcher.BeginInvoke(action);
+                dispatcher.BeginInvoke(DispatcherPriority.Background, action);
             }
             return;
         }

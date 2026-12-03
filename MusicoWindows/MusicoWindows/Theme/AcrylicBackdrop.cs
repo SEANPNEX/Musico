@@ -151,6 +151,75 @@ public static class AcrylicBackdrop
         }
     }
 
+    /// <summary>
+    /// Temporarily downgrades ACCENT_ENABLE_ACRYLICBLURBEHIND to ACCENT_ENABLE_GRADIENT during
+    /// interactive window move/resize to avoid the well-known Windows DWM Acrylic drag stutter,
+    /// and restores full Acrylic composition once the move/resize ends.
+    /// </summary>
+    public static void SetDragPerformanceMode(
+        Window window,
+        bool dragging,
+        bool isDark,
+        Color? tintBaseColor = null,
+        double backgroundOpacity = 1.0,
+        bool hasCustomBackgroundColor = false,
+        bool hasBackgroundImage = false,
+        double? sidebarOpacity = null,
+        bool hasCustomSidebarColor = false)
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        try
+        {
+            Version osVersion = Environment.OSVersion.Version;
+            WindowsBackdropKind kind = WindowsVersionHelper.ResolveBackdropKind(
+                osVersion,
+                backgroundOpacity,
+                hasCustomBackgroundColor,
+                hasBackgroundImage,
+                sidebarOpacity,
+                hasCustomSidebarColor);
+
+            if (kind != WindowsBackdropKind.Acrylic)
+                return;
+
+            if (!dragging)
+            {
+                Apply(
+                    window,
+                    isDark,
+                    tintBaseColor,
+                    backgroundOpacity,
+                    hasCustomBackgroundColor,
+                    hasBackgroundImage,
+                    sidebarOpacity,
+                    hasCustomSidebarColor);
+                return;
+            }
+
+            var hwnd = new WindowInteropHelper(window).Handle;
+            if (hwnd == IntPtr.Zero)
+                return;
+
+            Color resolvedTint = tintBaseColor ?? (isDark ? Color.FromRgb(0x18, 0x18, 0x18) : Color.FromRgb(0xF2, 0xF2, 0xF2));
+            uint opaqueTintAbgr = (0xFFu << 24) | ((uint)resolvedTint.B << 16) | ((uint)resolvedTint.G << 8) | resolvedTint.R;
+
+            var accent = new AccentPolicy
+            {
+                AccentState = AccentState.ACCENT_ENABLE_GRADIENT,
+                AccentFlags = 2,
+                GradientColor = opaqueTintAbgr,
+                AnimationId = 0
+            };
+            ApplyCompositionPolicy(hwnd, accent);
+        }
+        catch
+        {
+            // Ignore composition errors during move/size transitions.
+        }
+    }
+
     private static void ApplyCompositionPolicy(IntPtr hwnd, AccentPolicy accent)
     {
         int size = Marshal.SizeOf(accent);

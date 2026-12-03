@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
 using System.Windows;
@@ -7,10 +8,20 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using MusicoWindows.Controls;
+using MusicoWindows.Core;
 using MusicoWindows.Localization;
 using MusicoWindows.Stores;
 
 namespace MusicoWindows.Views;
+
+public sealed class ArtistRowItem
+{
+    public string ArtistName { get; init; } = string.Empty;
+    public string DisplayName { get; init; } = string.Empty;
+    public string MetaText { get; init; } = string.Empty;
+    public ArtworkCache? ArtworkCache { get; init; }
+    public string? ArtworkKey { get; init; }
+}
 
 public partial class ArtistsView : UserControl
 {
@@ -64,98 +75,92 @@ public partial class ArtistsView : UserControl
         var artists = lib.Artists;
         CountText.Text = L.ArtistsCount(artists.Count);
 
-        ArtistsStack.Children.Clear();
         if (artists.Count == 0)
         {
-            ArtistsScroll.Visibility = Visibility.Collapsed;
+            ArtistsList.ItemsSource = null;
+            ArtistsList.Visibility = Visibility.Collapsed;
             EmptyState.Visibility = Visibility.Visible;
             return;
         }
 
-        ArtistsScroll.Visibility = Visibility.Visible;
+        ArtistsList.Visibility = Visibility.Visible;
         EmptyState.Visibility = Visibility.Collapsed;
 
+        var rows = new List<ArtistRowItem>(artists.Count);
         foreach (string artist in artists)
         {
             var tracks = lib.GetTracksByArtist(artist);
             var albums = lib.GetAlbumsByArtist(artist);
-            string capturedArtist = artist;
 
-            var row = new Border
+            string? artKey = null;
+            for (int i = 0; i < albums.Count; i++)
             {
-                Background = Brushes.Transparent,
-                BorderBrush = Brushes.Transparent,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(4),
-                Padding = new Thickness(12, 8, 12, 8),
-                Margin = new Thickness(0, 0, 0, 2),
-                Cursor = Cursors.Hand
-            };
-
-            var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(52) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            string? artKey = albums.Select(a => a.ArtworkKey).FirstOrDefault(k => !string.IsNullOrEmpty(k))
-                ?? tracks.Select(t => t.ArtworkKey).FirstOrDefault(k => !string.IsNullOrEmpty(k));
-            string displayArtist = L.DisplayArtist(artist);
-
-            var avatar = new ArtistAvatar
+                if (!string.IsNullOrEmpty(albums[i].ArtworkKey))
+                {
+                    artKey = albums[i].ArtworkKey;
+                    break;
+                }
+            }
+            if (artKey is null)
             {
-                Width = 40,
-                Height = 40,
-                HorizontalAlignment = HorizontalAlignment.Left,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            avatar.SetSource(lib.Artwork, artKey, displayArtist, 96);
-            Grid.SetColumn(avatar, 0);
+                for (int i = 0; i < tracks.Count; i++)
+                {
+                    if (!string.IsNullOrEmpty(tracks[i].ArtworkKey))
+                    {
+                        artKey = tracks[i].ArtworkKey;
+                        break;
+                    }
+                }
+            }
 
-            var nameTb = new TextBlock
+            rows.Add(new ArtistRowItem
             {
-                Text = displayArtist,
-                FontFamily = (FontFamily)FindResource("Win10Font"),
-                FontSize = 14,
-                FontWeight = FontWeights.SemiBold,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            nameTb.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
-            Grid.SetColumn(nameTb, 1);
-
-            var metaTb = new TextBlock
-            {
-                Text = $"{L.AlbumsCount(albums.Count)} · {L.SongsCount(tracks.Count)}",
-                FontFamily = (FontFamily)FindResource("Win10Font"),
-                FontSize = 12,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            metaTb.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
-            Grid.SetColumn(metaTb, 2);
-
-            grid.Children.Add(avatar);
-            grid.Children.Add(nameTb);
-            grid.Children.Add(metaTb);
-            row.Child = grid;
-
-            row.MouseEnter += (_, _) =>
-            {
-                row.SetResourceReference(Border.BackgroundProperty, "SubtleHoverBrush");
-                row.SetResourceReference(Border.BorderBrushProperty, "RevealBorderBrush");
-            };
-            row.MouseLeave += (_, _) =>
-            {
-                row.Background = Brushes.Transparent;
-                row.BorderBrush = Brushes.Transparent;
-            };
-            row.MouseLeftButtonUp += (_, _) => _ctx.OpenArtist(capturedArtist);
-
-            row.ContextMenu = TrackMenuHelper.BuildTrackMenu(
-                _ctx.Services,
-                tracks.Select(t => t.Id).ToList(),
-                null,
-                _ctx.OpenTextPrompt);
-
-            ArtistsStack.Children.Add(row);
+                ArtistName = artist,
+                DisplayName = L.DisplayArtist(artist),
+                MetaText = $"{L.AlbumsCount(albums.Count)} · {L.SongsCount(tracks.Count)}",
+                ArtworkCache = lib.Artwork,
+                ArtworkKey = artKey
+            });
         }
+
+        ArtistsList.ItemsSource = rows;
+    }
+
+    private void ArtistRow_MouseEnter(object sender, MouseEventArgs e)
+    {
+        if (sender is Border b)
+        {
+            b.SetResourceReference(Border.BackgroundProperty, "SubtleHoverBrush");
+            b.SetResourceReference(Border.BorderBrushProperty, "RevealBorderBrush");
+        }
+    }
+
+    private void ArtistRow_MouseLeave(object sender, MouseEventArgs e)
+    {
+        if (sender is Border b)
+        {
+            b.Background = Brushes.Transparent;
+            b.BorderBrush = Brushes.Transparent;
+        }
+    }
+
+    private void ArtistRow_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_ctx is null || sender is not Border { DataContext: ArtistRowItem item }) return;
+        _ctx.OpenArtist(item.ArtistName);
+    }
+
+    private void ArtistRow_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_ctx is null || sender is not Border { DataContext: ArtistRowItem item } border) return;
+        var trackIds = _ctx.Services.Library.GetTracksByArtist(item.ArtistName).Select(t => t.Id).ToList();
+        var menu = TrackMenuHelper.BuildTrackMenu(
+            _ctx.Services,
+            trackIds,
+            null,
+            _ctx.OpenTextPrompt);
+        menu.PlacementTarget = border;
+        menu.IsOpen = true;
+        e.Handled = true;
     }
 }

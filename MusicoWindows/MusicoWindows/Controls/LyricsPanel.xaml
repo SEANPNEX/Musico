@@ -135,7 +135,7 @@
         <!-- Content -->
         <Grid Grid.Row="1">
             <ScrollViewer x:Name="LyricsScroll"
-                          VerticalScrollBarVisibility="Auto"
+                          VerticalScrollBarVisibility="Hidden"
                           HorizontalScrollBarVisibility="Disabled"
                           Padding="20,24"
                           PreviewMouseWheel="LyricsScroll_PreviewMouseWheel"

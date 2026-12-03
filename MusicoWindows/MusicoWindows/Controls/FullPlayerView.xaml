@@ -324,7 +324,19 @@
             </Grid>
 
             <!-- Vertical Divider -->
-            <Border x:Name="VerticalDivider" Grid.Column="1" Background="{DynamicResource DividerBrush}" />
+            <Border x:Name="VerticalDivider"
+                    Grid.Column="1"
+                    Margin="0,28"
+                    Background="{DynamicResource DividerBrush}">
+                <Border.OpacityMask>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                        <GradientStop Color="#00000000" Offset="0.0" />
+                        <GradientStop Color="#FFFFFFFF" Offset="0.18" />
+                        <GradientStop Color="#FFFFFFFF" Offset="0.82" />
+                        <GradientStop Color="#00000000" Offset="1.0" />
+                    </LinearGradientBrush>
+                </Border.OpacityMask>
+            </Border>
 
             <!-- Right Column / Compact Translucent Overlay: Windows 10 Pivot (Lyrics | Queue) -->
             <Grid x:Name="RightColumnGrid" Grid.Column="2">

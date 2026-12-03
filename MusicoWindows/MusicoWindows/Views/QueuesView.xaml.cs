@@ -1,9 +1,13 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
+using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
+using MusicoWindows.Cloud;
 using MusicoWindows.Controls;
 using MusicoWindows.Converters;
 using MusicoWindows.Core;
@@ -13,16 +17,58 @@ using MusicoWindows.Stores;
 
 namespace MusicoWindows.Views;
 
+public sealed class QueueTrackRowItem
+{
+    public int Index { get; init; }
+    public Guid QueueId { get; init; }
+    public int TotalCount { get; init; }
+    public Track? Track { get; init; }
+    public bool IsMissing => Track is null;
+    public string MissingText { get; init; } = string.Empty;
+    public Visibility MissingVisibility => IsMissing ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility TrackVisibility => IsMissing ? Visibility.Collapsed : Visibility.Visible;
+    public string Title { get; init; } = string.Empty;
+    public string Subtitle { get; init; } = string.Empty;
+    public string DurationText { get; init; } = string.Empty;
+    public ArtworkCache? ArtworkCache { get; init; }
+    public string? ArtworkKey { get; init; }
+    public CloudThumbnailCache? ThumbnailCache { get; init; }
+    public string? RemoteArtworkUrl { get; init; }
+    public bool IsCurrent { get; init; }
+    public bool IsPlaying { get; init; }
+    public bool IsAvailable { get; init; } = true;
+    public double RowOpacity => IsAvailable ? 1.0 : 0.42;
+    public Visibility ActiveVisibility => IsCurrent ? Visibility.Visible : Visibility.Collapsed;
+    public string StateGlyph => IsPlaying ? "\uE768" : "\uE769";
+    public Visibility StateVisibility => IsCurrent ? Visibility.Visible : Visibility.Collapsed;
+    public Brush RowBackground { get; init; } = Brushes.Transparent;
+    public Brush TitleBrush { get; init; } = Brushes.White;
+    public FontWeight TitleFontWeight => IsCurrent ? FontWeights.SemiBold : FontWeights.Normal;
+    public bool CanMoveUp => Index > 0;
+    public bool CanMoveDown => Index < TotalCount - 1;
+    public string MoveUpTooltip { get; init; } = string.Empty;
+    public string MoveDownTooltip { get; init; } = string.Empty;
+    public string RemoveTooltip { get; init; } = string.Empty;
+}
+
 public partial class QueuesView : UserControl
 {
+    private const string QueueDragDataFormat = "MusicoWindows.QueueTrackReorder";
+    private sealed record QueueDragPayload(Guid QueueId, int SourceIndex);
+
     private ViewContext? _ctx;
     private bool _compact;
     private bool _suppressSortSelection;
+    private bool _refreshQueued;
+    private bool _refreshPending;
+    private Point _dragStartPoint;
+    private QueueTrackRowItem? _dragArmedItem;
 
     public QueuesView()
     {
         InitializeComponent();
         RebuildSortCombo(selectedIndex: 0);
+        IsVisibleChanged += OnIsVisibleChanged;
         Unloaded += OnUnloaded;
     }
 
@@ -63,7 +109,7 @@ public partial class QueuesView : UserControl
             {
                 QueuesSelectorPanel.SetResourceReference(Border.BackgroundProperty, "CardBackgroundBrush");
             }
-            TracksScroll.Padding = value ? new Thickness(10, 8, 10, 8) : new Thickness(20, 12, 20, 12);
+            TracksList.Padding = value ? new Thickness(10, 8, 10, 8) : new Thickness(20, 12, 20, 12);
         }
     }
 
@@ -71,44 +117,86 @@ public partial class QueuesView : UserControl
     {
         Detach();
         _ctx = ctx;
-        _ctx.Services.Queues.PropertyChanged += OnStoreChanged;
+        _ctx.Services.Queues.PropertyChanged += OnQueueStoreChanged;
         _ctx.Services.Player.PropertyChanged += OnPlayerChanged;
-        _ctx.Services.Library.PropertyChanged += OnStoreChanged;
+        _ctx.Services.Library.PropertyChanged += OnLibraryStoreChanged;
         LocalizationManager.LanguageChanged += OnLanguageChanged;
         Refresh();
+    }
+
+    private void OnIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (IsVisible && _refreshPending)
+        {
+            _refreshPending = false;
+            Refresh();
+        }
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e) => Detach();
 
     private void Detach()
     {
+        _refreshQueued = false;
         LocalizationManager.LanguageChanged -= OnLanguageChanged;
         if (_ctx is null) return;
-        _ctx.Services.Queues.PropertyChanged -= OnStoreChanged;
+        _ctx.Services.Queues.PropertyChanged -= OnQueueStoreChanged;
         _ctx.Services.Player.PropertyChanged -= OnPlayerChanged;
-        _ctx.Services.Library.PropertyChanged -= OnStoreChanged;
+        _ctx.Services.Library.PropertyChanged -= OnLibraryStoreChanged;
     }
 
     private void OnLanguageChanged(ResolvedLanguage _)
     {
         RebuildSortCombo();
-        Refresh();
+        ScheduleCoalescedRefresh();
     }
 
-    private void OnStoreChanged(object? sender, PropertyChangedEventArgs e) => Refresh();
+    private void OnQueueStoreChanged(object? sender, PropertyChangedEventArgs e) => ScheduleCoalescedRefresh();
+
+    private void OnLibraryStoreChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(LibraryStore.Tracks) or nameof(LibraryStore.Roots))
+        {
+            ScheduleCoalescedRefresh();
+        }
+    }
 
     private void OnPlayerChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName is nameof(PlayerController.CurrentTrack)
             or nameof(PlayerController.IsPlaying))
         {
-            Refresh();
+            ScheduleCoalescedRefresh();
         }
+    }
+
+    private void ScheduleCoalescedRefresh()
+    {
+        if (_ctx is null) return;
+        if (!IsVisible)
+        {
+            _refreshPending = true;
+            return;
+        }
+        if (_refreshQueued) return;
+        _refreshQueued = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            _refreshQueued = false;
+            Refresh();
+        }));
     }
 
     public void Refresh()
     {
         if (_ctx is null) return;
+        if (!IsVisible)
+        {
+            _refreshPending = true;
+            return;
+        }
+        _refreshPending = false;
+
         var services = _ctx.Services;
         var viewed = services.Queues.Viewed;
 
@@ -240,13 +328,20 @@ public partial class QueuesView : UserControl
                 chip.SetResourceReference(Border.BorderBrushProperty, isViewedQueue ? "AccentBrush" : "ControlBorderBrush");
             };
 
-            var menu = new ContextMenu();
-            menu.Items.Add(TrackMenuHelper.CreateItem(L.Get("Common_RenameEllipsis"), "\uE70F", () => PromptRename(q)));
-            if (services.Queues.Queues.Count > 1)
+            PlayQueue capturedQueue = q;
+            chip.ContextMenu = new ContextMenu();
+            chip.ContextMenuOpening += (_, e) =>
             {
-                menu.Items.Add(TrackMenuHelper.CreateItem(L.Get("Common_Delete"), "\uE74D", () => services.Player.DeleteQueue(qid)));
-            }
-            chip.ContextMenu = menu;
+                var menu = new ContextMenu();
+                menu.Items.Add(TrackMenuHelper.CreateItem(L.Get("Common_RenameEllipsis"), "\uE70F", () => PromptRename(capturedQueue)));
+                if (services.Queues.Queues.Count > 1)
+                {
+                    menu.Items.Add(TrackMenuHelper.CreateItem(L.Get("Common_Delete"), "\uE74D", () => services.Player.DeleteQueue(qid)));
+                }
+                e.Handled = true;
+                menu.PlacementTarget = chip;
+                menu.IsOpen = true;
+            };
 
             QueueCardsPanel.Children.Add(chip);
         }
@@ -254,70 +349,257 @@ public partial class QueuesView : UserControl
 
     private void BuildQueueTracks(AppServices services, PlayQueue viewed)
     {
-        TracksStack.Children.Clear();
         if (viewed.TrackIds.Count == 0)
         {
-            TracksScroll.Visibility = Visibility.Collapsed;
+            TracksList.ItemsSource = null;
+            TracksList.Visibility = Visibility.Collapsed;
             EmptyState.Visibility = Visibility.Visible;
             return;
         }
 
-        TracksScroll.Visibility = Visibility.Visible;
+        TracksList.Visibility = Visibility.Visible;
         EmptyState.Visibility = Visibility.Collapsed;
 
         bool isPlayingQueue = viewed.Id == services.Queues.ActiveId;
         Guid viewedId = viewed.Id;
+        int totalCount = viewed.TrackIds.Count;
+        var lib = services.Library;
+        var accentSubtle = (Brush)FindResource("AccentSubtleBrush");
+        var subtleFill = (Brush)FindResource("SubtleFillBrush");
+        var accentBrush = (Brush)FindResource("AccentBrush");
+        var primaryBrush = (Brush)FindResource("TextPrimaryBrush");
+        string missingLabel = L.Get("Queues_MissingSong");
+        string moveUpTooltip = L.Get("Common_MoveUp");
+        string moveDownTooltip = L.Get("Common_MoveDown");
+        string removeTooltip = L.Get("Queues_RemoveFromQueue");
 
-        for (int i = 0; i < viewed.TrackIds.Count; i++)
+        var rootAvailability = new Dictionary<Guid, bool>(lib.Roots.Count);
+        foreach (var root in lib.Roots)
         {
-            int index = i;
+            rootAvailability[root.Id] = lib.IsAvailable(root);
+        }
+
+        var items = new List<QueueTrackRowItem>(totalCount);
+        for (int i = 0; i < totalCount; i++)
+        {
             string id = viewed.TrackIds[i];
-            var track = services.Library.GetTrack(id);
+            var track = lib.GetTrack(id);
             if (track is null)
             {
-                var missing = new TextBlock
+                items.Add(new QueueTrackRowItem
                 {
-                    Text = L.Get("Queues_MissingSong"),
-                    Margin = new Thickness(12, 8, 12, 8),
-                    FontFamily = (FontFamily)FindResource("Win10Font"),
-                    FontSize = 13
-                };
-                missing.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
-                TracksStack.Children.Add(missing);
+                    Index = i,
+                    QueueId = viewedId,
+                    TotalCount = totalCount,
+                    Track = null,
+                    MissingText = missingLabel
+                });
                 continue;
             }
 
-            bool isCurrent = isPlayingQueue && viewed.CurrentIndex == index;
+            bool isCurrent = isPlayingQueue && viewed.CurrentIndex == i;
             bool isPlaying = isCurrent && services.Player.IsPlaying;
-            bool isAvail = services.Library.IsAvailable(track);
+            bool isAvail = rootAvailability.TryGetValue(track.RootId, out bool avail)
+                ? avail
+                : lib.IsAvailable(track);
 
-            var row = new TrackRowControl();
-            row.Bind(
-                services,
-                track,
-                L.DisplayArtist(track.Artist),
-                isCurrent,
-                isPlaying,
-                isAvail,
-                () => services.Player.PlayTrack(viewedId, index),
-                _ctx!.OpenTextPrompt,
-                menu =>
+            items.Add(new QueueTrackRowItem
+            {
+                Index = i,
+                QueueId = viewedId,
+                TotalCount = totalCount,
+                Track = track,
+                Title = track.Title,
+                Subtitle = L.DisplayArtist(track.Artist),
+                DurationText = TimeFormatter.Format(track.DurationSeconds),
+                ArtworkCache = lib.Artwork,
+                ArtworkKey = track.ArtworkKey,
+                ThumbnailCache = services.Thumbnails,
+                RemoteArtworkUrl = track.RemoteArtworkUrl,
+                IsCurrent = isCurrent,
+                IsPlaying = isPlaying,
+                IsAvailable = isAvail,
+                RowBackground = isCurrent ? accentSubtle : subtleFill,
+                TitleBrush = isCurrent ? accentBrush : primaryBrush,
+                MoveUpTooltip = moveUpTooltip,
+                MoveDownTooltip = moveDownTooltip,
+                RemoveTooltip = removeTooltip
+            });
+        }
+
+        TracksList.ItemsSource = items;
+    }
+
+    private void QueueRow_MouseEnter(object sender, MouseEventArgs e)
+    {
+        if (sender is Border b)
+        {
+            b.SetResourceReference(Border.BackgroundProperty, "SubtleHoverBrush");
+            b.SetResourceReference(Border.BorderBrushProperty, "RevealBorderBrush");
+        }
+    }
+
+    private void QueueRow_MouseLeave(object sender, MouseEventArgs e)
+    {
+        if (sender is Border { DataContext: QueueTrackRowItem item } b)
+        {
+            b.Background = item.RowBackground;
+            b.BorderBrush = Brushes.Transparent;
+        }
+    }
+
+    private void QueueRow_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_ctx is null || sender is not Border { DataContext: QueueTrackRowItem { Track: not null } item }) return;
+        if (!item.IsAvailable) return;
+        _ctx.Services.Player.PlayTrack(item.QueueId, item.Index);
+    }
+
+    private void QueueRow_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_ctx is null || sender is not Border { DataContext: QueueTrackRowItem { Track: { } track } item } border) return;
+        var services = _ctx.Services;
+        var menu = TrackMenuHelper.BuildTrackMenu(
+            services,
+            [track.Id],
+            track.IsEphemeral ? null : track.Id,
+            _ctx.OpenTextPrompt,
+            m =>
+            {
+                m.Items.Add(new Separator());
+                m.Items.Add(TrackMenuHelper.CreateItem(L.Get("Queues_RemoveFromQueue"), "\uE74D",
+                    () => services.Player.RemoveFromQueue(item.QueueId, item.Index)));
+            },
+            _ctx.OpenSaveCloudTrack,
+            _ctx.OpenSongInfo,
+            explicitTrack: track,
+            targetQueueId: item.QueueId);
+        menu.PlacementTarget = border;
+        menu.IsOpen = true;
+        e.Handled = true;
+    }
+
+    private void MoveUp_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (_ctx is null || sender is not Button { DataContext: QueueTrackRowItem item } || !item.CanMoveUp) return;
+        _ctx.Services.Player.MoveInQueue(item.QueueId, item.Index, item.Index - 1);
+    }
+
+    private void MoveDown_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (_ctx is null || sender is not Button { DataContext: QueueTrackRowItem item } || !item.CanMoveDown) return;
+        _ctx.Services.Player.MoveInQueue(item.QueueId, item.Index, item.Index + 1);
+    }
+
+    private void RemoveRow_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (_ctx is null || sender is not Button { DataContext: QueueTrackRowItem item }) return;
+        _ctx.Services.Player.RemoveFromQueue(item.QueueId, item.Index);
+    }
+
+    private void DragHandle_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: QueueTrackRowItem item })
+        {
+            _dragStartPoint = e.GetPosition(null);
+            _dragArmedItem = item;
+            e.Handled = true;
+        }
+    }
+
+    private void DragHandle_PreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (_dragArmedItem is null || e.LeftButton != MouseButtonState.Pressed)
+        {
+            if (e.LeftButton != MouseButtonState.Pressed) _dragArmedItem = null;
+            return;
+        }
+
+        Point pos = e.GetPosition(null);
+        if (Math.Abs(pos.X - _dragStartPoint.X) < SystemParameters.MinimumHorizontalDragDistance &&
+            Math.Abs(pos.Y - _dragStartPoint.Y) < SystemParameters.MinimumVerticalDragDistance)
+        {
+            return;
+        }
+
+        var payload = new QueueDragPayload(_dragArmedItem.QueueId, _dragArmedItem.Index);
+        _dragArmedItem = null;
+        if (sender is DependencyObject dragSource)
+        {
+            var data = new DataObject(QueueDragDataFormat, payload);
+            DragDrop.DoDragDrop(dragSource, data, DragDropEffects.Move);
+        }
+    }
+
+    private void QueueRow_DragOver(object sender, DragEventArgs e)
+    {
+        if (sender is not Border { DataContext: QueueTrackRowItem item } border) return;
+        if (!e.Data.GetDataPresent(QueueDragDataFormat) ||
+            e.Data.GetData(QueueDragDataFormat) is not QueueDragPayload payload ||
+            payload.QueueId != item.QueueId)
+        {
+            e.Effects = DragDropEffects.None;
+            SetDropIndicators(border, false, false);
+            return;
+        }
+
+        e.Effects = DragDropEffects.Move;
+        e.Handled = true;
+        bool insertBefore = e.GetPosition(border).Y < border.ActualHeight / 2.0;
+        SetDropIndicators(border, insertBefore, !insertBefore);
+    }
+
+    private void QueueRow_DragLeave(object sender, DragEventArgs e)
+    {
+        if (sender is Border border)
+        {
+            SetDropIndicators(border, false, false);
+        }
+    }
+
+    private void QueueRow_Drop(object sender, DragEventArgs e)
+    {
+        if (sender is not Border { DataContext: QueueTrackRowItem item } border) return;
+        SetDropIndicators(border, false, false);
+        if (_ctx is null ||
+            !e.Data.GetDataPresent(QueueDragDataFormat) ||
+            e.Data.GetData(QueueDragDataFormat) is not QueueDragPayload payload ||
+            payload.QueueId != item.QueueId)
+        {
+            return;
+        }
+
+        bool insertBefore = e.GetPosition(border).Y < border.ActualHeight / 2.0;
+        int fromIndex = payload.SourceIndex;
+        int targetIndex = insertBefore
+            ? (fromIndex < item.Index ? item.Index - 1 : item.Index)
+            : (fromIndex < item.Index ? item.Index : item.Index + 1);
+        targetIndex = Math.Clamp(targetIndex, 0, Math.Max(0, item.TotalCount - 1));
+
+        e.Handled = true;
+        if (fromIndex != targetIndex)
+        {
+            _ctx.Services.Player.MoveInQueue(item.QueueId, fromIndex, targetIndex);
+        }
+    }
+
+    private static void SetDropIndicators(Border rowBorder, bool topVisible, bool bottomVisible)
+    {
+        if (rowBorder.Parent is Grid parentGrid)
+        {
+            foreach (var child in parentGrid.Children)
+            {
+                if (child is Border indicator)
                 {
-                    menu.Items.Add(new Separator());
-                    menu.Items.Add(TrackMenuHelper.CreateItem(L.Get("Queues_RemoveFromQueue"), "\uE74D",
-                        () => services.Player.RemoveFromQueue(viewedId, index)));
-                },
-                _ctx.OpenSaveCloudTrack,
-                _ctx.OpenSongInfo,
-                targetQueueId: viewedId);
-
-            row.EnableDragReorder($"queue:{viewedId:D}", index, viewed.TrackIds.Count,
-                (from, to) => services.Player.MoveInQueue(viewedId, from, to));
-            row.AddRowActionButton("\uE74A", L.Get("Common_MoveUp"), () => services.Player.MoveInQueue(viewedId, index, index - 1), index > 0);
-            row.AddRowActionButton("\uE74B", L.Get("Common_MoveDown"), () => services.Player.MoveInQueue(viewedId, index, index + 1), index < viewed.TrackIds.Count - 1);
-            row.AddRowActionButton("\uE711", L.Get("Queues_RemoveFromQueue"), () => services.Player.RemoveFromQueue(viewedId, index));
-
-            TracksStack.Children.Add(row);
+                    if (indicator.Name == "DropTopIndicator")
+                        indicator.Visibility = topVisible ? Visibility.Visible : Visibility.Collapsed;
+                    else if (indicator.Name == "DropBottomIndicator")
+                        indicator.Visibility = bottomVisible ? Visibility.Visible : Visibility.Collapsed;
+                }
+            }
         }
     }
 

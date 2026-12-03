@@ -6,6 +6,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
@@ -61,106 +62,235 @@
             </WrapPanel>
         </Border>
 
-        <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" Padding="24,20">
-            <StackPanel Margin="0,0,0,32">
-                <!-- Album Hero Header -->
-                <Border Background="{DynamicResource CardBackgroundBrush}"
-                        BorderBrush="{DynamicResource ControlBorderBrush}"
-                        BorderThickness="1"
-                        CornerRadius="6"
-                        ClipToBounds="True"
-                        Margin="0,0,0,22">
-                    <Grid>
-                        <Image x:Name="HeroBackdropImage"
-                               Stretch="UniformToFill"
-                               Opacity="0.22"
-                               IsHitTestVisible="False"
-                               Visibility="Collapsed" />
-                        <Border IsHitTestVisible="False">
-                            <Border.Background>
-                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                                    <GradientStop Color="#14FFFFFF" Offset="0" />
-                                    <GradientStop Color="#44000000" Offset="1" />
-                                </LinearGradientBrush>
-                            </Border.Background>
-                        </Border>
-                        <Grid Margin="20">
+        <!-- Album Hero Header -->
+        <Border Grid.Row="2"
+                Background="{DynamicResource CardBackgroundBrush}"
+                BorderBrush="{DynamicResource ControlBorderBrush}"
+                BorderThickness="1"
+                CornerRadius="6"
+                ClipToBounds="True"
+                Margin="24,20,24,14">
+            <Grid>
+                <Image x:Name="HeroBackdropImage"
+                       Stretch="UniformToFill"
+                       Opacity="0.22"
+                       IsHitTestVisible="False"
+                       Visibility="Collapsed" />
+                <Border IsHitTestVisible="False">
+                    <Border.Background>
+                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                            <GradientStop Color="#14FFFFFF" Offset="0" />
+                            <GradientStop Color="#44000000" Offset="1" />
+                        </LinearGradientBrush>
+                    </Border.Background>
+                </Border>
+                <Grid Margin="20">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="180" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <controls:ArtworkImage x:Name="AlbumArt"
+                                           Grid.Column="0"
+                                           Width="180"
+                                           Height="180"
+                                           GlyphSize="48"
+                                           DecodeSize="240" />
+
+                    <StackPanel Grid.Column="1" Margin="24,0,0,0" VerticalAlignment="Bottom">
+                        <TextBlock x:Name="AlbumTitleText"
+                                   FontFamily="{StaticResource Win10Font}"
+                                   FontSize="24"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                   TextWrapping="Wrap" />
+                        <TextBlock x:Name="AlbumArtistText"
+                                   FontFamily="{StaticResource Win10Font}"
+                                   FontSize="15"
+                                   Foreground="{DynamicResource TextSecondaryBrush}"
+                                   Margin="0,4,0,0" />
+                        <TextBlock x:Name="AlbumMetaText"
+                                   FontFamily="{StaticResource Win10Font}"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource TextTertiaryBrush}"
+                                   Margin="0,6,0,16" />
+
+                        <StackPanel Orientation="Horizontal">
+                            <Button Style="{StaticResource Win10PrimaryButtonStyle}"
+                                    Margin="0,0,8,0"
+                                    Click="PlayAll_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE768;" FontFamily="{StaticResource Win10GlyphFont}" FontSize="12" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                    <TextBlock Text="{DynamicResource Str_Common_Play}" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                            <Button Style="{StaticResource Win10ButtonStyle}"
+                                    Margin="0,0,8,0"
+                                    Click="ShuffleAll_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE8B1;" FontFamily="{StaticResource Win10GlyphFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                    <TextBlock Text="{DynamicResource Str_Common_Shuffle}" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="SelectTracksButton"
+                                    Style="{StaticResource Win10ButtonStyle}"
+                                    Margin="0,0,8,0"
+                                    Visibility="Collapsed"
+                                    Click="SelectTracks_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE762;" FontFamily="{StaticResource Win10GlyphFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                    <TextBlock Text="{DynamicResource Str_Select_Select}" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="MoreButton"
+                                    Style="{StaticResource Win10IconButtonStyle}"
+                                    Content="&#xE712;"
+                                    ToolTip="{DynamicResource Str_Common_MoreOptions}"
+                                    AutomationProperties.Name="{DynamicResource Str_Common_MoreOptions}"
+                                    Click="More_Click" />
+                        </StackPanel>
+                    </StackPanel>
+                </Grid>
+            </Grid>
+        </Border>
+
+        <!-- Disc / Track ordered list (Virtualized) -->
+        <ListBox x:Name="TracksList"
+                 Grid.Row="3"
+                 Style="{StaticResource Win10SelectableListBoxStyle}"
+                 SelectionMode="Extended"
+                 Padding="24,0,24,24"
+                 ScrollViewer.CanContentScroll="True"
+                 VirtualizingPanel.IsVirtualizing="True"
+                 VirtualizingPanel.VirtualizationMode="Recycling"
+                 SelectionChanged="TracksList_SelectionChanged"
+                 PreviewKeyDown="TracksList_PreviewKeyDown">
+            <ListBox.ItemTemplate>
+                <DataTemplate>
+                    <Border BorderThickness="1"
+                            CornerRadius="4"
+                            Padding="10,7"
+                            Margin="0,1"
+                            Cursor="Hand"
+                            Opacity="{Binding RowOpacity}"
+                            MouseEnter="TrackRow_MouseEnter"
+                            MouseLeave="TrackRow_MouseLeave"
+                            MouseLeftButtonDown="TrackRow_MouseLeftButtonDown"
+                            MouseLeftButtonUp="TrackRow_MouseLeftButtonUp"
+                            MouseRightButtonUp="TrackRow_MouseRightButtonUp">
+                        <Border.Style>
+                            <Style TargetType="Border">
+                                <Setter Property="Background" Value="{Binding RowBackground}" />
+                                <Setter Property="BorderBrush" Value="Transparent" />
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True">
+                                        <Setter Property="Background" Value="{DynamicResource AccentSubtleBrush}" />
+                                        <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Border.Style>
+                        <Grid>
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="180" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="42" />
                                 <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="56" />
                             </Grid.ColumnDefinitions>
 
-                            <controls:ArtworkImage x:Name="AlbumArt"
-                                                   Grid.Column="0"
-                                                   Width="180"
-                                                   Height="180"
-                                                   GlyphSize="48"
-                                                   DecodeSize="240" />
+                            <Border Grid.Column="0"
+                                    Width="18"
+                                    Height="18"
+                                    Margin="0,0,10,0"
+                                    BorderThickness="2"
+                                    CornerRadius="4"
+                                    VerticalAlignment="Center"
+                                    Visibility="{Binding SelectionCheckVisibility}">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="Background" Value="Transparent" />
+                                        <Setter Property="BorderBrush" Value="{DynamicResource ControlBorderBrush}" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True">
+                                                <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
+                                                <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <TextBlock Text="&#xE73E;"
+                                           FontFamily="{StaticResource Win10GlyphFont}"
+                                           FontSize="11"
+                                           Foreground="{DynamicResource TextOnAccentBrush}"
+                                           HorizontalAlignment="Center"
+                                           VerticalAlignment="Center">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Visibility" Value="Collapsed" />
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True">
+                                                    <Setter Property="Visibility" Value="Visible" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                            </Border>
 
-                            <StackPanel Grid.Column="1" Margin="24,0,0,0" VerticalAlignment="Bottom">
-                                <TextBlock x:Name="AlbumTitleText"
+                            <Rectangle Grid.Column="1"
+                                       Width="3"
+                                       Height="24"
+                                       Margin="0,0,8,0"
+                                       Fill="{DynamicResource AccentBrush}"
+                                       Visibility="{Binding ActiveVisibility}" />
+
+                            <controls:ArtworkImage Grid.Column="2"
+                                                   Width="40"
+                                                   Height="40"
+                                                   GlyphSize="15"
+                                                   DecodeSize="96"
+                                                   ArtworkCache="{Binding ArtworkCache}"
+                                                   ArtworkKey="{Binding ArtworkKey}"
+                                                   ThumbnailCache="{Binding ThumbnailCache}"
+                                                   RemoteArtworkUrl="{Binding RemoteArtworkUrl}" />
+
+                            <StackPanel Grid.Column="3" Margin="12,0,12,0" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding Title}"
                                            FontFamily="{StaticResource Win10Font}"
-                                           FontSize="24"
-                                           FontWeight="SemiBold"
-                                           Foreground="{DynamicResource TextPrimaryBrush}"
-                                           TextWrapping="Wrap" />
-                                <TextBlock x:Name="AlbumArtistText"
-                                           FontFamily="{StaticResource Win10Font}"
-                                           FontSize="15"
-                                           Foreground="{DynamicResource TextSecondaryBrush}"
-                                           Margin="0,4,0,0" />
-                                <TextBlock x:Name="AlbumMetaText"
+                                           FontSize="14"
+                                           FontWeight="{Binding TitleFontWeight}"
+                                           Foreground="{Binding TitleBrush}"
+                                           TextTrimming="CharacterEllipsis" />
+                                <TextBlock Text="{Binding Subtitle}"
                                            FontFamily="{StaticResource Win10Font}"
                                            FontSize="12"
-                                           Foreground="{DynamicResource TextTertiaryBrush}"
-                                           Margin="0,6,0,16" />
-
-                                <StackPanel Orientation="Horizontal">
-                                    <Button Style="{StaticResource Win10PrimaryButtonStyle}"
-                                            Margin="0,0,8,0"
-                                            Click="PlayAll_Click">
-                                        <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="&#xE768;" FontFamily="{StaticResource Win10GlyphFont}" FontSize="12" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                            <TextBlock Text="{DynamicResource Str_Common_Play}" VerticalAlignment="Center" />
-                                        </StackPanel>
-                                    </Button>
-                                    <Button Style="{StaticResource Win10ButtonStyle}"
-                                            Margin="0,0,8,0"
-                                            Click="ShuffleAll_Click">
-                                        <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="&#xE8B1;" FontFamily="{StaticResource Win10GlyphFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                            <TextBlock Text="{DynamicResource Str_Common_Shuffle}" VerticalAlignment="Center" />
-                                        </StackPanel>
-                                    </Button>
-                                    <Button x:Name="SelectTracksButton"
-                                            Style="{StaticResource Win10ButtonStyle}"
-                                            Margin="0,0,8,0"
-                                            Visibility="Collapsed"
-                                            Click="SelectTracks_Click">
-                                        <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="&#xE762;" FontFamily="{StaticResource Win10GlyphFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0" />
-                                            <TextBlock Text="{DynamicResource Str_Select_Select}" VerticalAlignment="Center" />
-                                        </StackPanel>
-                                    </Button>
-                                    <Button x:Name="MoreButton"
-                                            Style="{StaticResource Win10IconButtonStyle}"
-                                            Content="&#xE712;"
-                                            ToolTip="{DynamicResource Str_Common_MoreOptions}"
-                                            AutomationProperties.Name="{DynamicResource Str_Common_MoreOptions}"
-                                            Click="More_Click" />
-                                </StackPanel>
+                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                           TextTrimming="CharacterEllipsis"
+                                           Margin="0,1,0,0" />
                             </StackPanel>
-                        </Grid>
-                    </Grid>
-                </Border>
 
-                <!-- Disc / Track ordered list -->
-                <ListBox x:Name="TracksList"
-                         Style="{StaticResource Win10EmbeddedListBoxStyle}"
-                         SelectionMode="Extended"
-                         SelectionChanged="TracksList_SelectionChanged"
-                         PreviewKeyDown="TracksList_PreviewKeyDown" />
-            </StackPanel>
-        </ScrollViewer>
+                            <TextBlock Grid.Column="4"
+                                       Text="{Binding StateGlyph}"
+                                       Visibility="{Binding StateVisibility}"
+                                       FontFamily="{StaticResource Win10GlyphFont}"
+                                       FontSize="13"
+                                       Foreground="{DynamicResource AccentBrush}"
+                                       VerticalAlignment="Center"
+                                       Margin="0,0,12,0" />
+
+                            <TextBlock Grid.Column="5"
+                                       Text="{Binding DurationText}"
+                                       FontFamily="{StaticResource Win10Font}"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                       VerticalAlignment="Center"
+                                       HorizontalAlignment="Right" />
+                        </Grid>
+                    </Border>
+                </DataTemplate>
+            </ListBox.ItemTemplate>
+        </ListBox>
     </Grid>
 </UserControl>
