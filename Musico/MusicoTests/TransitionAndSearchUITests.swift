@@ -45,139 +45,120 @@ final class TransitionAndSearchUITests: XCTestCase {
         XCTAssertFalse(LibraryView.Section.isForward(from: .albums, to: .songs))
     }
 
-    func testMacToolbarSearchStateButtonExpandAndFocusHandoff() {
+    func testMacToolbarSearchStateSurvivesAppKitCmdFFocusBounce() {
         var state = MacToolbarSearchState()
         XCTAssertFalse(state.shouldShowExpandedBar(isFocused: false, query: ""))
-        XCTAssertFalse(state.shouldRenderVisuallyExpanded(query: ""))
 
-        state.beginExpand()
-        XCTAssertTrue(state.isMounted)
-        XCTAssertTrue(state.isVisualExpanded)
-        XCTAssertTrue(state.isAwaitingFocus)
-        XCTAssertTrue(state.shouldShowExpandedBar(isFocused: false, query: ""))
-        XCTAssertTrue(state.shouldRenderVisuallyExpanded(query: ""))
+        // Cmd+F expands and starts the 500ms focus-protection window.
+        XCTAssertEqual(state.beginExpand(isFocused: false, now: 10.0), .scheduleFocus)
+        XCTAssertTrue(state.isExpanded)
+        XCTAssertTrue(state.isFocusProtected(at: 10.0))
 
-        let navAction = state.syncFromNavigation(presented: true, isFocused: false, query: "")
-        XCTAssertEqual(navAction, .scheduleFocus)
-        XCTAssertTrue(state.isMounted)
-        XCTAssertTrue(state.isVisualExpanded)
-        XCTAssertTrue(state.isAwaitingFocus)
+        // Brief focus acquired on Task.yield() MUST NOT disarm focus protection early.
+        XCTAssertEqual(
+            state.syncFromFocus(wasFocused: false, focused: true, query: "", now: 10.01),
+            .setNavigationPresented(true)
+        )
+        XCTAssertTrue(state.isExpanded)
+        XCTAssertTrue(state.isFocusProtected(at: 10.05))
 
-        // Transient focus bounce during mount must not collapse the bar.
-        let bounceAction = state.syncFromFocus(wasFocused: true, focused: false, query: "")
-        XCTAssertEqual(bounceAction, .none)
-        XCTAssertTrue(state.isMounted)
-        XCTAssertTrue(state.isVisualExpanded)
-        XCTAssertTrue(state.isAwaitingFocus)
+        // Spurious AppKit Cmd+F menu-flash / Liquid Glass toolbar morph blur must NOT collapse
+        // and must instruct SongsView to reassert focus.
+        XCTAssertEqual(
+            state.syncFromFocus(wasFocused: true, focused: false, query: "", now: 10.06),
+            .reassertFocus
+        )
+        XCTAssertTrue(state.isExpanded)
 
-        // Focus acquired clears the handoff guard.
-        let focusAction = state.syncFromFocus(wasFocused: false, focused: true, query: "")
-        XCTAssertEqual(focusAction, .setNavigationPresented(true, animateCollapse: false))
-        XCTAssertTrue(state.isMounted)
-        XCTAssertTrue(state.isVisualExpanded)
-        XCTAssertFalse(state.isAwaitingFocus)
+        // A second bounce within the 500ms window still stays expanded and reasserts focus.
+        XCTAssertEqual(
+            state.syncFromFocus(wasFocused: true, focused: false, query: "", now: 10.20),
+            .reassertFocus
+        )
+        XCTAssertTrue(state.isExpanded)
 
-        // Real blur with empty query starts a two-phase animated collapse.
-        let blurAction = state.syncFromFocus(wasFocused: true, focused: false, query: "")
-        XCTAssertEqual(blurAction, .setNavigationPresented(false, animateCollapse: true))
-        XCTAssertTrue(state.isMounted)
-        XCTAssertFalse(state.isVisualExpanded)
-        XCTAssertFalse(state.shouldRenderVisuallyExpanded(query: ""))
+        // Focus settles cleanly.
+        XCTAssertEqual(
+            state.syncFromFocus(wasFocused: false, focused: true, query: "", now: 10.25),
+            .setNavigationPresented(true)
+        )
+        XCTAssertTrue(state.isExpanded)
 
-        // Completing the collapse unmounts the field back to the native button.
-        state.finishCollapse(isFocused: false, query: "")
-        XCTAssertFalse(state.isMounted)
+        // Real user blur after the 500ms protection window collapses immediately when query is empty.
+        XCTAssertEqual(
+            state.syncFromFocus(wasFocused: true, focused: false, query: "", now: 10.60),
+            .setNavigationPresented(false)
+        )
+        XCTAssertFalse(state.isExpanded)
         XCTAssertFalse(state.shouldShowExpandedBar(isFocused: false, query: ""))
+    }
+
+    func testMacToolbarSearchStateExplicitCollapseWorksImmediatelyDuringProtectionWindow() {
+        var state = MacToolbarSearchState()
+        XCTAssertEqual(state.beginExpand(isFocused: false, now: 10.0), .scheduleFocus)
+        XCTAssertTrue(state.isExpanded)
+        XCTAssertTrue(state.isFocusProtected(at: 10.02))
+
+        // Explicit cancel (xmark / Escape) collapses immediately even 20ms after Cmd+F.
+        state.collapse()
+        XCTAssertFalse(state.isExpanded)
+        XCTAssertNil(state.focusProtectionUntil)
+        XCTAssertFalse(state.isFocusProtected(at: 10.02))
+
+        // A stale late focus event arriving after explicit collapse is rejected via .clearFocus.
+        XCTAssertEqual(
+            state.syncFromFocus(wasFocused: false, focused: true, query: "", now: 10.03),
+            .clearFocus
+        )
+        XCTAssertFalse(state.isExpanded)
     }
 
     func testMacToolbarSearchStateBlurWithNonEmptyQueryStaysExpanded() {
         var state = MacToolbarSearchState()
-        state.beginExpand()
+        state.beginExpand(now: 10.0)
         XCTAssertEqual(
-            state.syncFromFocus(wasFocused: false, focused: true, query: "jazz"),
-            .setNavigationPresented(true, animateCollapse: false)
+            state.syncFromFocus(wasFocused: false, focused: true, query: "jazz", now: 10.02),
+            .setNavigationPresented(true)
         )
 
-        let blurAction = state.syncFromFocus(wasFocused: true, focused: false, query: "jazz")
-        XCTAssertEqual(blurAction, .setNavigationPresented(false, animateCollapse: false))
-        XCTAssertTrue(state.isMounted)
-        XCTAssertTrue(state.isVisualExpanded)
+        let blurAction = state.syncFromFocus(wasFocused: true, focused: false, query: "jazz", now: 11.0)
+        XCTAssertEqual(blurAction, .setNavigationPresented(false))
+        XCTAssertTrue(state.isExpanded)
         XCTAssertTrue(state.shouldShowExpandedBar(isFocused: false, query: "jazz"))
-        XCTAssertTrue(state.shouldRenderVisuallyExpanded(query: "jazz"))
     }
 
     func testMacToolbarSearchStateCmdFAndDismissal() {
         var state = MacToolbarSearchState()
         XCTAssertEqual(
-            state.syncFromNavigation(presented: true, isFocused: false, query: ""),
+            state.syncFromNavigation(presented: true, isFocused: false, query: "", now: 20.0),
             .scheduleFocus
         )
-        XCTAssertTrue(state.isMounted)
-        XCTAssertTrue(state.isVisualExpanded)
-        XCTAssertTrue(state.isAwaitingFocus)
+        XCTAssertTrue(state.isExpanded)
+        XCTAssertTrue(state.isFocusProtected(at: 20.1))
 
-        // Navigation dismissal with empty query starts two-phase collapse; repeated dismissal is a no-op.
+        // Navigation dismissal with empty query collapses immediately and clears focus protection.
         XCTAssertEqual(
-            state.syncFromNavigation(presented: false, isFocused: false, query: ""),
-            .beginAnimatedCollapse
-        )
-        XCTAssertTrue(state.isMounted)
-        XCTAssertFalse(state.isVisualExpanded)
-        XCTAssertFalse(state.isAwaitingFocus)
-        XCTAssertEqual(
-            state.syncFromNavigation(presented: false, isFocused: false, query: ""),
+            state.syncFromNavigation(presented: false, isFocused: false, query: "", now: 20.1),
             .none
         )
-
-        state.finishCollapse(isFocused: false, query: "")
-        XCTAssertFalse(state.isMounted)
+        XCTAssertFalse(state.isExpanded)
+        XCTAssertNil(state.focusProtectionUntil)
 
         // Navigation dismissal with non-empty query keeps expanded.
         XCTAssertEqual(
-            state.syncFromNavigation(presented: true, isFocused: false, query: "city"),
+            state.syncFromNavigation(presented: true, isFocused: false, query: "city", now: 21.0),
             .scheduleFocus
         )
         XCTAssertEqual(
-            state.syncFromNavigation(presented: false, isFocused: false, query: "city"),
+            state.syncFromNavigation(presented: false, isFocused: false, query: "city", now: 21.1),
             .none
         )
-        XCTAssertTrue(state.isMounted)
-        XCTAssertTrue(state.isVisualExpanded)
-        XCTAssertFalse(state.isAwaitingFocus)
+        XCTAssertTrue(state.isExpanded)
 
-        // Explicit collapse begins exit transition and finishCollapse unmounts once query is cleared.
-        state.beginCollapse()
-        XCTAssertTrue(state.isMounted)
-        XCTAssertFalse(state.isVisualExpanded)
-        state.finishCollapse(isFocused: false, query: "")
-        XCTAssertFalse(state.isMounted)
-        XCTAssertFalse(state.isAwaitingFocus)
-    }
-
-    func testMacToolbarSearchStateInterruptsCollapseOnCmdF() {
-        var state = MacToolbarSearchState()
-        state.beginExpand()
-        _ = state.syncFromFocus(wasFocused: false, focused: true, query: "")
-        XCTAssertEqual(
-            state.syncFromFocus(wasFocused: true, focused: false, query: ""),
-            .setNavigationPresented(false, animateCollapse: true)
-        )
-        XCTAssertTrue(state.isMounted)
-        XCTAssertFalse(state.isVisualExpanded)
-
-        // Pressing Cmd+F mid-collapse cancels visual collapse and schedules focus again.
-        XCTAssertEqual(
-            state.syncFromNavigation(presented: true, isFocused: false, query: ""),
-            .scheduleFocus
-        )
-        XCTAssertTrue(state.isMounted)
-        XCTAssertTrue(state.isVisualExpanded)
-        XCTAssertTrue(state.isAwaitingFocus)
-
-        // Any stale finishCollapse call must be ignored while expanded.
-        state.finishCollapse(isFocused: false, query: "")
-        XCTAssertTrue(state.isMounted)
-        XCTAssertTrue(state.isVisualExpanded)
+        // Explicit collapse resets everything.
+        state.collapse()
+        XCTAssertFalse(state.isExpanded)
+        XCTAssertNil(state.focusProtectionUntil)
     }
 
     func testAppNavigationSearchFocusTriggerIsMonotonicAndClearsOnLeavingSongs() {
@@ -220,107 +201,52 @@ final class TransitionAndSearchUITests: XCTestCase {
     func testMacToolbarSearchStateRepeatedCmdFCancelReopenCycles() {
         var state = MacToolbarSearchState()
 
-        for _ in 0..<5 {
+        for cycle in 0..<5 {
+            let t0 = TimeInterval(cycle * 5)
+
             // Cmd+F expand
-            XCTAssertEqual(state.beginExpand(isFocused: false), .scheduleFocus)
-            XCTAssertTrue(state.isMounted)
-            XCTAssertTrue(state.isVisualExpanded)
-            XCTAssertTrue(state.isAwaitingFocus)
+            XCTAssertEqual(state.beginExpand(isFocused: false, now: t0), .scheduleFocus)
+            XCTAssertTrue(state.isExpanded)
 
-            // Focus acquired
+            // Focus acquired -> spurious AppKit bounce -> reasserted -> settled
             XCTAssertEqual(
-                state.syncFromFocus(wasFocused: false, focused: true, query: ""),
-                .setNavigationPresented(true, animateCollapse: false)
+                state.syncFromFocus(wasFocused: false, focused: true, query: "", now: t0 + 0.01),
+                .setNavigationPresented(true)
             )
-            XCTAssertFalse(state.isAwaitingFocus)
-
-            // Pressing Cmd+F while already expanded & focused must not re-arm isAwaitingFocus.
-            XCTAssertEqual(state.beginExpand(isFocused: true), .none)
-            XCTAssertFalse(state.isAwaitingFocus)
-
-            // Cancel via Escape / xmark
-            state.beginCollapse()
-            XCTAssertTrue(state.isMounted)
-            XCTAssertFalse(state.isVisualExpanded)
-            XCTAssertFalse(state.isAwaitingFocus)
-
-            // Late focus-loss callback after beginCollapse() must not restart collapse animation.
             XCTAssertEqual(
-                state.syncFromFocus(wasFocused: true, focused: false, query: ""),
-                .setNavigationPresented(false, animateCollapse: false)
+                state.syncFromFocus(wasFocused: true, focused: false, query: "", now: t0 + 0.06),
+                .reassertFocus
+            )
+            XCTAssertTrue(state.isExpanded)
+            XCTAssertEqual(
+                state.syncFromFocus(wasFocused: false, focused: true, query: "", now: t0 + 0.12),
+                .setNavigationPresented(true)
             )
 
-            // Complete collapse unmount
-            state.finishCollapse(isFocused: false, query: "")
-            XCTAssertFalse(state.isMounted)
-            XCTAssertFalse(state.isVisualExpanded)
-            XCTAssertFalse(state.isAwaitingFocus)
+            // Pressing Cmd+F while already expanded & focused keeps expanded and refreshes protection.
+            XCTAssertEqual(state.beginExpand(isFocused: true, now: t0 + 0.30), .none)
+            XCTAssertTrue(state.isExpanded)
+            XCTAssertTrue(state.isFocusProtected(at: t0 + 0.60))
+
+            // Explicit cancel via Escape / xmark collapses immediately.
+            state.collapse()
+            XCTAssertFalse(state.isExpanded)
             XCTAssertFalse(state.shouldShowExpandedBar(isFocused: false, query: ""))
+
+            // Late blur after explicit collapse is harmless.
+            XCTAssertEqual(
+                state.syncFromFocus(wasFocused: true, focused: false, query: "", now: t0 + 0.65),
+                .setNavigationPresented(false)
+            )
+            XCTAssertFalse(state.isExpanded)
         }
-    }
 
-    func testMacToolbarSearchStateMidCollapseReopenAndBlurDuringHandoff() {
-        var state = MacToolbarSearchState()
-
-        // Expand and focus, then begin collapsing.
-        state.beginExpand()
-        _ = state.syncFromFocus(wasFocused: false, focused: true, query: "")
-        state.beginCollapse()
-        XCTAssertTrue(state.isMounted)
-        XCTAssertFalse(state.isVisualExpanded)
-
-        // Immediate 0ms Cmd+F before UIKit delivers the blur from beginCollapse() re-arms isAwaitingFocus.
-        XCTAssertEqual(state.beginExpand(isFocused: true), .scheduleFocus)
-        XCTAssertTrue(state.isMounted)
-        XCTAssertTrue(state.isVisualExpanded)
-        XCTAssertTrue(state.isAwaitingFocus)
-
-        // The delayed blur from the cancelled collapse must be ignored during handoff.
-        XCTAssertEqual(state.syncFromFocus(wasFocused: true, focused: false, query: ""), .none)
-        XCTAssertTrue(state.isMounted)
-        XCTAssertTrue(state.isVisualExpanded)
-
-        // After handoff window finishes, bar remains open and a fresh Cmd+F still schedules focus
-        // even if navigation.isSearchPresented was already true.
-        state.finishFocusHandoff()
-        XCTAssertFalse(state.isAwaitingFocus)
-        XCTAssertEqual(state.beginExpand(isFocused: false), .scheduleFocus)
-        XCTAssertTrue(state.isMounted)
-        XCTAssertTrue(state.isVisualExpanded)
-        XCTAssertTrue(state.isAwaitingFocus)
-
-        // Mounting with a pre-existing non-empty query keeps collapse smooth when later cleared.
+        // Mounting with a pre-existing non-empty query restores expanded state cleanly.
         var restored = MacToolbarSearchState()
         restored.syncMountedForNonEmptyQuery()
-        XCTAssertTrue(restored.isMounted)
-        XCTAssertTrue(restored.isVisualExpanded)
-        restored.beginCollapse()
-        XCTAssertTrue(restored.isMounted)
-        XCTAssertFalse(restored.isVisualExpanded)
-        restored.finishCollapse(isFocused: false, query: "")
-        XCTAssertFalse(restored.isMounted)
-    }
-
-    func testMacToolbarSearchStateRejectsLateFocusDuringCollapse() {
-        var state = MacToolbarSearchState()
-        state.beginExpand()
-        state.beginCollapse()
-        XCTAssertTrue(state.isMounted)
-        XCTAssertFalse(state.isVisualExpanded)
-
-        // A stale/late focus event arriving while collapsing an empty search bar must be rejected
-        // instead of popping the bar back open or flipping navigation.isSearchPresented back to true.
-        XCTAssertEqual(
-            state.syncFromFocus(wasFocused: false, focused: true, query: ""),
-            .clearFocus
-        )
-        XCTAssertTrue(state.isMounted)
-        XCTAssertFalse(state.isVisualExpanded)
-
-        // Once the collapse timer completes, the field unmounts cleanly.
-        state.finishCollapse(isFocused: false, query: "")
-        XCTAssertFalse(state.isMounted)
-        XCTAssertFalse(state.isVisualExpanded)
+        XCTAssertTrue(restored.isExpanded)
+        restored.collapse()
+        XCTAssertFalse(restored.isExpanded)
     }
 
     #if targetEnvironment(macCatalyst)
