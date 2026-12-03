@@ -47,6 +47,7 @@ final class AppNavigation {
     var searchQuery = ""
     var searchField: SearchField = .keyword
     var isSearchPresented = false
+    var searchFocusTrigger = 0
     var searchSource: SongsSearchSource = .local
     let cloudSearch = CloudSearchController()
 
@@ -80,9 +81,7 @@ final class AppNavigation {
             }
             return
         }
-        if sidebarSelection == .songs && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            isSearchPresented = false
-        }
+        clearEmptySearchPresentationIfLeavingSongs()
         sidebarDetailPath = NavigationPath()
         sidebarSelection = item
     }
@@ -96,6 +95,7 @@ final class AppNavigation {
     }
 
     func navigateToAlbum(_ album: LibraryStore.Album) {
+        clearEmptySearchPresentationIfLeavingSongs()
         showPlayer = false
         selectedTab = .library
         librarySection = .albums
@@ -109,6 +109,7 @@ final class AppNavigation {
     }
 
     func navigateToArtist(_ artist: String) {
+        clearEmptySearchPresentationIfLeavingSongs()
         showPlayer = false
         selectedTab = .library
         librarySection = .artists
@@ -122,6 +123,7 @@ final class AppNavigation {
     }
 
     func navigateToPlaylist(_ ref: PlaylistRef) {
+        clearEmptySearchPresentationIfLeavingSongs()
         showPlayer = false
         selectedTab = .library
         librarySection = .playlists
@@ -135,6 +137,13 @@ final class AppNavigation {
         case .user(let id):
             sidebarDetailPath = NavigationPath()
             sidebarSelection = .playlist(id)
+        }
+    }
+
+    private func clearEmptySearchPresentationIfLeavingSongs() {
+        if (sidebarSelection == .songs || librarySection == .songs)
+            && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            isSearchPresented = false
         }
     }
 
@@ -195,6 +204,7 @@ final class AppNavigation {
         sidebarDetailPath = NavigationPath()
         sidebarSelection = .songs
         isSearchPresented = true
+        searchFocusTrigger += 1
         showPlayer = false
     }
 
@@ -211,6 +221,7 @@ final class AppNavigation {
         sidebarDetailPath = NavigationPath()
         sidebarSelection = .songs
         isSearchPresented = true
+        searchFocusTrigger += 1
         showPlayer = false
     }
 

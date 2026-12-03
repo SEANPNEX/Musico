@@ -8,6 +8,107 @@ enum SongSort: String, CaseIterable, Identifiable {
     var localizedTitle: String { L10n.tr(rawValue) }
 }
 
+struct MacToolbarSearchState: Equatable {
+    enum NavigationSyncAction: Equatable {
+        case none
+        case scheduleFocus
+        case beginAnimatedCollapse
+    }
+
+    enum FocusSyncAction: Equatable {
+        case none
+        case clearFocus
+        case setNavigationPresented(Bool, animateCollapse: Bool)
+    }
+
+    var isMounted = false
+    var isVisualExpanded = false
+    var isAwaitingFocus = false
+
+    func shouldShowExpandedBar(isFocused: Bool, query: String) -> Bool {
+        isMounted || isFocused || !query.isEmpty
+    }
+
+    func shouldRenderVisuallyExpanded(query: String) -> Bool {
+        isVisualExpanded || !query.isEmpty
+    }
+
+    @discardableResult
+    mutating func beginExpand(isFocused: Bool = false) -> NavigationSyncAction {
+        let needsDeferredFocus = !isMounted || !isVisualExpanded || !isFocused
+        isMounted = true
+        isVisualExpanded = true
+        if needsDeferredFocus {
+            isAwaitingFocus = true
+            return .scheduleFocus
+        }
+        isAwaitingFocus = false
+        return .none
+    }
+
+    mutating func syncFromNavigation(presented: Bool, isFocused: Bool, query: String) -> NavigationSyncAction {
+        if presented {
+            return beginExpand(isFocused: isFocused)
+        } else {
+            isAwaitingFocus = false
+            if query.isEmpty && isMounted && isVisualExpanded {
+                isVisualExpanded = false
+                return .beginAnimatedCollapse
+            }
+            return .none
+        }
+    }
+
+    mutating func syncFromFocus(wasFocused: Bool, focused: Bool, query: String) -> FocusSyncAction {
+        if focused {
+            if isMounted && !isVisualExpanded && query.isEmpty {
+                return .clearFocus
+            }
+            isMounted = true
+            isVisualExpanded = true
+            isAwaitingFocus = false
+            return .setNavigationPresented(true, animateCollapse: false)
+        }
+        guard wasFocused && !isAwaitingFocus else {
+            return .none
+        }
+        if query.isEmpty && isMounted {
+            let shouldStartCollapse = isVisualExpanded
+            isVisualExpanded = false
+            return .setNavigationPresented(false, animateCollapse: shouldStartCollapse)
+        }
+        return .setNavigationPresented(false, animateCollapse: false)
+    }
+
+    mutating func syncMountedForNonEmptyQuery() {
+        isMounted = true
+        isVisualExpanded = true
+        isAwaitingFocus = false
+    }
+
+    mutating func beginCollapse() {
+        isMounted = true
+        isAwaitingFocus = false
+        isVisualExpanded = false
+    }
+
+    mutating func finishCollapse(isFocused: Bool, query: String) {
+        guard !isVisualExpanded && !isFocused && query.isEmpty else { return }
+        isMounted = false
+        isAwaitingFocus = false
+    }
+
+    mutating func finishFocusHandoff() {
+        isAwaitingFocus = false
+    }
+
+    mutating func collapseImmediately() {
+        isMounted = false
+        isVisualExpanded = false
+        isAwaitingFocus = false
+    }
+}
+
 struct SongsView: View {
     private static let rowInsets = EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16)
     private struct PreviewTarget: Identifiable {
@@ -36,7 +137,10 @@ struct SongsView: View {
     @State private var isSelecting = false
     @State private var selectedTrackIDs: Set<String> = []
     @State private var batchEditTarget: BatchTagEditTarget?
-    @State private var isMacSearchExpanded = false
+    @State private var macSearchState = MacToolbarSearchState()
+    @State private var macSearchFocusGeneration = 0
+    @State private var macSearchCollapseGeneration = 0
+    @State private var lastHandledSearchFocusTrigger = 0
     @FocusState private var isSearchFieldFocused: Bool
 
     private var activeSearchExtensions: [CloudSearchExtensionDescriptor] {
@@ -61,7 +165,7 @@ struct SongsView: View {
     }
 
     private var shouldShowMacExpandedBar: Bool {
-        isMacSearchExpanded || isSearchFieldFocused || !navigation.searchQuery.isEmpty
+        macSearchState.shouldShowExpandedBar(isFocused: isSearchFieldFocused, query: navigation.searchQuery)
     }
 
     private var songs: [Track] {
@@ -134,26 +238,52 @@ struct SongsView: View {
         }
         .navigationTitle(L10n.tr("Songs"))
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: navigation.searchFocusTrigger) { _, trigger in
+            handleSearchFocusTrigger(trigger)
+        }
         .onChange(of: navigation.isSearchPresented) { _, presented in
             syncFocusFromNavigation(presented: presented)
         }
-        .onChange(of: isSearchFieldFocused) { _, focused in
-            syncNavigationFromFocus(focused: focused)
+        .onChange(of: isSearchFieldFocused) { oldFocused, focused in
+            syncNavigationFromFocus(wasFocused: oldFocused, focused: focused)
         }
         .animation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion), value: sort)
         .animation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion), value: trimmedQuery)
         .animation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion), value: navigation.searchSource)
-        #if targetEnvironment(macCatalyst)
-        .animation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion), value: shouldShowMacExpandedBar)
-        #endif
         .toolbar {
             #if targetEnvironment(macCatalyst)
-            ToolbarItem(placement: .topBarTrailing) {
-                macToolbarSearchCapsule(
-                    text: searchTextBinding,
-                    selectedExtension: selectedExt,
-                    cloudSearch: cloudSearch
-                )
+            if shouldShowMacExpandedBar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    MacToolbarSearchFieldView(
+                        searchPrompt: searchPrompt,
+                        text: searchTextBinding,
+                        isExpanded: macSearchState.shouldRenderVisuallyExpanded(query: navigation.searchQuery),
+                        isQueryEmpty: navigation.searchQuery.isEmpty,
+                        accentColor: themeManager.accentColor,
+                        colorScheme: colorScheme,
+                        reduceMotion: reduceMotion,
+                        isSearchFieldFocused: $isSearchFieldFocused,
+                        onSubmit: {
+                            if let selectedExt {
+                                cloudSearch.submitSearch(
+                                    query: trimmedQuery,
+                                    descriptor: selectedExt,
+                                    extensionStore: extensionStore
+                                )
+                            }
+                        },
+                        onCollapse: {
+                            collapseMacSearch()
+                        }
+                    )
+                }
+            } else {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L10n.tr("Search"), systemImage: "magnifyingglass") {
+                        expandMacSearch()
+                    }
+                    .help(L10n.tr("Search"))
+                }
             }
             #endif
 
@@ -233,10 +363,37 @@ struct SongsView: View {
         }
         .onAppear {
             cloudSearch.reconcileActiveExtensions(searchExtensions, navigation: navigation)
+            lastHandledSearchFocusTrigger = navigation.searchFocusTrigger
             if navigation.isSearchPresented {
+                #if targetEnvironment(macCatalyst)
+                expandMacSearch()
+                #else
                 syncFocusFromNavigation(presented: true)
+                #endif
+            } else {
+                #if targetEnvironment(macCatalyst)
+                if !navigation.searchQuery.isEmpty {
+                    macSearchState.syncMountedForNonEmptyQuery()
+                } else if macSearchState.isMounted {
+                    macSearchFocusGeneration += 1
+                    macSearchCollapseGeneration += 1
+                    macSearchState.collapseImmediately()
+                }
+                #endif
             }
         }
+        #if targetEnvironment(macCatalyst)
+        .onDisappear {
+            macSearchFocusGeneration += 1
+            macSearchCollapseGeneration += 1
+            if isSearchFieldFocused {
+                isSearchFieldFocused = false
+            }
+            if !navigation.isSearchPresented && navigation.searchQuery.isEmpty {
+                macSearchState.collapseImmediately()
+            }
+        }
+        #endif
         .onChange(of: searchExtensions) { _, updated in
             cloudSearch.reconcileActiveExtensions(updated, navigation: navigation)
         }
@@ -285,147 +442,261 @@ struct SongsView: View {
         }
     }
 
+    private func handleSearchFocusTrigger(_ trigger: Int) {
+        guard trigger != lastHandledSearchFocusTrigger else { return }
+        lastHandledSearchFocusTrigger = trigger
+        #if targetEnvironment(macCatalyst)
+        expandMacSearch()
+        #else
+        syncFocusFromNavigation(presented: true)
+        #endif
+    }
+
     private func syncFocusFromNavigation(presented: Bool) {
         #if targetEnvironment(macCatalyst)
         if presented {
-            let wasExpanded = shouldShowMacExpandedBar
-            isMacSearchExpanded = true
-            if wasExpanded {
-                if !isSearchFieldFocused {
-                    isSearchFieldFocused = true
-                }
-            } else {
-                DispatchQueue.main.async {
-                    if navigation.isSearchPresented {
-                        isSearchFieldFocused = true
-                    }
-                }
+            expandMacSearch()
+        } else {
+            macSearchFocusGeneration += 1
+            if isSearchFieldFocused {
+                isSearchFieldFocused = false
             }
-            return
-        }
-        if isSearchFieldFocused {
-            isSearchFieldFocused = false
+            let action = withAnimation(macSearchCollapseAnimation) {
+                macSearchState.syncFromNavigation(
+                    presented: false,
+                    isFocused: false,
+                    query: navigation.searchQuery
+                )
+            }
+            if action == .beginAnimatedCollapse {
+                scheduleMacSearchCollapse()
+            }
         }
         #else
-        if presented {
-            isMacSearchExpanded = true
-        }
         if isSearchFieldFocused != presented {
             isSearchFieldFocused = presented
         }
         #endif
     }
 
-    private func syncNavigationFromFocus(focused: Bool) {
+    private func syncNavigationFromFocus(wasFocused: Bool, focused: Bool) {
+        #if targetEnvironment(macCatalyst)
+        let action = withAnimation(focused ? macSearchExpandAnimation : macSearchCollapseAnimation) {
+            macSearchState.syncFromFocus(
+                wasFocused: wasFocused,
+                focused: focused,
+                query: navigation.searchQuery
+            )
+        }
+        switch action {
+        case .none:
+            break
+        case .clearFocus:
+            if isSearchFieldFocused {
+                isSearchFieldFocused = false
+            }
+        case .setNavigationPresented(let desiredPresented, let animateCollapse):
+            if desiredPresented {
+                macSearchCollapseGeneration += 1
+            } else {
+                macSearchFocusGeneration += 1
+            }
+            if navigation.isSearchPresented != desiredPresented {
+                navigation.isSearchPresented = desiredPresented
+            }
+            if animateCollapse {
+                scheduleMacSearchCollapse()
+            }
+        }
+        #else
         if navigation.isSearchPresented != focused {
             navigation.isSearchPresented = focused
         }
-        if !focused && navigation.searchQuery.isEmpty {
-            isMacSearchExpanded = false
-        }
+        #endif
+    }
+
+    #if targetEnvironment(macCatalyst)
+    private var macSearchExpandAnimation: Animation {
+        reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.24, dampingFraction: 0.88)
+    }
+
+    private var macSearchCollapseAnimation: Animation {
+        reduceMotion ? .easeOut(duration: 0.14) : .easeOut(duration: 0.18)
+    }
+
+    private var macSearchCollapseDuration: Duration {
+        reduceMotion ? .milliseconds(150) : .milliseconds(190)
     }
 
     private func expandMacSearch() {
-        withAnimation(reduceMotion ? .none : .snappy(duration: 0.24, extraBounce: 0.04)) {
-            isMacSearchExpanded = true
+        macSearchCollapseGeneration += 1
+        let action = withAnimation(macSearchExpandAnimation) {
+            macSearchState.beginExpand(isFocused: isSearchFieldFocused)
+        }
+        if !navigation.isSearchPresented {
             navigation.isSearchPresented = true
         }
-        DispatchQueue.main.async {
-            isSearchFieldFocused = true
+        if action == .scheduleFocus {
+            scheduleMacSearchFocus()
+        }
+    }
+
+    private func scheduleMacSearchFocus() {
+        macSearchFocusGeneration += 1
+        let generation = macSearchFocusGeneration
+        Task { @MainActor in
+            await Task.yield()
+            if generation == macSearchFocusGeneration
+                && macSearchState.isMounted
+                && macSearchState.isVisualExpanded
+                && !isSearchFieldFocused {
+                isSearchFieldFocused = true
+            }
+            try? await Task.sleep(for: .milliseconds(60))
+            if generation == macSearchFocusGeneration
+                && macSearchState.isMounted
+                && macSearchState.isVisualExpanded
+                && macSearchState.isAwaitingFocus
+                && !isSearchFieldFocused {
+                isSearchFieldFocused = true
+            }
+            try? await Task.sleep(for: .milliseconds(120))
+            if generation == macSearchFocusGeneration {
+                macSearchState.finishFocusHandoff()
+            }
+        }
+    }
+
+    private func scheduleMacSearchCollapse() {
+        macSearchCollapseGeneration += 1
+        let generation = macSearchCollapseGeneration
+        let duration = macSearchCollapseDuration
+        Task { @MainActor in
+            try? await Task.sleep(for: duration)
+            guard generation == macSearchCollapseGeneration else { return }
+            if !macSearchState.isVisualExpanded && navigation.searchQuery.isEmpty && isSearchFieldFocused {
+                isSearchFieldFocused = false
+            }
+            withAnimation(macSearchCollapseAnimation) {
+                macSearchState.finishCollapse(
+                    isFocused: isSearchFieldFocused,
+                    query: navigation.searchQuery
+                )
+            }
         }
     }
 
     private func collapseMacSearch() {
-        withAnimation(reduceMotion ? .none : .snappy(duration: 0.2, extraBounce: 0)) {
-            navigation.updateSearchQueryFromUser("")
-            isSearchFieldFocused = false
-            navigation.isSearchPresented = false
-            isMacSearchExpanded = false
+        let wasVisible = shouldShowMacExpandedBar
+        macSearchFocusGeneration += 1
+        navigation.updateSearchQueryFromUser("")
+        isSearchFieldFocused = false
+        navigation.isSearchPresented = false
+        guard wasVisible else {
+            macSearchCollapseGeneration += 1
+            macSearchState.collapseImmediately()
+            return
         }
+        withAnimation(macSearchCollapseAnimation) {
+            macSearchState.beginCollapse()
+        }
+        scheduleMacSearchCollapse()
     }
 
-    // MARK: - macOS Toolbar Search Capsule
+    // MARK: - macOS Toolbar Search Field
 
-    #if targetEnvironment(macCatalyst)
-    @ViewBuilder
-    private func macToolbarSearchCapsule(
-        text: Binding<String>,
-        selectedExtension: CloudSearchExtensionDescriptor?,
-        cloudSearch: CloudSearchController
-    ) -> some View {
-        if shouldShowMacExpandedBar {
+    private struct MacToolbarSearchFieldView: View {
+        let searchPrompt: String
+        let text: Binding<String>
+        let isExpanded: Bool
+        let isQueryEmpty: Bool
+        let accentColor: Color
+        let colorScheme: ColorScheme
+        let reduceMotion: Bool
+        let isSearchFieldFocused: FocusState<Bool>.Binding
+        let onSubmit: () -> Void
+        let onCollapse: () -> Void
+
+        @State private var hasEntered = false
+
+        private var isVisuallyOpen: Bool {
+            hasEntered && isExpanded
+        }
+
+        private var expandAnimation: Animation {
+            reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.24, dampingFraction: 0.88)
+        }
+
+        private var collapseAnimation: Animation {
+            reduceMotion ? .easeOut(duration: 0.14) : .easeOut(duration: 0.18)
+        }
+
+        var body: some View {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.body.weight(.medium))
-                    .foregroundStyle(themeManager.accentColor)
+                    .foregroundStyle(accentColor)
 
                 TextField(searchPrompt, text: text)
                     .textFieldStyle(.plain)
-                    .focused($isSearchFieldFocused)
-                    .frame(
-                        minWidth: shouldShowMacExpandedBar ? 160 : 0,
-                        idealWidth: shouldShowMacExpandedBar ? 220 : 0,
-                        maxWidth: shouldShowMacExpandedBar ? 260 : 0
-                    )
-                    .opacity(shouldShowMacExpandedBar ? 1 : 0)
-                    .onSubmit {
-                        if let selectedExtension {
-                            cloudSearch.submitSearch(
-                                query: trimmedQuery,
-                                descriptor: selectedExtension,
-                                extensionStore: extensionStore
-                            )
-                        }
+                    .focused(isSearchFieldFocused)
+                    .frame(minWidth: 160, idealWidth: 220, maxWidth: 260)
+                    .onSubmit(onSubmit)
+                    .onKeyPress(.escape) {
+                        onCollapse()
+                        return .handled
                     }
 
-                if !navigation.searchQuery.isEmpty {
-                    Button {
-                        collapseMacSearch()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 7, weight: .bold))
-                            .foregroundStyle(colorScheme == .dark ? Color.black.opacity(0.85) : .white)
-                            .frame(width: 16, height: 16)
-                            .background(Color.secondary.opacity(0.85), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(L10n.tr("Clear Filter"))
-                } else {
-                    Button {
-                        collapseMacSearch()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 7, weight: .bold))
-                            .foregroundStyle(colorScheme == .dark ? Color.black.opacity(0.75) : .white)
-                            .frame(width: 16, height: 16)
-                            .background(Color.secondary.opacity(0.25), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(L10n.tr("Close Search"))
+                Button(action: onCollapse) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 7, weight: .bold))
+                        .foregroundStyle(
+                            colorScheme == .dark
+                                ? Color.black.opacity(isQueryEmpty ? 0.75 : 0.85)
+                                : .white
+                        )
+                        .frame(width: 16, height: 16)
+                        .background(
+                            Color.secondary.opacity(isQueryEmpty ? 0.25 : 0.85),
+                            in: Circle()
+                        )
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
                 }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(isQueryEmpty ? L10n.tr("Close Search") : L10n.tr("Clear Filter"))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .contentShape(Capsule())
-            .transition(
-                reduceMotion
-                    ? .opacity
-                    : .asymmetric(
-                        insertion: .opacity.combined(with: .scale(scale: 0.94, anchor: .trailing)),
-                        removal: .opacity.combined(with: .scale(scale: 0.96, anchor: .trailing))
-                    )
+            .allowsHitTesting(isExpanded)
+            .opacity(isVisuallyOpen ? 1 : (hasEntered ? 0 : 0.01))
+            .scaleEffect(
+                x: (reduceMotion || isVisuallyOpen) ? 1 : (hasEntered ? 0.94 : 0.92),
+                y: (reduceMotion || isVisuallyOpen) ? 1 : 0.96,
+                anchor: .trailing
             )
-        } else {
-            Button {
-                expandMacSearch()
-            } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(themeManager.accentColor)
+            .offset(x: (reduceMotion || isVisuallyOpen) ? 0 : (hasEntered ? 8 : 10))
+            .animation(isVisuallyOpen ? expandAnimation : collapseAnimation, value: isVisuallyOpen)
+            .onAppear {
+                triggerEnterIfNeeded()
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(L10n.tr("Search"))
-            .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.92)))
+            .onChange(of: isExpanded) { _, expanded in
+                if expanded && !hasEntered {
+                    withAnimation(expandAnimation) {
+                        hasEntered = true
+                    }
+                }
+            }
+        }
+
+        private func triggerEnterIfNeeded() {
+            guard !hasEntered else { return }
+            DispatchQueue.main.async {
+                guard !hasEntered else { return }
+                withAnimation(expandAnimation) {
+                    hasEntered = true
+                }
+            }
         }
     }
     #endif
