@@ -84,11 +84,16 @@ final class TransitionAndSearchUITests: XCTestCase {
         )
         XCTAssertTrue(state.isExpanded)
 
-        // Real user blur after the 500ms protection window collapses immediately when query is empty.
+        // Focus loss after the 500ms protection window must NOT auto-collapse on Mac Catalyst.
         XCTAssertEqual(
             state.syncFromFocus(wasFocused: true, focused: false, query: "", now: 10.60),
-            .setNavigationPresented(false)
+            .none
         )
+        XCTAssertTrue(state.isExpanded)
+        XCTAssertTrue(state.shouldShowExpandedBar(isFocused: false, query: ""))
+
+        // Explicit collapse resets expanded state immediately.
+        state.collapse()
         XCTAssertFalse(state.isExpanded)
         XCTAssertFalse(state.shouldShowExpandedBar(isFocused: false, query: ""))
     }
@@ -122,9 +127,52 @@ final class TransitionAndSearchUITests: XCTestCase {
         )
 
         let blurAction = state.syncFromFocus(wasFocused: true, focused: false, query: "jazz", now: 11.0)
-        XCTAssertEqual(blurAction, .setNavigationPresented(false))
+        XCTAssertEqual(blurAction, .none)
         XCTAssertTrue(state.isExpanded)
         XCTAssertTrue(state.shouldShowExpandedBar(isFocused: false, query: "jazz"))
+    }
+
+    func testMacToolbarSearchStateExpandedCapsuleWidthClamping() {
+        XCTAssertEqual(
+            MacToolbarSearchState.expandedCapsuleWidth(forContainerWidth: 0, showsTrailingActions: true),
+            MacToolbarSearchState.maxExpandedCapsuleWidth
+        )
+        XCTAssertEqual(
+            MacToolbarSearchState.expandedCapsuleWidth(forContainerWidth: -100, showsTrailingActions: false),
+            MacToolbarSearchState.maxExpandedCapsuleWidth
+        )
+        XCTAssertEqual(
+            MacToolbarSearchState.expandedCapsuleWidth(forContainerWidth: .nan, showsTrailingActions: true),
+            MacToolbarSearchState.maxExpandedCapsuleWidth
+        )
+        XCTAssertEqual(
+            MacToolbarSearchState.expandedCapsuleWidth(forContainerWidth: .infinity, showsTrailingActions: true),
+            MacToolbarSearchState.maxExpandedCapsuleWidth
+        )
+        XCTAssertEqual(
+            MacToolbarSearchState.expandedCapsuleWidth(forContainerWidth: 1000, showsTrailingActions: true),
+            240
+        )
+        XCTAssertEqual(
+            MacToolbarSearchState.expandedCapsuleWidth(forContainerWidth: 1000, showsTrailingActions: false),
+            240
+        )
+        XCTAssertEqual(
+            MacToolbarSearchState.expandedCapsuleWidth(forContainerWidth: 460, showsTrailingActions: true),
+            180
+        )
+        XCTAssertEqual(
+            MacToolbarSearchState.expandedCapsuleWidth(forContainerWidth: 460, showsTrailingActions: false),
+            240
+        )
+        XCTAssertEqual(
+            MacToolbarSearchState.expandedCapsuleWidth(forContainerWidth: 360, showsTrailingActions: true),
+            140
+        )
+        XCTAssertEqual(
+            MacToolbarSearchState.expandedCapsuleWidth(forContainerWidth: 220, showsTrailingActions: false),
+            140
+        )
     }
 
     func testMacToolbarSearchStateCmdFAndDismissal() {
@@ -236,7 +284,7 @@ final class TransitionAndSearchUITests: XCTestCase {
             // Late blur after explicit collapse is harmless.
             XCTAssertEqual(
                 state.syncFromFocus(wasFocused: true, focused: false, query: "", now: t0 + 0.65),
-                .setNavigationPresented(false)
+                .none
             )
             XCTAssertFalse(state.isExpanded)
         }
@@ -666,6 +714,141 @@ final class TransitionAndSearchUITests: XCTestCase {
         try await waitUntil("Post-collapse Cmd+F should expand and mount a visible UITextField") {
             window.layoutIfNeeded()
             return navigation.isSearchPresented && self.hasVisibleMountedTextField(in: window)
+        }
+    }
+
+    func testMacCatalystSearchFieldWidthIsStrictlyBoundedAndDoesNotCollapseOnBlur() async throws {
+        let stores = try await makeStores(withSampleTrack: true)
+        defer { stores.player.shutdown() }
+
+        let longQuery = String(repeating: "a", count: 60)
+
+        // Wide window (1000x700): expanded capsule must stay <= 240pt (+12pt tolerance) even with long query,
+        // and resigning first responder past the 500ms protection window must NOT collapse it.
+        let wideNav = AppNavigation()
+        wideNav.selectedTab = .library
+        wideNav.librarySection = .songs
+        wideNav.searchSource = .local
+
+        let wideWindow = try hostInWindow(
+            NavigationStack {
+                SongsView()
+                    .environment(stores.library)
+                    .environment(stores.player)
+                    .environment(stores.queues)
+                    .environment(stores.history)
+                    .environment(\.appNavigation, wideNav)
+            },
+            size: CGSize(width: 1000, height: 700)
+        )
+        defer { tearDownWindow(wideWindow) }
+
+        try await waitUntil("Wide SongsView toolbar should settle before Cmd+F") {
+            wideWindow.layoutIfNeeded()
+            return self.collectTrailingBarButtonItems(in: wideWindow).contains(where: { self.isSearchBarButtonItem($0) })
+        }
+
+        wideNav.openSearchFocus()
+        try await waitUntil("Wide Cmd+F should mount visible UITextField") {
+            wideWindow.layoutIfNeeded()
+            return wideNav.isSearchPresented && self.hasVisibleMountedTextField(in: wideWindow)
+        }
+
+        wideNav.updateSearchQueryFromUser(longQuery)
+        try await Task.sleep(for: .milliseconds(150))
+        wideWindow.layoutIfNeeded()
+
+        let wideMaxAllowed = MacToolbarSearchState.maxExpandedCapsuleWidth + 12
+        let wideTextField = try XCTUnwrap(collectAllTextFields(in: wideWindow).first)
+        XCTAssertGreaterThan(wideTextField.frame.width, 0)
+        XCTAssertLessThanOrEqual(
+            wideTextField.frame.width,
+            wideMaxAllowed,
+            "Wide search UITextField width (\(wideTextField.frame.width)) exceeded hard cap \(wideMaxAllowed)"
+        )
+        if let wideCustomView = collectTrailingBarButtonItems(in: wideWindow)
+            .compactMap(\.customView)
+            .first(where: { !collectViews(UITextField.self, in: $0).isEmpty }) {
+            XCTAssertGreaterThan(wideCustomView.frame.width, 0)
+            XCTAssertLessThanOrEqual(
+                wideCustomView.frame.width,
+                wideMaxAllowed,
+                "Wide toolbar search customView width (\(wideCustomView.frame.width)) exceeded hard cap \(wideMaxAllowed)"
+            )
+        }
+
+        // Clear query, resign first responder, and wait past the 500ms focus-protection window:
+        // search bar must remain open until explicitly dismissed.
+        wideNav.updateSearchQueryFromUser("")
+        _ = wideTextField.resignFirstResponder()
+        try await Task.sleep(for: .milliseconds(600))
+        wideWindow.layoutIfNeeded()
+        XCTAssertTrue(wideNav.isSearchPresented, "Resigning focus must not collapse Mac Catalyst search")
+        XCTAssertTrue(hasVisibleMountedTextField(in: wideWindow), "UITextField must remain mounted after blur")
+
+        // Explicit dismissal collapses back to the native Search UIBarButtonItem.
+        wideNav.isSearchPresented = false
+        try await waitUntil("Explicit dismissal should restore native Search toolbar button") {
+            wideWindow.layoutIfNeeded()
+            let item = self.collectTrailingBarButtonItems(in: wideWindow).first(where: { self.isSearchBarButtonItem($0) })
+            return item != nil && item?.customView == nil && self.collectAllTextFields(in: wideWindow).isEmpty
+        }
+
+        // Narrow window (460x700): expanded capsule must clamp to narrow container width (180pt + 12pt tolerance).
+        let narrowNav = AppNavigation()
+        narrowNav.selectedTab = .library
+        narrowNav.librarySection = .songs
+        narrowNav.searchSource = .local
+
+        let narrowWindow = try hostInWindow(
+            NavigationStack {
+                SongsView()
+                    .environment(stores.library)
+                    .environment(stores.player)
+                    .environment(stores.queues)
+                    .environment(stores.history)
+                    .environment(\.appNavigation, narrowNav)
+            }
+            .frame(width: 460, height: 700),
+            size: CGSize(width: 460, height: 700)
+        )
+        defer { tearDownWindow(narrowWindow) }
+
+        try await waitUntil("Narrow SongsView toolbar should settle before Cmd+F") {
+            narrowWindow.layoutIfNeeded()
+            return self.collectTrailingBarButtonItems(in: narrowWindow).contains(where: { self.isSearchBarButtonItem($0) })
+        }
+
+        narrowNav.openSearchFocus()
+        try await waitUntil("Narrow Cmd+F should mount visible UITextField") {
+            narrowWindow.layoutIfNeeded()
+            return narrowNav.isSearchPresented && self.hasVisibleMountedTextField(in: narrowWindow)
+        }
+
+        narrowNav.updateSearchQueryFromUser(longQuery)
+        try await Task.sleep(for: .milliseconds(150))
+        narrowWindow.layoutIfNeeded()
+
+        let narrowMaxAllowed = MacToolbarSearchState.expandedCapsuleWidth(
+            forContainerWidth: 460,
+            showsTrailingActions: true
+        ) + 12
+        let narrowTextField = try XCTUnwrap(collectAllTextFields(in: narrowWindow).first)
+        XCTAssertGreaterThan(narrowTextField.frame.width, 0)
+        XCTAssertLessThanOrEqual(
+            narrowTextField.frame.width,
+            narrowMaxAllowed,
+            "Narrow search UITextField width (\(narrowTextField.frame.width)) exceeded narrow cap \(narrowMaxAllowed)"
+        )
+        if let narrowCustomView = collectTrailingBarButtonItems(in: narrowWindow)
+            .compactMap(\.customView)
+            .first(where: { !collectViews(UITextField.self, in: $0).isEmpty }) {
+            XCTAssertGreaterThan(narrowCustomView.frame.width, 0)
+            XCTAssertLessThanOrEqual(
+                narrowCustomView.frame.width,
+                narrowMaxAllowed,
+                "Narrow toolbar search customView width (\(narrowCustomView.frame.width)) exceeded narrow cap \(narrowMaxAllowed)"
+            )
         }
     }
 

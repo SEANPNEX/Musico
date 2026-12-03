@@ -59,6 +59,10 @@ struct LibraryView: View {
         }
         .onChange(of: navigation.librarySection) { oldValue, newValue in
             guard oldValue != newValue else { return }
+            if oldValue == .songs && newValue != .songs
+                && navigation.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                navigation.isSearchPresented = false
+            }
             if lastObservedSection != newValue {
                 transitionForward = Section.isForward(from: lastObservedSection, to: newValue)
                 lastObservedSection = newValue
@@ -71,6 +75,10 @@ struct LibraryView: View {
                     get: { navigation.librarySection },
                     set: { newValue in
                         guard newValue != navigation.librarySection else { return }
+                        if navigation.librarySection == .songs && newValue != .songs
+                            && navigation.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            navigation.isSearchPresented = false
+                        }
                         transitionForward = Section.isForward(from: navigation.librarySection, to: newValue)
                         lastObservedSection = newValue
                         storedSection = newValue

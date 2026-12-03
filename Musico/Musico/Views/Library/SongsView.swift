@@ -10,6 +10,20 @@ enum SongSort: String, CaseIterable, Identifiable {
 
 struct MacToolbarSearchState: Equatable {
     static let focusProtectionDuration: TimeInterval = 0.50
+    static let maxExpandedCapsuleWidth: CGFloat = 240
+    static let minExpandedCapsuleWidth: CGFloat = 140
+
+    static func expandedCapsuleWidth(
+        forContainerWidth containerWidth: CGFloat,
+        showsTrailingActions: Bool
+    ) -> CGFloat {
+        guard containerWidth.isFinite, containerWidth > 0 else {
+            return maxExpandedCapsuleWidth
+        }
+        let reservedChrome: CGFloat = showsTrailingActions ? 280 : 140
+        let available = containerWidth - reservedChrome
+        return min(maxExpandedCapsuleWidth, max(minExpandedCapsuleWidth, available))
+    }
 
     enum ExpandAction: Equatable {
         case none
@@ -78,14 +92,7 @@ struct MacToolbarSearchState: Equatable {
         if isExpanded && isFocusProtected(at: now) {
             return .reassertFocus
         }
-        guard wasFocused else {
-            return .none
-        }
-        if query.isEmpty {
-            isExpanded = false
-            focusProtectionUntil = nil
-        }
-        return .setNavigationPresented(false)
+        return .none
     }
 
     mutating func syncMountedForNonEmptyQuery() {
@@ -130,6 +137,9 @@ struct SongsView: View {
     @State private var macSearchState = MacToolbarSearchState()
     @State private var macSearchFocusGeneration = 0
     @State private var lastHandledSearchFocusTrigger = 0
+    #if targetEnvironment(macCatalyst)
+    @State private var macContainerWidth: CGFloat = 0
+    #endif
     @FocusState private var isSearchFieldFocused: Bool
 
     private var activeSearchExtensions: [CloudSearchExtensionDescriptor] {
@@ -225,6 +235,13 @@ struct SongsView: View {
                 }
             }
         }
+        #if targetEnvironment(macCatalyst)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            macContainerWidth = newWidth
+        }
+        #endif
         .navigationTitle(L10n.tr("Songs"))
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: navigation.searchFocusTrigger) { _, trigger in
@@ -242,11 +259,17 @@ struct SongsView: View {
         .toolbar {
             #if targetEnvironment(macCatalyst)
             if shouldShowMacExpandedBar {
+                let showsTrailingActions = !isCloudMode && !library.tracks.isEmpty
+                let capsuleWidth = MacToolbarSearchState.expandedCapsuleWidth(
+                    forContainerWidth: macContainerWidth,
+                    showsTrailingActions: showsTrailingActions
+                )
                 ToolbarItem(placement: .topBarTrailing) {
                     MacToolbarSearchFieldView(
                         searchPrompt: searchPrompt,
                         text: searchTextBinding,
                         isQueryEmpty: navigation.searchQuery.isEmpty,
+                        capsuleWidth: capsuleWidth,
                         accentColor: themeManager.accentColor,
                         colorScheme: colorScheme,
                         reduceMotion: reduceMotion,
@@ -551,6 +574,7 @@ struct SongsView: View {
         let searchPrompt: String
         let text: Binding<String>
         let isQueryEmpty: Bool
+        let capsuleWidth: CGFloat
         let accentColor: Color
         let colorScheme: ColorScheme
         let reduceMotion: Bool
@@ -569,11 +593,13 @@ struct SongsView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.body.weight(.medium))
                     .foregroundStyle(accentColor)
+                    .fixedSize()
 
                 TextField(searchPrompt, text: text)
                     .textFieldStyle(.plain)
+                    .lineLimit(1)
                     .focused(isSearchFieldFocused)
-                    .frame(minWidth: 160, idealWidth: 220, maxWidth: 260)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                     .onSubmit(onSubmit)
                     .onKeyPress(.escape) {
                         onCollapse()
@@ -597,10 +623,14 @@ struct SongsView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.borderless)
+                .fixedSize()
                 .accessibilityLabel(isQueryEmpty ? L10n.tr("Close Search") : L10n.tr("Clear Filter"))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
+            .frame(width: capsuleWidth)
+            .fixedSize(horizontal: true, vertical: false)
+            .clipped()
             .opacity(hasEntered ? 1 : 0.4)
             .offset(x: (reduceMotion || hasEntered) ? 0 : 6)
             .animation(expandAnimation, value: hasEntered)
