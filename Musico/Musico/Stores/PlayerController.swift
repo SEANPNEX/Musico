@@ -31,6 +31,27 @@ struct RemovedQueueEntry: Sendable, Equatable {
     }
 }
 
+struct DeletedQueueEntry: Sendable, Equatable {
+    let record: DeletedQueueRecord
+    let wasPlaying: Bool
+    let ephemeralTracks: [Track]
+
+    var queue: PlayQueue { record.queue }
+    var index: Int { record.index }
+    var wasActive: Bool { record.wasActive }
+    var wasViewed: Bool { record.wasViewed }
+
+    init(
+        record: DeletedQueueRecord,
+        wasPlaying: Bool,
+        ephemeralTracks: [Track] = []
+    ) {
+        self.record = record
+        self.wasPlaying = wasPlaying
+        self.ephemeralTracks = ephemeralTracks
+    }
+}
+
 /// Drives playback from the active queue and talks to the system: audio session,
 /// lock-screen controls, Now Playing info, sleep timer.
 @MainActor @Observable
@@ -1116,10 +1137,56 @@ final class PlayerController {
     }
 
     func deleteQueue(_ id: UUID) {
+        _ = deleteQueueWithUndo(id)
+    }
+
+    /// Deletes a queue and returns a snapshot so playback, ephemeral tracks, and queue ordering can be restored.
+    /// Returns `nil` when only one queue remains or `id` does not match an existing queue.
+    @discardableResult
+    func deleteQueueWithUndo(_ id: UUID) -> DeletedQueueEntry? {
+        guard queues.queues.count > 1,
+              let targetQueue = queues.queues.first(where: { $0.id == id }) else {
+            return nil
+        }
         let wasActive = id == queues.activeID
-        queues.delete(id)
+        let wasPlaying = wasActive && (isPlaying || isBuffering)
+        if wasActive {
+            queues.setActivePosition(bestCurrentPosition())
+        }
+        var seenEphemeral = Set<String>()
+        let ephemeralTracks = targetQueue.trackIDs.compactMap { trackID -> Track? in
+            guard seenEphemeral.insert(trackID).inserted,
+                  let track = library.track(trackID),
+                  track.isEphemeral || track.id.hasPrefix(Track.ephemeralIDPrefix) else {
+                return nil
+            }
+            return track
+        }
+        guard let record = queues.deleteQueueWithUndo(id) else { return nil }
         if wasActive, queues.activeID != id {
             pauseAndLoadFallbackAfterQueueRemoval()
+        }
+        return DeletedQueueEntry(
+            record: record,
+            wasPlaying: wasPlaying,
+            ephemeralTracks: ephemeralTracks
+        )
+    }
+
+    /// Restores a queue deleted via `deleteQueueWithUndo(_:)`, re-registering any ephemeral tracks
+    /// and resuming playback if the deleted queue had been active.
+    func restoreDeletedQueue(_ entry: DeletedQueueEntry) {
+        guard !queues.queues.contains(where: { $0.id == entry.record.queue.id }) else { return }
+        if !entry.ephemeralTracks.isEmpty {
+            library.registerEphemeralTracks(entry.ephemeralTracks)
+        }
+        if entry.wasActive {
+            persistPosition()
+        }
+        queues.restoreDeletedQueue(entry.record)
+        if entry.wasActive {
+            errorMessage = nil
+            startCurrent(autoplay: entry.wasPlaying, at: entry.record.queue.position)
         }
     }
 

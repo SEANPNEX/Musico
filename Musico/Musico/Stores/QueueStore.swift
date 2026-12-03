@@ -1,6 +1,15 @@
 import Foundation
 import Observation
 
+/// Snapshot returned by `QueueStore.deleteQueueWithUndo(_:)` so a deleted queue can be restored
+/// at its original position with its previous active and viewed flags.
+struct DeletedQueueRecord: Sendable, Equatable {
+    let queue: PlayQueue
+    let index: Int
+    let wasActive: Bool
+    let wasViewed: Bool
+}
+
 /// The set of play queues and which one is active. There is always at least one.
 @MainActor @Observable
 final class QueueStore {
@@ -120,11 +129,40 @@ final class QueueStore {
 
     /// Deletes a queue. The last remaining queue cannot be deleted.
     func delete(_ id: UUID) {
-        guard queues.count > 1, let index = queues.firstIndex(where: { $0.id == id }) else { return }
-        queues.remove(at: index)
+        _ = deleteQueueWithUndo(id)
+    }
+
+    /// Deletes a queue and returns a snapshot so the deletion can be undone.
+    /// Returns `nil` if the queue does not exist or if it is the last remaining queue.
+    @discardableResult
+    func deleteQueueWithUndo(_ id: UUID) -> DeletedQueueRecord? {
+        guard queues.count > 1, let index = queues.firstIndex(where: { $0.id == id }) else { return nil }
+        let removed = queues.remove(at: index)
+        let wasActive = activeID == id
+        let wasViewed = viewedQueueID == id
         let fallbackID = queues[min(index, queues.count - 1)].id
-        if activeID == id { activeID = fallbackID }
-        if viewedQueueID == id { viewedQueueID = fallbackID }
+        if wasActive { activeID = fallbackID }
+        if wasViewed { viewedQueueID = fallbackID }
+        saveAndNotify()
+        return DeletedQueueRecord(
+            queue: removed,
+            index: index,
+            wasActive: wasActive,
+            wasViewed: wasViewed
+        )
+    }
+
+    /// Restores a previously deleted queue at its original index along with its active/viewed state.
+    func restoreDeletedQueue(_ record: DeletedQueueRecord) {
+        guard !queues.contains(where: { $0.id == record.queue.id }) else { return }
+        let insertionIndex = min(max(record.index, 0), queues.count)
+        queues.insert(record.queue, at: insertionIndex)
+        if record.wasActive {
+            activeID = record.queue.id
+        }
+        if record.wasViewed {
+            viewedQueueID = record.queue.id
+        }
         saveAndNotify()
     }
 

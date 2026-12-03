@@ -210,6 +210,16 @@ enum L10n {
     }
 
     @MainActor
+    static func queueCount(_ count: Int) -> String {
+        switch resolved {
+        case .en:
+            return count == 1 ? "1 queue" : "\(count) queues"
+        case .zhHans:
+            return "\(count) 个队列"
+        }
+    }
+
+    @MainActor
     static func albumCount(_ count: Int) -> String {
         switch resolved {
         case .en:
@@ -1135,5 +1145,12 @@ enum L10n {
         // Cloud Audio Tag Probing
         "Auto-Parse Cloud Audio Tags": "自动解析云端音频标签",
         "Wi-Fi Only": "仅在 Wi-Fi 下解析",
+
+        // Pinned Queue Management & Undo
+        "Switch Queue": "切换队列",
+        "Manage Queues": "管理队列",
+        "Deleted “%@”": "已删除“%@”",
+        "Queue Actions": "队列操作",
+        "Swipe left on a queue to delete": "向左轻扫队列即可删除",
     ]
 }
