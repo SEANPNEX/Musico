@@ -13,15 +13,23 @@
                 BorderBrush="{DynamicResource DividerBrush}"
                 BorderThickness="0,0,0,1">
             <Grid>
-                <StackPanel VerticalAlignment="Center">
-                    <TextBlock Text="{DynamicResource Str_Playlists_Title}" Style="{StaticResource Win10PageTitleStyle}" />
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                    <TextBlock Text="{DynamicResource Str_Playlists_Title}"
+                               Style="{StaticResource Win10PageTitleStyle}"
+                               TextTrimming="CharacterEllipsis" />
                     <TextBlock x:Name="CountText"
                                FontFamily="{StaticResource Win10Font}"
                                FontSize="12"
                                Foreground="{DynamicResource TextSecondaryBrush}"
+                               TextTrimming="CharacterEllipsis"
                                Margin="0,3,0,0" />
                 </StackPanel>
-                <StackPanel Orientation="Horizontal"
+                <StackPanel Grid.Column="1"
+                            Orientation="Horizontal"
                             HorizontalAlignment="Right"
                             VerticalAlignment="Center">
                     <Button x:Name="SelectPlaylistsButton"

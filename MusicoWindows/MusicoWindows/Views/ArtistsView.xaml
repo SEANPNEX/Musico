@@ -99,11 +99,14 @@
                            FontWeight="SemiBold"
                            Foreground="{DynamicResource TextPrimaryBrush}"
                            HorizontalAlignment="Center"
+                           TextWrapping="Wrap"
+                           TextAlignment="Center"
                            Margin="0,0,0,6" />
                 <TextBlock Text="{DynamicResource Str_Artists_EmptyDesc}"
                            FontFamily="{StaticResource Win10Font}"
                            FontSize="13"
                            Foreground="{DynamicResource TextSecondaryBrush}"
+                           TextWrapping="Wrap"
                            TextAlignment="Center" />
             </StackPanel>
         </Grid>

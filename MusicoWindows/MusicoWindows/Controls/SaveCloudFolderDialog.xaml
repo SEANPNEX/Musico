@@ -19,22 +19,30 @@
             <StackPanel>
                 <!-- Header -->
                 <Grid Margin="0,0,0,12">
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <TextBlock Text="&#xE896;"
-                                   FontFamily="{StaticResource Win10GlyphFont}"
-                                   FontSize="18"
-                                   Foreground="{DynamicResource AccentBrush}"
-                                   VerticalAlignment="Center"
-                                   Margin="0,0,10,0" />
-                        <TextBlock x:Name="TitleText"
-                                   Text="{DynamicResource Str_SaveCloud_Title}"
-                                   FontFamily="{StaticResource Win10Font}"
-                                   FontSize="19"
-                                   FontWeight="SemiBold"
-                                   Foreground="{DynamicResource TextPrimaryBrush}"
-                                   VerticalAlignment="Center" />
-                    </StackPanel>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0"
+                               Text="&#xE896;"
+                               FontFamily="{StaticResource Win10GlyphFont}"
+                               FontSize="18"
+                               Foreground="{DynamicResource AccentBrush}"
+                               VerticalAlignment="Center"
+                               Margin="0,0,10,0" />
+                    <TextBlock x:Name="TitleText"
+                               Grid.Column="1"
+                               Text="{DynamicResource Str_SaveCloud_Title}"
+                               FontFamily="{StaticResource Win10Font}"
+                               FontSize="19"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource TextPrimaryBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               Margin="0,0,8,0"
+                               VerticalAlignment="Center" />
                     <Button x:Name="CloseIconButton"
+                            Grid.Column="2"
                             Style="{StaticResource Win10IconButtonStyle}"
                             Content="&#xE711;"
                             HorizontalAlignment="Right"
@@ -247,7 +255,8 @@
                                        FontFamily="{StaticResource Win10Font}"
                                        FontSize="13"
                                        FontWeight="SemiBold"
-                                       Foreground="{DynamicResource TextPrimaryBrush}" />
+                                       Foreground="{DynamicResource TextPrimaryBrush}"
+                                       TextWrapping="Wrap" />
                             <TextBlock x:Name="SummaryPathText"
                                        FontFamily="{StaticResource Win10Font}"
                                        FontSize="12"
@@ -258,6 +267,7 @@
                                        FontFamily="{StaticResource Win10Font}"
                                        FontSize="12"
                                        Foreground="{DynamicResource AccentBrush}"
+                                       TextWrapping="Wrap"
                                        Margin="0,6,0,0"
                                        Visibility="Collapsed" />
                         </StackPanel>

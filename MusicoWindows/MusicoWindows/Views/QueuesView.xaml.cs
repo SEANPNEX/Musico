@@ -46,6 +46,11 @@ public sealed class QueueTrackRowItem
     public FontWeight TitleFontWeight => IsCurrent ? FontWeights.SemiBold : FontWeights.Normal;
     public bool CanMoveUp => Index > 0;
     public bool CanMoveDown => Index < TotalCount - 1;
+    public bool IsCompact { get; init; }
+    public Visibility ReorderButtonsVisibility => IsCompact ? Visibility.Collapsed : Visibility.Visible;
+    public Visibility DurationVisibility => IsCompact ? Visibility.Collapsed : Visibility.Visible;
+    public Thickness TitleMargin => IsCompact ? new Thickness(8, 0, 6, 0) : new Thickness(12, 0, 12, 0);
+    public Thickness RowPadding => IsCompact ? new Thickness(6, 6, 6, 6) : new Thickness(10, 7, 10, 7);
     public string MoveUpTooltip { get; init; } = string.Empty;
     public string MoveDownTooltip { get; init; } = string.Empty;
     public string RemoveTooltip { get; init; } = string.Empty;
@@ -246,13 +251,18 @@ public partial class QueuesView : UserControl
                 BorderThickness = isViewedQueue ? new Thickness(2) : new Thickness(1),
                 CornerRadius = new CornerRadius(4),
                 Cursor = Cursors.Hand,
-                MaxWidth = _compact ? 290 : 340
+                ClipToBounds = true,
+                MaxWidth = _compact ? 256 : 320
             };
             chip.SetResourceReference(Border.BackgroundProperty, isViewedQueue ? "AccentSubtleBrush" : "ContentBackgroundBrush");
             chip.SetResourceReference(Border.BorderBrushProperty, isViewedQueue ? "AccentBrush" : "ControlBorderBrush");
 
             var stack = new StackPanel();
-            var topRow = new StackPanel { Orientation = Orientation.Horizontal };
+            var topRow = new Grid();
+            topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
             if (isPlayingQueue)
             {
                 var speaker = new TextBlock
@@ -264,6 +274,7 @@ public partial class QueuesView : UserControl
                     Margin = new Thickness(0, 0, 5, 0)
                 };
                 speaker.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
+                Grid.SetColumn(speaker, 0);
                 topRow.Children.Add(speaker);
             }
 
@@ -277,6 +288,7 @@ public partial class QueuesView : UserControl
                 VerticalAlignment = VerticalAlignment.Center
             };
             nameTb.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
+            Grid.SetColumn(nameTb, 1);
             topRow.Children.Add(nameTb);
 
             if (isPlayingQueue)
@@ -301,6 +313,7 @@ public partial class QueuesView : UserControl
                 };
                 badgeTb.SetResourceReference(TextBlock.ForegroundProperty, isAudioPlaying ? "TextOnAccentBrush" : "AccentBrush");
                 badge.Child = badgeTb;
+                Grid.SetColumn(badge, 2);
                 topRow.Children.Add(badge);
             }
 
@@ -419,6 +432,7 @@ public partial class QueuesView : UserControl
                 IsCurrent = isCurrent,
                 IsPlaying = isPlaying,
                 IsAvailable = isAvail,
+                IsCompact = _compact,
                 RowBackground = isCurrent ? accentSubtle : subtleFill,
                 TitleBrush = isCurrent ? accentBrush : primaryBrush,
                 MoveUpTooltip = moveUpTooltip,

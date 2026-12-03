@@ -6,9 +6,10 @@
           Background="{DynamicResource DialogOverlayBrush}"
           MouseDown="Overlay_MouseDown">
         <Border x:Name="DialogCard"
-                Width="480"
+                MaxWidth="480"
                 MaxHeight="700"
-                HorizontalAlignment="Center"
+                Margin="20"
+                HorizontalAlignment="Stretch"
                 VerticalAlignment="Center"
                 Background="{DynamicResource DialogSurfaceBrush}"
                 BorderBrush="{DynamicResource ControlBorderBrush}"
@@ -125,6 +126,7 @@
                                    FontFamily="{StaticResource Win10Font}"
                                    FontSize="11"
                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                   TextWrapping="Wrap"
                                    Margin="0,4,0,14" />
                     </StackPanel>
 

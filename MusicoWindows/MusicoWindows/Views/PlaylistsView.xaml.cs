@@ -161,7 +161,8 @@ public partial class PlaylistsView : UserControl
             Text = title,
             FontFamily = (FontFamily)FindResource("Win10Font"),
             FontSize = 15,
-            FontWeight = FontWeights.SemiBold
+            FontWeight = FontWeights.SemiBold,
+            TextTrimming = TextTrimming.CharacterEllipsis
         };
         titleTb.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
 
@@ -170,6 +171,7 @@ public partial class PlaylistsView : UserControl
             Text = L.SongsCount(count),
             FontFamily = (FontFamily)FindResource("Win10Font"),
             FontSize = 12,
+            TextTrimming = TextTrimming.CharacterEllipsis,
             Margin = new Thickness(0, 2, 0, 0)
         };
         countTb.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");

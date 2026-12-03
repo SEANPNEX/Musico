@@ -20,6 +20,7 @@
                            FontFamily="{StaticResource Win10Font}"
                            FontSize="12"
                            Foreground="{DynamicResource TextSecondaryBrush}"
+                           TextWrapping="Wrap"
                            Margin="0,3,0,0" />
             </StackPanel>
         </Border>
@@ -110,17 +111,21 @@
                                                        FontFamily="{StaticResource Win10Font}"
                                                        FontSize="14"
                                                        FontWeight="SemiBold"
-                                                       Foreground="{DynamicResource TextPrimaryBrush}" />
+                                                       Foreground="{DynamicResource TextPrimaryBrush}"
+                                                       TextTrimming="CharacterEllipsis" />
                                             <TextBlock Text="{DynamicResource Str_Settings_LivePreviewSubtitle}"
                                                        FontFamily="{StaticResource Win10Font}"
                                                        FontSize="12"
                                                        Foreground="{DynamicResource TextSecondaryBrush}"
+                                                       TextTrimming="CharacterEllipsis"
                                                        Margin="0,2,0,6" />
                                             <Grid Height="4">
-                                                <Border Background="{DynamicResource SliderTrackBrush}" />
-                                                <Border Background="{DynamicResource AccentBrush}"
-                                                        HorizontalAlignment="Left"
-                                                        Width="110" />
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="0.6*" />
+                                                    <ColumnDefinition Width="0.4*" />
+                                                </Grid.ColumnDefinitions>
+                                                <Border Grid.ColumnSpan="2" Background="{DynamicResource SliderTrackBrush}" />
+                                                <Border Grid.Column="0" Background="{DynamicResource AccentBrush}" />
                                             </Grid>
                                         </StackPanel>
                                         <Border Grid.Column="2"
@@ -203,6 +208,7 @@
                                            FontFamily="{StaticResource Win10Font}"
                                            FontSize="11"
                                            Foreground="{DynamicResource TextTertiaryBrush}"
+                                           TextWrapping="Wrap"
                                            Margin="0,3,0,0"
                                            Visibility="Collapsed" />
                             </StackPanel>
@@ -364,8 +370,8 @@
                         <Grid Margin="0,0,0,16">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="220" />
-                                <ColumnDefinition Width="48" />
+                                <ColumnDefinition Width="*" MaxWidth="220" MinWidth="100" />
+                                <ColumnDefinition Width="Auto" MinWidth="56" />
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,16,0">
                                 <TextBlock Text="{DynamicResource Str_Settings_WindowOpacity}"
@@ -391,6 +397,7 @@
                                     ValueChanged="WindowOpacitySlider_ValueChanged" />
                             <TextBlock x:Name="WindowOpacityValueText"
                                        Grid.Column="2"
+                                       Margin="8,0,0,0"
                                        FontFamily="{StaticResource Win10Font}"
                                        FontSize="13"
                                        FontWeight="SemiBold"
@@ -403,8 +410,8 @@
                         <Grid Margin="0,0,0,16">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="220" />
-                                <ColumnDefinition Width="48" />
+                                <ColumnDefinition Width="*" MaxWidth="220" MinWidth="100" />
+                                <ColumnDefinition Width="Auto" MinWidth="56" />
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,16,0">
                                 <TextBlock Text="{DynamicResource Str_Settings_SidebarOpacity}"
@@ -430,6 +437,7 @@
                                     ValueChanged="SidebarOpacitySlider_ValueChanged" />
                             <TextBlock x:Name="SidebarOpacityValueText"
                                        Grid.Column="2"
+                                       Margin="8,0,0,0"
                                        FontFamily="{StaticResource Win10Font}"
                                        FontSize="13"
                                        FontWeight="SemiBold"
@@ -443,14 +451,18 @@
                         <!-- Background Image -->
                         <StackPanel Margin="0,0,0,16">
                             <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
 
                                 <!-- Image Preview Box -->
-                                <Border Grid.Column="0"
+                                <Border Grid.Row="0"
+                                        Grid.Column="0"
                                         Width="88"
                                         Height="52"
                                         Background="{DynamicResource ContentBackgroundBrush}"
@@ -472,7 +484,7 @@
                                     </Grid>
                                 </Border>
 
-                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,16,0">
+                                <StackPanel Grid.Row="0" Grid.Column="1" VerticalAlignment="Center">
                                     <TextBlock Text="{DynamicResource Str_Settings_BackgroundImage}"
                                                FontFamily="{StaticResource Win10Font}"
                                                FontSize="14"
@@ -487,7 +499,7 @@
                                                Margin="0,2,0,0" />
                                 </StackPanel>
 
-                                <WrapPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                <WrapPanel Grid.Row="1" Grid.ColumnSpan="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,10,0,0">
                                     <Button x:Name="ChooseBgImageButton"
                                             Style="{StaticResource Win10ButtonStyle}"
                                             Content="{DynamicResource Str_Settings_ChooseImage}"
@@ -506,14 +518,16 @@
                             <Grid x:Name="ImageVisibilityRow" Margin="0,14,0,0" Visibility="Collapsed">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="220" />
-                                    <ColumnDefinition Width="48" />
+                                    <ColumnDefinition Width="*" MaxWidth="220" MinWidth="100" />
+                                    <ColumnDefinition Width="Auto" MinWidth="56" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0"
                                            Text="{DynamicResource Str_Settings_ImageVisibility}"
                                            FontFamily="{StaticResource Win10Font}"
                                            FontSize="13"
                                            Foreground="{DynamicResource TextPrimaryBrush}"
+                                           TextWrapping="Wrap"
+                                           Margin="0,0,12,0"
                                            VerticalAlignment="Center" />
                                 <Slider x:Name="ImageOpacitySlider"
                                         Grid.Column="1"
@@ -526,6 +540,7 @@
                                         ValueChanged="ImageOpacitySlider_ValueChanged" />
                                 <TextBlock x:Name="ImageOpacityValueText"
                                            Grid.Column="2"
+                                           Margin="8,0,0,0"
                                            FontFamily="{StaticResource Win10Font}"
                                            FontSize="13"
                                            FontWeight="SemiBold"
@@ -538,14 +553,16 @@
                             <Grid x:Name="ImageBlurRow" Margin="0,12,0,0" Visibility="Collapsed">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="220" />
-                                    <ColumnDefinition Width="48" />
+                                    <ColumnDefinition Width="*" MaxWidth="220" MinWidth="100" />
+                                    <ColumnDefinition Width="Auto" MinWidth="56" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0"
                                            Text="{DynamicResource Str_Settings_ImageBlur}"
                                            FontFamily="{StaticResource Win10Font}"
                                            FontSize="13"
                                            Foreground="{DynamicResource TextPrimaryBrush}"
+                                           TextWrapping="Wrap"
+                                           Margin="0,0,12,0"
                                            VerticalAlignment="Center" />
                                 <Slider x:Name="ImageBlurSlider"
                                         Grid.Column="1"
@@ -558,6 +575,7 @@
                                         ValueChanged="ImageBlurSlider_ValueChanged" />
                                 <TextBlock x:Name="ImageBlurValueText"
                                            Grid.Column="2"
+                                           Margin="8,0,0,0"
                                            FontFamily="{StaticResource Win10Font}"
                                            FontSize="13"
                                            FontWeight="SemiBold"
@@ -636,8 +654,8 @@
                     <StackPanel>
                         <Grid Margin="0,0,0,12">
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
                             <TextBlock Grid.Column="0"
                                        Text="{DynamicResource Str_Settings_GDriveStatusLabel}"
@@ -645,18 +663,21 @@
                                        FontSize="14"
                                        FontWeight="SemiBold"
                                        Foreground="{DynamicResource TextPrimaryBrush}"
+                                       Margin="0,0,12,0"
                                        VerticalAlignment="Center" />
                             <TextBlock x:Name="GDriveStatusText"
                                        Grid.Column="1"
                                        FontFamily="{StaticResource Win10Font}"
                                        FontSize="13"
                                        Foreground="{DynamicResource TextSecondaryBrush}"
+                                       TextTrimming="CharacterEllipsis"
+                                       HorizontalAlignment="Right"
                                        VerticalAlignment="Center" />
                         </Grid>
 
                         <Grid Margin="0,0,0,10">
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="180" />
+                                <ColumnDefinition Width="160" />
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
                             <TextBlock Grid.Column="0"
@@ -664,6 +685,8 @@
                                        FontFamily="{StaticResource Win10Font}"
                                        FontSize="12"
                                        Foreground="{DynamicResource TextSecondaryBrush}"
+                                       TextWrapping="Wrap"
+                                       Margin="0,0,12,0"
                                        VerticalAlignment="Center" />
                             <TextBox x:Name="GDriveClientIdBox"
                                      Grid.Column="1"
@@ -674,7 +697,7 @@
 
                         <Grid Margin="0,0,0,12">
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="180" />
+                                <ColumnDefinition Width="160" />
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
                             <TextBlock Grid.Column="0"
@@ -682,6 +705,8 @@
                                        FontFamily="{StaticResource Win10Font}"
                                        FontSize="12"
                                        Foreground="{DynamicResource TextSecondaryBrush}"
+                                       TextWrapping="Wrap"
+                                       Margin="0,0,12,0"
                                        VerticalAlignment="Center" />
                             <PasswordBox x:Name="GDriveClientSecretBox"
                                          Grid.Column="1"
@@ -815,19 +840,20 @@
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,16,0">
-                            <StackPanel Orientation="Horizontal">
+                            <WrapPanel Orientation="Horizontal">
                                 <TextBlock Text="{DynamicResource Str_Settings_Version}"
                                            FontFamily="{StaticResource Win10Font}"
                                            FontSize="14"
                                            FontWeight="SemiBold"
                                            Foreground="{DynamicResource TextPrimaryBrush}"
+                                           Margin="0,0,10,0"
                                            VerticalAlignment="Center" />
                                 <Border x:Name="UpdateAvailablePill"
                                         Background="{DynamicResource AccentSubtleBrush}"
                                         BorderBrush="{DynamicResource AccentBrush}"
                                         BorderThickness="1"
                                         Padding="6,2"
-                                        Margin="10,0,0,0"
+                                        Margin="0,2,0,2"
                                         Visibility="Collapsed">
                                     <TextBlock Text="{DynamicResource Str_Settings_UpdateAvailableBadge}"
                                                FontFamily="{StaticResource Win10Font}"
@@ -835,11 +861,12 @@
                                                FontWeight="SemiBold"
                                                Foreground="{DynamicResource AccentBrush}" />
                                 </Border>
-                            </StackPanel>
+                            </WrapPanel>
                             <TextBlock x:Name="VersionSummaryText"
                                        FontFamily="{StaticResource Win10Font}"
                                        FontSize="12"
                                        Foreground="{DynamicResource TextSecondaryBrush}"
+                                       TextWrapping="Wrap"
                                        Margin="0,3,0,0" />
                         </StackPanel>
                         <Button x:Name="CheckUpdatesButton"

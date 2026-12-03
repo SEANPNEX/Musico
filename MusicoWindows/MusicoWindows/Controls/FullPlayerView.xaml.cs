@@ -234,7 +234,7 @@ public partial class FullPlayerView : UserControl
         QualityButton.Visibility = showQuality ? Visibility.Visible : Visibility.Collapsed;
         if (showQuality)
         {
-            QualityButton.Content = !string.IsNullOrWhiteSpace(player.CurrentQualityLabel)
+            QualityButtonText.Text = !string.IsNullOrWhiteSpace(player.CurrentQualityLabel)
                 ? player.CurrentQualityLabel
                 : L.Get("Quality_Select");
         }

@@ -16,7 +16,9 @@
                 CornerRadius="8"
                 Padding="24"
                 MouseDown="Card_MouseDown">
-            <StackPanel>
+            <ScrollViewer VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled">
+                <StackPanel>
                 <!-- Header -->
                 <Grid Margin="0,0,0,14">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -60,12 +62,14 @@
                                        FontFamily="{StaticResource Win10Font}"
                                        FontSize="14"
                                        FontWeight="SemiBold"
-                                       Foreground="{DynamicResource TextPrimaryBrush}" />
+                                       Foreground="{DynamicResource TextPrimaryBrush}"
+                                       TextWrapping="Wrap" />
                             <TextBlock x:Name="ModeSubtitleText"
                                        Text="Checking GitHub Releases..."
                                        FontFamily="{StaticResource Win10Font}"
                                        FontSize="12"
                                        Foreground="{DynamicResource TextSecondaryBrush}"
+                                       TextWrapping="Wrap"
                                        Margin="0,3,0,0" />
                         </StackPanel>
                         <TextBlock x:Name="AssetSizeText"
@@ -110,12 +114,20 @@
                             Margin="0,0,0,14"
                             Visibility="Collapsed">
                     <Grid Margin="0,0,0,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
                         <TextBlock x:Name="ProgressStatusText"
+                                   Grid.Column="0"
                                    Text="{DynamicResource Str_Update_Checking}"
                                    FontFamily="{StaticResource Win10Font}"
                                    FontSize="12"
-                                   Foreground="{DynamicResource TextSecondaryBrush}" />
+                                   Foreground="{DynamicResource TextSecondaryBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   Margin="0,0,8,0" />
                         <TextBlock x:Name="ProgressPercentText"
+                                   Grid.Column="1"
                                    HorizontalAlignment="Right"
                                    FontFamily="{StaticResource Win10Font}"
                                    FontSize="12"
@@ -197,7 +209,8 @@
                             Content="{DynamicResource Str_Common_Close}"
                             Click="Close_Click" />
                 </Grid>
-            </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
         </Border>
     </Grid>
 </UserControl>

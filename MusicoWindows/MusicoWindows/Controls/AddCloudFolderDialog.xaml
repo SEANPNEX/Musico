@@ -6,8 +6,9 @@
           Background="{DynamicResource DialogOverlayBrush}"
           MouseDown="Overlay_MouseDown">
         <Border x:Name="DialogCard"
-                Width="470"
-                HorizontalAlignment="Center"
+                MaxWidth="470"
+                Margin="20"
+                HorizontalAlignment="Stretch"
                 VerticalAlignment="Center"
                 Background="{DynamicResource DialogSurfaceBrush}"
                 BorderBrush="{DynamicResource ControlBorderBrush}"
@@ -15,7 +16,9 @@
                 CornerRadius="8"
                 Padding="24"
                 MouseDown="Card_MouseDown">
-            <StackPanel>
+            <ScrollViewer VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled">
+                <StackPanel>
                 <!-- Header -->
                 <Grid Margin="0,0,0,14">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -116,6 +119,7 @@
                                FontFamily="{StaticResource Win10Font}"
                                FontSize="11"
                                Foreground="{DynamicResource TextSecondaryBrush}"
+                               TextWrapping="Wrap"
                                Margin="0,4,0,14" />
                 </StackPanel>
 
@@ -201,7 +205,8 @@
                             Content="{DynamicResource Str_Common_Cancel}"
                             Click="Cancel_Click" />
                 </Grid>
-            </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
         </Border>
     </Grid>
 </UserControl>

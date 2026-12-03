@@ -45,21 +45,27 @@
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0">
-                            <TextBlock Text="&#xE708;"
+                        <Grid Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0"
+                                       Text="&#xE708;"
                                        FontFamily="{StaticResource Win10GlyphFont}"
                                        FontSize="15"
                                        Foreground="{DynamicResource AccentBrush}"
                                        VerticalAlignment="Center"
                                        Margin="0,0,10,0" />
                             <TextBlock x:Name="ActiveStatusText"
+                                       Grid.Column="1"
                                        FontFamily="{StaticResource Win10Font}"
                                        FontSize="13"
                                        FontWeight="SemiBold"
                                        Foreground="{DynamicResource TextPrimaryBrush}"
                                        TextWrapping="Wrap"
                                        VerticalAlignment="Center" />
-                        </StackPanel>
+                        </Grid>
                         <Button Grid.Column="1"
                                 Style="{StaticResource Win10ButtonStyle}"
                                 Content="{DynamicResource Str_SleepTimer_CancelTimer}"

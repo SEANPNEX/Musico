@@ -53,6 +53,7 @@
                                    FontFamily="{StaticResource Win10Font}"
                                    FontSize="13"
                                    Foreground="{DynamicResource TextTertiaryBrush}"
+                                   TextTrimming="CharacterEllipsis"
                                    IsHitTestVisible="False"
                                    VerticalAlignment="Center"
                                    Margin="36,0,12,0" />
@@ -182,7 +183,8 @@
                     <TextBlock Text="{DynamicResource Str_CommandPalette_FooterHint}"
                                FontFamily="{StaticResource Win10Font}"
                                FontSize="11"
-                               Foreground="{DynamicResource TextTertiaryBrush}" />
+                               Foreground="{DynamicResource TextTertiaryBrush}"
+                               TextTrimming="CharacterEllipsis" />
                 </Border>
             </Grid>
         </Border>

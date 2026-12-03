@@ -173,7 +173,7 @@
                                         MouseRightButtonUp="TrackRow_MouseRightButtonUp">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="30" />
+                                            <ColumnDefinition Width="Auto" MinWidth="30" />
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="56" />
                                         </Grid.ColumnDefinitions>
@@ -232,13 +232,21 @@
 
                 <!-- Footer -->
                 <Grid Grid.Row="4" Margin="0,14,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
                     <TextBlock x:Name="AddStatusText"
+                               Grid.Column="0"
                                FontFamily="{StaticResource Win10Font}"
                                FontSize="12"
                                Foreground="{DynamicResource AccentBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               Margin="0,0,12,0"
                                VerticalAlignment="Center"
                                HorizontalAlignment="Left" />
-                    <Button Style="{StaticResource Win10ButtonStyle}"
+                    <Button Grid.Column="1"
+                            Style="{StaticResource Win10ButtonStyle}"
                             Content="{DynamicResource Str_Common_Close}"
                             HorizontalAlignment="Right"
                             Click="Close_Click" />

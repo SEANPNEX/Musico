@@ -49,7 +49,41 @@ public partial class HsbColorPicker : UserControl
     {
         InitializeComponent();
         HueRingImage.Source = GetOrCreateHueRingBitmap();
+        SizeChanged += OnPickerSizeChanged;
         UpdateVisuals();
+    }
+
+    private void OnPickerSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        ApplyResponsiveLayout(e.NewSize.Width);
+    }
+
+    private void ApplyResponsiveLayout(double width)
+    {
+        if (width <= 0) return;
+        bool stacked = width < 460;
+        if (stacked)
+        {
+            RootLayoutGrid.ColumnDefinitions[0].Width = new GridLength(1, GridUnitType.Star);
+            RootLayoutGrid.ColumnDefinitions[1].Width = new GridLength(0);
+            Grid.SetRow(WheelCanvas, 0);
+            Grid.SetColumn(WheelCanvas, 0);
+            WheelCanvas.HorizontalAlignment = HorizontalAlignment.Center;
+            Grid.SetRow(ControlsPanel, 1);
+            Grid.SetColumn(ControlsPanel, 0);
+            ControlsPanel.Margin = new Thickness(0, 12, 0, 0);
+        }
+        else
+        {
+            RootLayoutGrid.ColumnDefinitions[0].Width = new GridLength(196);
+            RootLayoutGrid.ColumnDefinitions[1].Width = new GridLength(1, GridUnitType.Star);
+            Grid.SetRow(WheelCanvas, 0);
+            Grid.SetColumn(WheelCanvas, 0);
+            WheelCanvas.HorizontalAlignment = HorizontalAlignment.Left;
+            Grid.SetRow(ControlsPanel, 0);
+            Grid.SetColumn(ControlsPanel, 1);
+            ControlsPanel.Margin = new Thickness(12, 0, 0, 0);
+        }
     }
 
     public void SetColor(RgbColor rgb)

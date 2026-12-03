@@ -471,15 +471,20 @@ public partial class MainWindow : Window
                 IsChecked = _activeRoute == "user-playlist" && _activePlaylistId == pid
             };
 
-            var content = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(14, 0, 14, 0) };
-            content.Children.Add(new TextBlock
+            var content = new Grid { Margin = new Thickness(14, 0, 14, 0) };
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(22) });
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var glyph = new TextBlock
             {
                 Text = "\uE8D6",
                 FontFamily = (FontFamily)FindResource("Win10GlyphFont"),
                 FontSize = 15,
-                Width = 22,
                 VerticalAlignment = VerticalAlignment.Center
-            });
+            };
+            Grid.SetColumn(glyph, 0);
+            content.Children.Add(glyph);
+
             var label = new TextBlock
             {
                 Text = playlistName,
@@ -488,6 +493,7 @@ public partial class MainWindow : Window
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 Visibility = _navExpanded ? Visibility.Visible : Visibility.Collapsed
             };
+            Grid.SetColumn(label, 1);
             content.Children.Add(label);
             rb.Content = content;
 
@@ -913,9 +919,9 @@ public partial class MainWindow : Window
 
         foreach (var rb in _dynamicPlaylistButtons)
         {
-            if (rb.Content is StackPanel sp && sp.Children.Count > 1)
+            if (rb.Content is Panel panel && panel.Children.Count > 1)
             {
-                sp.Children[1].Visibility = labelVis;
+                panel.Children[1].Visibility = labelVis;
             }
         }
     }

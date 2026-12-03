@@ -232,11 +232,12 @@ public partial class ExtensionsView : UserControl
 
         var rootPanel = new StackPanel();
 
-        // Top row: icon, title + badge + status, toggle / review / logs / uninstall
+        // Top row: icon, title + badge + status; second row: toggle / review / logs / uninstall
         var topGrid = new Grid();
+        topGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        topGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
         topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var glyph = new TextBlock
         {
@@ -247,9 +248,10 @@ public partial class ExtensionsView : UserControl
             Margin = new Thickness(0, 2, 0, 0)
         };
         glyph.SetResourceReference(TextBlock.ForegroundProperty, ext.IsEnabled ? "AccentBrush" : "TextSecondaryBrush");
+        Grid.SetRow(glyph, 0);
         Grid.SetColumn(glyph, 0);
 
-        var headerInfo = new StackPanel { Margin = new Thickness(8, 0, 16, 0) };
+        var headerInfo = new StackPanel { Margin = new Thickness(8, 0, 0, 0) };
         var titleRow = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
 
         var nameTb = new TextBlock
@@ -258,6 +260,7 @@ public partial class ExtensionsView : UserControl
             FontFamily = (FontFamily)FindResource("Win10Font"),
             FontSize = 15,
             FontWeight = FontWeights.SemiBold,
+            TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center
         };
         nameTb.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
@@ -304,6 +307,7 @@ public partial class ExtensionsView : UserControl
             Text = $"{L.Format("Extensions_AuthorVersion", ext.Manifest.Version, author)} · {ext.ProviderId}",
             FontFamily = (FontFamily)FindResource("Win10Font"),
             FontSize = 12,
+            TextTrimming = TextTrimming.CharacterEllipsis,
             Margin = new Thickness(0, 3, 0, 0)
         };
         metaTb.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
@@ -325,12 +329,14 @@ public partial class ExtensionsView : UserControl
             headerInfo.Children.Add(descTb);
         }
 
+        Grid.SetRow(headerInfo, 0);
         Grid.SetColumn(headerInfo, 1);
 
-        var actions = new StackPanel
+        var actions = new WrapPanel
         {
             Orientation = Orientation.Horizontal,
-            VerticalAlignment = VerticalAlignment.Top
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 10, 0, 0)
         };
 
         if (ext.PendingPermissionReview)
@@ -339,7 +345,7 @@ public partial class ExtensionsView : UserControl
             {
                 Style = (Style)FindResource("Win10PrimaryButtonStyle"),
                 Content = L.Get("Extensions_ReviewPermissions"),
-                Margin = new Thickness(0, 0, 8, 0)
+                Margin = new Thickness(0, 0, 8, 4)
             };
             reviewBtn.Click += (_, _) => OpenPermissionReview(ext.Id);
             actions.Children.Add(reviewBtn);
@@ -351,7 +357,7 @@ public partial class ExtensionsView : UserControl
                 Style = (Style)FindResource("Win10ToggleSwitchStyle"),
                 IsChecked = ext.IsEnabled,
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 12, 0)
+                Margin = new Thickness(0, 0, 12, 4)
             };
             toggle.Checked += (_, _) => store.SetEnabled(ext.Id, true);
             toggle.Unchecked += (_, _) => store.SetEnabled(ext.Id, false);
@@ -364,7 +370,7 @@ public partial class ExtensionsView : UserControl
             {
                 Style = (Style)FindResource("Win10PrimaryButtonStyle"),
                 Content = L.Get("Extensions_ReviewUpdateButton"),
-                Margin = new Thickness(0, 0, 8, 0)
+                Margin = new Thickness(0, 0, 8, 4)
             };
             reviewUpdateBtn.Click += (_, _) => OpenUpdateReview(ext.Id);
             actions.Children.Add(reviewUpdateBtn);
@@ -375,7 +381,7 @@ public partial class ExtensionsView : UserControl
             {
                 Style = (Style)FindResource("Win10ButtonStyle"),
                 Content = L.Get("Extensions_UpdateButton"),
-                Margin = new Thickness(0, 0, 8, 0),
+                Margin = new Thickness(0, 0, 8, 4),
                 IsEnabled = !_isBusy
             };
             updateBtn.Click += async (_, _) => await CheckSingleExtensionUpdateAsync(ext);
@@ -388,7 +394,7 @@ public partial class ExtensionsView : UserControl
         {
             Style = (Style)FindResource("Win10ButtonStyle"),
             Content = isShowingLogs ? L.Get("Extensions_HideLogs") : L.Format("Extensions_ViewLogs", logCount),
-            Margin = new Thickness(0, 0, 8, 0)
+            Margin = new Thickness(0, 0, 8, 4)
         };
         logsBtn.Click += (_, _) =>
         {
@@ -400,12 +406,14 @@ public partial class ExtensionsView : UserControl
         var uninstallBtn = new Button
         {
             Style = (Style)FindResource("Win10ButtonStyle"),
-            Content = L.Get("Extensions_Uninstall")
+            Content = L.Get("Extensions_Uninstall"),
+            Margin = new Thickness(0, 0, 0, 4)
         };
         uninstallBtn.Click += (_, _) => ConfirmUninstall(ext);
         actions.Children.Add(uninstallBtn);
 
-        Grid.SetColumn(actions, 2);
+        Grid.SetRow(actions, 1);
+        Grid.SetColumn(actions, 1);
 
         topGrid.Children.Add(glyph);
         topGrid.Children.Add(headerInfo);
@@ -424,7 +432,7 @@ public partial class ExtensionsView : UserControl
             FontFamily = (FontFamily)FindResource("Win10Font"),
             FontSize = 11,
             TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(44, 10, 0, 0)
+            Margin = new Thickness(12, 10, 0, 0)
         };
         permTb.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiaryBrush");
         rootPanel.Children.Add(permTb);
@@ -437,7 +445,7 @@ public partial class ExtensionsView : UserControl
                 FontFamily = (FontFamily)FindResource("Win10Font"),
                 FontSize = 11,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                Margin = new Thickness(44, 3, 0, 0),
+                Margin = new Thickness(12, 3, 0, 0),
                 ToolTip = updateUrl
             };
             updateUrlTb.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiaryBrush");
@@ -457,7 +465,7 @@ public partial class ExtensionsView : UserControl
         {
             var settingsPanel = new StackPanel
             {
-                Margin = new Thickness(44, 12, 0, 0)
+                Margin = new Thickness(12, 12, 0, 0)
             };
 
             var settingsBorder = new Border
@@ -515,7 +523,7 @@ public partial class ExtensionsView : UserControl
     {
         var border = new Border
         {
-            Margin = new Thickness(44, 12, 0, 0),
+            Margin = new Thickness(12, 12, 0, 0),
             BorderThickness = new Thickness(0, 1, 0, 0),
             Padding = new Thickness(0, 10, 0, 0)
         };
@@ -523,7 +531,7 @@ public partial class ExtensionsView : UserControl
 
         var panel = new StackPanel();
         var row = new Grid();
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(220) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
@@ -532,6 +540,7 @@ public partial class ExtensionsView : UserControl
             Text = L.Get("Extensions_CookieLabel"),
             FontFamily = (FontFamily)FindResource("Win10Font"),
             FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 12, 0)
         };
@@ -611,7 +620,8 @@ public partial class ExtensionsView : UserControl
             Text = L.Get("Extensions_CookieSavedHint"),
             FontFamily = (FontFamily)FindResource("Win10Font"),
             FontSize = 11,
-            Margin = new Thickness(220, 4, 0, 0)
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(150, 4, 0, 0)
         };
         hintTb.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiaryBrush");
         panel.Children.Add(hintTb);
@@ -621,7 +631,7 @@ public partial class ExtensionsView : UserControl
         if (!string.IsNullOrWhiteSpace(currentCookie) && (!string.IsNullOrWhiteSpace(accountName) || isRefreshingAccount || ext.IsEnabled))
         {
             var accountRow = new Grid { Margin = new Thickness(0, 8, 0, 0) };
-            accountRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(220) });
+            accountRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150) });
             accountRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             accountRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
@@ -630,6 +640,7 @@ public partial class ExtensionsView : UserControl
                 Text = L.Get("Extensions_AccountLabel"),
                 FontFamily = (FontFamily)FindResource("Win10Font"),
                 FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 12, 0)
             };
@@ -646,6 +657,7 @@ public partial class ExtensionsView : UserControl
                         : "—",
                 FontFamily = (FontFamily)FindResource("Win10Font"),
                 FontSize = 12,
+                TextTrimming = TextTrimming.CharacterEllipsis,
                 VerticalAlignment = VerticalAlignment.Center
             };
             accountStatusTb.SetResourceReference(
@@ -673,7 +685,7 @@ public partial class ExtensionsView : UserControl
 
         if (ext.Manifest.SupportsQrLogin || ext.Manifest.SupportsWebLogin || ext.Manifest.SupportsCookieAuth)
         {
-            var actionsPanel = new WrapPanel { Margin = new Thickness(220, 8, 0, 0) };
+            var actionsPanel = new WrapPanel { Margin = new Thickness(150, 8, 0, 0) };
 
             if (ext.Manifest.SupportsQrLogin)
             {
@@ -720,7 +732,7 @@ public partial class ExtensionsView : UserControl
     private Grid BuildSettingRow(string extensionId, ExtensionSettingSpec spec, ExtensionStore store)
     {
         var row = new Grid { Margin = new Thickness(0, 0, 0, 8) };
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(220) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         var labelTb = new TextBlock
@@ -847,7 +859,7 @@ public partial class ExtensionsView : UserControl
         Action<string> onChanged)
     {
         var row = new Grid { Margin = new Thickness(0, 0, 0, 8) };
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(220) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         var labelTb = new TextBlock
@@ -855,6 +867,7 @@ public partial class ExtensionsView : UserControl
             Text = label,
             FontFamily = (FontFamily)FindResource("Win10Font"),
             FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 12, 0)
         };

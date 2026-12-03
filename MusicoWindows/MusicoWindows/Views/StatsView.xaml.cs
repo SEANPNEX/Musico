@@ -33,7 +33,58 @@ public partial class StatsView : UserControl
     {
         InitializeComponent();
         RebuildPlaysOrderCombo(selectedIndex: 0);
+        SizeChanged += OnViewSizeChanged;
         Unloaded += OnUnloaded;
+    }
+
+    private void OnViewSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        ApplyResponsiveLayout(e.NewSize.Width);
+    }
+
+    private void ApplyResponsiveLayout(double width)
+    {
+        if (width <= 0) return;
+
+        bool stackHeader = width < 560;
+        if (stackHeader)
+        {
+            Grid.SetRow(TotalsStripBorder, 1);
+            Grid.SetColumn(TotalsStripBorder, 0);
+            Grid.SetColumnSpan(TotalsStripBorder, 2);
+            TotalsStripBorder.HorizontalAlignment = HorizontalAlignment.Left;
+            TotalsStripBorder.Margin = new Thickness(0, 12, 0, 0);
+        }
+        else
+        {
+            Grid.SetRow(TotalsStripBorder, 0);
+            Grid.SetColumn(TotalsStripBorder, 1);
+            Grid.SetColumnSpan(TotalsStripBorder, 1);
+            TotalsStripBorder.HorizontalAlignment = HorizontalAlignment.Right;
+            TotalsStripBorder.Margin = new Thickness(16, 0, 0, 0);
+        }
+
+        bool stackInsights = width < 540;
+        if (stackInsights)
+        {
+            TopInsightsGrid.ColumnDefinitions[1].Width = new GridLength(0);
+            TopInsightsGrid.ColumnDefinitions[2].Width = new GridLength(0);
+            Grid.SetRow(TopArtistsSection, 0);
+            Grid.SetColumn(TopArtistsSection, 0);
+            Grid.SetRow(TopAlbumsSection, 1);
+            Grid.SetColumn(TopAlbumsSection, 0);
+            TopAlbumsSection.Margin = new Thickness(0, 14, 0, 0);
+        }
+        else
+        {
+            TopInsightsGrid.ColumnDefinitions[1].Width = new GridLength(20);
+            TopInsightsGrid.ColumnDefinitions[2].Width = new GridLength(1, GridUnitType.Star);
+            Grid.SetRow(TopArtistsSection, 0);
+            Grid.SetColumn(TopArtistsSection, 0);
+            Grid.SetRow(TopAlbumsSection, 0);
+            Grid.SetColumn(TopAlbumsSection, 2);
+            TopAlbumsSection.Margin = new Thickness(0);
+        }
     }
 
     private void RebuildPlaysOrderCombo(int? selectedIndex = null)

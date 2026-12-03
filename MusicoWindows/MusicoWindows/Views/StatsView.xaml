@@ -12,18 +12,26 @@
                 Padding="24,20,24,14"
                 BorderBrush="{DynamicResource DividerBrush}"
                 BorderThickness="0,0,0,1">
-            <Grid>
+            <Grid x:Name="HeaderGrid">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
-                <TextBlock Grid.Column="0"
+                <TextBlock Grid.Row="0"
+                           Grid.Column="0"
                            Text="{DynamicResource Str_Stats_Title}"
                            Style="{StaticResource Win10PageTitleStyle}"
                            VerticalAlignment="Center" />
 
                 <!-- Totals Strip -->
-                <Border Grid.Column="1"
+                <Border x:Name="TotalsStripBorder"
+                        Grid.Row="0"
+                        Grid.Column="1"
+                        Margin="16,0,0,0"
                         HorizontalAlignment="Right"
                         Background="{DynamicResource CardBackgroundBrush}"
                         BorderBrush="{DynamicResource ControlBorderBrush}"
@@ -108,13 +116,21 @@
                                 <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
                             <Grid Grid.Row="0" Margin="0,0,0,6">
-                                <TextBlock Text="{DynamicResource Str_Stats_LibraryExplored}"
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0"
+                                           Text="{DynamicResource Str_Stats_LibraryExplored}"
                                            FontFamily="{StaticResource Win10Font}"
                                            FontSize="12.5"
                                            FontWeight="SemiBold"
                                            Foreground="{DynamicResource TextPrimaryBrush}"
+                                           TextTrimming="CharacterEllipsis"
+                                           Margin="0,0,12,0"
                                            HorizontalAlignment="Left" />
                                 <TextBlock x:Name="ExploredSummaryText"
+                                           Grid.Column="1"
                                            FontFamily="{StaticResource Win10Font}"
                                            FontSize="12"
                                            Foreground="{DynamicResource TextSecondaryBrush}"
@@ -130,14 +146,18 @@
                         </Grid>
 
                         <!-- Top Artists & Top Albums -->
-                        <Grid>
+                        <Grid x:Name="TopInsightsGrid">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="20" />
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
 
-                            <StackPanel x:Name="TopArtistsSection" Grid.Column="0">
+                            <StackPanel x:Name="TopArtistsSection" Grid.Row="0" Grid.Column="0">
                                 <TextBlock Text="{DynamicResource Str_Stats_TopArtists}"
                                            FontFamily="{StaticResource Win10Font}"
                                            FontSize="12.5"
@@ -147,7 +167,7 @@
                                 <StackPanel x:Name="TopArtistsStack" />
                             </StackPanel>
 
-                            <StackPanel x:Name="TopAlbumsSection" Grid.Column="2">
+                            <StackPanel x:Name="TopAlbumsSection" Grid.Row="0" Grid.Column="2">
                                 <TextBlock Text="{DynamicResource Str_Stats_TopAlbums}"
                                            FontFamily="{StaticResource Win10Font}"
                                            FontSize="12.5"
@@ -165,39 +185,44 @@
                         BorderThickness="0,0,0,1"
                         Padding="20,4,24,0">
                     <Grid>
-                        <StackPanel Orientation="Horizontal">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <WrapPanel Grid.Column="0" Orientation="Horizontal">
                             <RadioButton x:Name="TabRecent"
                                          Style="{StaticResource Win10PivotTabStyle}"
                                          Content="{DynamicResource Str_Stats_TabRecent}"
                                          GroupName="StatsPivot"
                                          IsChecked="True"
+                                         Margin="0,0,12,0"
                                          Checked="Tab_Checked" />
                             <RadioButton x:Name="TabPlays"
                                          Style="{StaticResource Win10PivotTabStyle}"
                                          Content="{DynamicResource Str_Stats_TabPlays}"
                                          GroupName="StatsPivot"
-                                         Margin="12,0,0,0"
+                                         Margin="0,0,12,0"
                                          Checked="Tab_Checked" />
                             <RadioButton x:Name="TabStale"
                                          Style="{StaticResource Win10PivotTabStyle}"
                                          Content="{DynamicResource Str_Stats_TabNotLately}"
                                          GroupName="StatsPivot"
-                                         Margin="12,0,0,0"
+                                         Margin="0,0,12,0"
                                          Checked="Tab_Checked" />
                             <RadioButton x:Name="TabNever"
                                          Style="{StaticResource Win10PivotTabStyle}"
                                          Content="{DynamicResource Str_Stats_TabNever}"
                                          GroupName="StatsPivot"
-                                         Margin="12,0,0,0"
                                          Checked="Tab_Checked" />
-                        </StackPanel>
+                        </WrapPanel>
 
                         <ComboBox x:Name="PlaysOrderCombo"
+                                  Grid.Column="1"
                                   Style="{StaticResource Win10ComboBoxStyle}"
                                   Width="165"
                                   HorizontalAlignment="Right"
                                   VerticalAlignment="Center"
-                                  Margin="0,0,0,4"
+                                  Margin="12,0,0,4"
                                   Visibility="Collapsed"
                                   SelectionChanged="PlaysOrderCombo_SelectionChanged" />
                     </Grid>

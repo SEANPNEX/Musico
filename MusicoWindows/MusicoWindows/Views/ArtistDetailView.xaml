@@ -49,7 +49,6 @@
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
 
                             <controls:ArtistAvatar x:Name="ArtistHeroAvatar"
@@ -59,7 +58,7 @@
                                                    Margin="0,0,20,0"
                                                    VerticalAlignment="Center" />
 
-                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,16,0">
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                 <TextBlock x:Name="ArtistNameText"
                                            Style="{StaticResource Win10PageTitleStyle}"
                                            TextWrapping="Wrap" />
@@ -67,32 +66,33 @@
                                            FontFamily="{StaticResource Win10Font}"
                                            FontSize="12.5"
                                            Foreground="{DynamicResource TextSecondaryBrush}"
+                                           TextTrimming="CharacterEllipsis"
                                            Margin="0,6,0,0" />
-                            </StackPanel>
-
-                            <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                                <Button Style="{StaticResource Win10PrimaryButtonStyle}"
-                                        Margin="0,0,8,0"
-                                        Click="PlayAll_Click">
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="&#xE768;" FontFamily="{StaticResource Win10GlyphFont}" FontSize="12" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                        <TextBlock Text="{DynamicResource Str_Common_Play}" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </Button>
-                                <Button Style="{StaticResource Win10ButtonStyle}"
-                                        Margin="0,0,8,0"
-                                        Click="ShuffleAll_Click">
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="&#xE8B1;" FontFamily="{StaticResource Win10GlyphFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                        <TextBlock Text="{DynamicResource Str_Common_Shuffle}" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </Button>
-                                <Button x:Name="MoreButton"
-                                        Style="{StaticResource Win10IconButtonStyle}"
-                                        Content="&#xE712;"
-                                        ToolTip="{DynamicResource Str_Common_MoreOptions}"
-                                        AutomationProperties.Name="{DynamicResource Str_Common_MoreOptions}"
-                                        Click="More_Click" />
+                                <WrapPanel Orientation="Horizontal" Margin="0,12,0,0">
+                                    <Button Style="{StaticResource Win10PrimaryButtonStyle}"
+                                            Margin="0,0,8,6"
+                                            Click="PlayAll_Click">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="&#xE768;" FontFamily="{StaticResource Win10GlyphFont}" FontSize="12" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                            <TextBlock Text="{DynamicResource Str_Common_Play}" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Button>
+                                    <Button Style="{StaticResource Win10ButtonStyle}"
+                                            Margin="0,0,8,6"
+                                            Click="ShuffleAll_Click">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="&#xE8B1;" FontFamily="{StaticResource Win10GlyphFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                            <TextBlock Text="{DynamicResource Str_Common_Shuffle}" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Button>
+                                    <Button x:Name="MoreButton"
+                                            Style="{StaticResource Win10IconButtonStyle}"
+                                            Margin="0,0,0,6"
+                                            Content="&#xE712;"
+                                            ToolTip="{DynamicResource Str_Common_MoreOptions}"
+                                            AutomationProperties.Name="{DynamicResource Str_Common_MoreOptions}"
+                                            Click="More_Click" />
+                                </WrapPanel>
                             </StackPanel>
                         </Grid>
                     </Grid>

@@ -45,19 +45,56 @@
                 BorderThickness="0,0,0,1"
                 Padding="16,12">
             <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <!-- Row 0: Track Title + Options / Close -->
+                <Grid Grid.Row="0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
                     <TextBlock x:Name="HeaderTitleText"
+                               Grid.Column="0"
                                Text="{DynamicResource Str_Lyrics_Title}"
                                FontFamily="{StaticResource Win10Font}"
                                FontSize="16"
                                FontWeight="SemiBold"
                                Foreground="{DynamicResource TextPrimaryBrush}"
-                               TextTrimming="CharacterEllipsis" />
-                    <Grid HorizontalAlignment="Left" Margin="0,3,0,0">
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center"
+                               Margin="0,0,8,0" />
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="OptionsButton"
+                                Style="{StaticResource Win10IconButtonStyle}"
+                                Width="28"
+                                Height="28"
+                                FontSize="13"
+                                Content="&#xE712;"
+                                ToolTip="{DynamicResource Str_Lyrics_OptionsTooltip}"
+                                AutomationProperties.Name="{DynamicResource Str_Lyrics_OptionsTooltip}"
+                                Click="Options_Click" />
+                        <Button x:Name="CloseButton"
+                                Style="{StaticResource Win10IconButtonStyle}"
+                                Width="28"
+                                Height="28"
+                                FontSize="13"
+                                Content="&#xE711;"
+                                ToolTip="{DynamicResource Str_Lyrics_ClosePanelTooltip}"
+                                AutomationProperties.Name="{DynamicResource Str_Lyrics_ClosePanelTooltip}"
+                                Click="Close_Click" />
+                    </StackPanel>
+                </Grid>
+
+                <!-- Row 1: Artist + Source Badge + Compact Action Buttons -->
+                <Grid Grid.Row="1" Margin="0,4,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Grid Grid.Column="0" VerticalAlignment="Center" Margin="0,0,6,0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
@@ -72,6 +109,7 @@
                                    Visibility="Collapsed" />
                         <Border x:Name="SourceTagBadge"
                                 Grid.Column="1"
+                                MaxWidth="180"
                                 Background="{DynamicResource AccentSubtleBrush}"
                                 BorderBrush="{DynamicResource ControlBorderBrush}"
                                 BorderThickness="1"
@@ -84,51 +122,52 @@
                                        FontSize="10.5"
                                        FontWeight="SemiBold"
                                        Foreground="{DynamicResource AccentBrush}"
+                                       TextTrimming="CharacterEllipsis"
                                        VerticalAlignment="Center" />
                         </Border>
                     </Grid>
-                </StackPanel>
 
-                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Button x:Name="SearchOnlineButton"
-                            Style="{StaticResource Win10IconButtonStyle}"
-                            Content="&#xE721;"
-                            ToolTip="{DynamicResource Str_Lyrics_SearchOnlineTooltip}"
-                            AutomationProperties.Name="{DynamicResource Str_Lyrics_SearchOnlineTooltip}"
-                            Click="SearchOnline_Click" />
-                    <Button x:Name="ImportButton"
-                            Style="{StaticResource Win10IconButtonStyle}"
-                            Content="&#xE8E5;"
-                            ToolTip="{DynamicResource Str_Lyrics_ImportTooltip}"
-                            AutomationProperties.Name="{DynamicResource Str_Lyrics_ImportTooltip}"
-                            Click="Import_Click" />
-                    <Button x:Name="ExportSidecarButton"
-                            Style="{StaticResource Win10IconButtonStyle}"
-                            Content="&#xE74E;"
-                            ToolTip="{DynamicResource Str_Lyrics_ExportSidecarTooltip}"
-                            AutomationProperties.Name="{DynamicResource Str_Lyrics_ExportSidecarTooltip}"
-                            Visibility="Collapsed"
-                            Click="ExportSidecar_Click" />
-                    <Button x:Name="RemoveButton"
-                            Style="{StaticResource Win10IconButtonStyle}"
-                            Content="&#xE74D;"
-                            ToolTip="{DynamicResource Str_Lyrics_RemoveTooltip}"
-                            AutomationProperties.Name="{DynamicResource Str_Lyrics_RemoveTooltip}"
-                            Visibility="Collapsed"
-                            Click="Remove_Click" />
-                    <Button x:Name="OptionsButton"
-                            Style="{StaticResource Win10IconButtonStyle}"
-                            Content="&#xE712;"
-                            ToolTip="{DynamicResource Str_Lyrics_OptionsTooltip}"
-                            AutomationProperties.Name="{DynamicResource Str_Lyrics_OptionsTooltip}"
-                            Click="Options_Click" />
-                    <Button x:Name="CloseButton"
-                            Style="{StaticResource Win10IconButtonStyle}"
-                            Content="&#xE711;"
-                            ToolTip="{DynamicResource Str_Lyrics_ClosePanelTooltip}"
-                            AutomationProperties.Name="{DynamicResource Str_Lyrics_ClosePanelTooltip}"
-                            Click="Close_Click" />
-                </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="SearchOnlineButton"
+                                Style="{StaticResource Win10IconButtonStyle}"
+                                Width="28"
+                                Height="28"
+                                FontSize="13"
+                                Content="&#xE721;"
+                                ToolTip="{DynamicResource Str_Lyrics_SearchOnlineTooltip}"
+                                AutomationProperties.Name="{DynamicResource Str_Lyrics_SearchOnlineTooltip}"
+                                Click="SearchOnline_Click" />
+                        <Button x:Name="ImportButton"
+                                Style="{StaticResource Win10IconButtonStyle}"
+                                Width="28"
+                                Height="28"
+                                FontSize="13"
+                                Content="&#xE8E5;"
+                                ToolTip="{DynamicResource Str_Lyrics_ImportTooltip}"
+                                AutomationProperties.Name="{DynamicResource Str_Lyrics_ImportTooltip}"
+                                Click="Import_Click" />
+                        <Button x:Name="ExportSidecarButton"
+                                Style="{StaticResource Win10IconButtonStyle}"
+                                Width="28"
+                                Height="28"
+                                FontSize="13"
+                                Content="&#xE74E;"
+                                ToolTip="{DynamicResource Str_Lyrics_ExportSidecarTooltip}"
+                                AutomationProperties.Name="{DynamicResource Str_Lyrics_ExportSidecarTooltip}"
+                                Visibility="Collapsed"
+                                Click="ExportSidecar_Click" />
+                        <Button x:Name="RemoveButton"
+                                Style="{StaticResource Win10IconButtonStyle}"
+                                Width="28"
+                                Height="28"
+                                FontSize="13"
+                                Content="&#xE74D;"
+                                ToolTip="{DynamicResource Str_Lyrics_RemoveTooltip}"
+                                AutomationProperties.Name="{DynamicResource Str_Lyrics_RemoveTooltip}"
+                                Visibility="Collapsed"
+                                Click="Remove_Click" />
+                    </StackPanel>
+                </Grid>
             </Grid>
         </Border>
 

@@ -390,9 +390,10 @@ public partial class FoldersView : UserControl
             card.SetResourceReference(Border.BorderBrushProperty, "ControlBorderBrush");
 
             var grid = new Grid();
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var icon = new TextBlock
             {
@@ -406,24 +407,31 @@ public partial class FoldersView : UserControl
                 VerticalAlignment = VerticalAlignment.Center
             };
             icon.SetResourceReference(TextBlock.ForegroundProperty, available ? "AccentBrush" : "WarningTextBrush");
+            Grid.SetRow(icon, 0);
             Grid.SetColumn(icon, 0);
 
-            var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 12, 0) };
-            var titleRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
+            var titleRow = new Grid { VerticalAlignment = VerticalAlignment.Center };
+            titleRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            titleRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var nameTb = new TextBlock
             {
                 Text = L.DisplayRootName(root),
                 FontFamily = (FontFamily)FindResource("Win10Font"),
                 FontSize = 15,
                 FontWeight = FontWeights.SemiBold,
+                TextTrimming = TextTrimming.CharacterEllipsis,
                 VerticalAlignment = VerticalAlignment.Center
             };
             nameTb.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
+            Grid.SetColumn(nameTb, 0);
             titleRow.Children.Add(nameTb);
 
             if (root.IsCloud || root.IsCloudTrackedLocal)
             {
-                titleRow.Children.Add(CreateCloudBadge(root.EffectiveProviderId, root.EffectiveCloudKind ?? root.Kind, isLocal: !root.IsCloud));
+                var badge = CreateCloudBadge(root.EffectiveProviderId, root.EffectiveCloudKind ?? root.Kind, isLocal: !root.IsCloud);
+                Grid.SetColumn(badge, 1);
+                titleRow.Children.Add(badge);
             }
 
             string locationDisplay = root.IsCloud
@@ -453,16 +461,17 @@ public partial class FoldersView : UserControl
 
             info.Children.Add(titleRow);
             info.Children.Add(detailTb);
+            Grid.SetRow(info, 0);
             Grid.SetColumn(info, 1);
 
-            var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var actions = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 10, 0, 0) };
             if (!available && root.Kind == RootKind.Picked)
             {
                 var locateBtn = new Button
                 {
                     Content = L.Get("Folders_LocateAgain"),
                     Style = (Style)FindResource("Win10ButtonStyle"),
-                    Margin = new Thickness(0, 0, 8, 0)
+                    Margin = new Thickness(0, 0, 8, 4)
                 };
                 locateBtn.Click += async (_, e) =>
                 {
@@ -481,7 +490,7 @@ public partial class FoldersView : UserControl
                     {
                         Content = L.Get("Folders_SwitchSource"),
                         Style = (Style)FindResource("Win10PrimaryButtonStyle"),
-                        Margin = new Thickness(0, 0, 8, 0)
+                        Margin = new Thickness(0, 0, 8, 4)
                     };
                     switchBtn.Click += (_, e) =>
                     {
@@ -495,7 +504,7 @@ public partial class FoldersView : UserControl
                 {
                     Content = L.Get("Folders_ManageExtensions"),
                     Style = (Style)FindResource("Win10ButtonStyle"),
-                    Margin = new Thickness(0, 0, 8, 0)
+                    Margin = new Thickness(0, 0, 8, 4)
                 };
                 extBtn.Click += (_, e) =>
                 {
@@ -511,7 +520,7 @@ public partial class FoldersView : UserControl
                 {
                     Style = (Style)FindResource("Win10ButtonStyle"),
                     ToolTip = L.Get("Folders_SaveCloudTooltip"),
-                    Margin = new Thickness(0, 0, 8, 0),
+                    Margin = new Thickness(0, 0, 8, 4),
                     IsEnabled = count > 0 && available
                 };
                 var saveContent = new StackPanel { Orientation = Orientation.Horizontal };
@@ -544,7 +553,7 @@ public partial class FoldersView : UserControl
                 {
                     Style = (Style)FindResource("Win10ButtonStyle"),
                     ToolTip = L.Get("Folders_UpdateFromCloud"),
-                    Margin = new Thickness(0, 0, 8, 0)
+                    Margin = new Thickness(0, 0, 8, 4)
                 };
                 var updateContent = new StackPanel { Orientation = Orientation.Horizontal };
                 updateContent.Children.Add(new TextBlock
@@ -572,7 +581,8 @@ public partial class FoldersView : UserControl
             var removeBtn = new Button
             {
                 Style = (Style)FindResource("Win10ButtonStyle"),
-                ToolTip = L.Get("Folders_RemoveFromLibraryTooltip")
+                ToolTip = L.Get("Folders_RemoveFromLibraryTooltip"),
+                Margin = new Thickness(0, 0, 0, 4)
             };
             var removeContent = new StackPanel { Orientation = Orientation.Horizontal };
             removeContent.Children.Add(new TextBlock
@@ -595,7 +605,8 @@ public partial class FoldersView : UserControl
                 ConfirmRemoveRoot(root);
             };
             actions.Children.Add(removeBtn);
-            Grid.SetColumn(actions, 2);
+            Grid.SetRow(actions, 1);
+            Grid.SetColumn(actions, 1);
 
             grid.Children.Add(icon);
             grid.Children.Add(info);
@@ -823,6 +834,8 @@ public partial class FoldersView : UserControl
                 FontFamily = (FontFamily)FindResource("Win10Font"),
                 FontSize = 17,
                 FontWeight = FontWeights.SemiBold,
+                TextWrapping = TextWrapping.Wrap,
+                TextAlignment = TextAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Center
             };
             t1.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
@@ -831,6 +844,8 @@ public partial class FoldersView : UserControl
                 Text = isSyncing ? L.Get("Folders_CloudSyncLoadingDesc") : L.Get("Folders_EmptyDesc"),
                 FontFamily = (FontFamily)FindResource("Win10Font"),
                 FontSize = 13,
+                TextWrapping = TextWrapping.Wrap,
+                TextAlignment = TextAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Margin = new Thickness(0, 4, 0, 0)
             };
@@ -1405,9 +1420,12 @@ public partial class FoldersView : UserControl
                 var tb = new TextBlock
                 {
                     Text = text,
+                    ToolTip = text,
                     FontFamily = (FontFamily)FindResource("Win10Font"),
                     FontSize = 13,
                     FontWeight = FontWeights.SemiBold,
+                    MaxWidth = 240,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
                     VerticalAlignment = VerticalAlignment.Center,
                     Padding = new Thickness(4, 2, 4, 2)
                 };
@@ -1416,9 +1434,17 @@ public partial class FoldersView : UserControl
             }
             else
             {
+                var btnLabel = new TextBlock
+                {
+                    Text = text,
+                    MaxWidth = 240,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
                 var btn = new Button
                 {
-                    Content = text,
+                    Content = btnLabel,
+                    ToolTip = text,
                     Style = (Style)FindResource("Win10FlatButtonStyle"),
                     Padding = new Thickness(6, 3, 6, 3),
                     FontSize = 13
@@ -1700,7 +1726,7 @@ public partial class FoldersView : UserControl
         var banner = new Border
         {
             Margin = new Thickness(0, 0, 0, 14),
-            Padding = new Thickness(14, 12, 14, 12),
+            Padding = new Thickness(14, 12, 14, 8),
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(0)
         };
@@ -1708,9 +1734,10 @@ public partial class FoldersView : UserControl
         banner.SetResourceReference(Border.BorderBrushProperty, "WarningTextBrush");
 
         var grid = new Grid();
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var warnGlyph = new TextBlock
         {
@@ -1721,15 +1748,17 @@ public partial class FoldersView : UserControl
             Margin = new Thickness(0, 2, 0, 0)
         };
         warnGlyph.SetResourceReference(TextBlock.ForegroundProperty, "WarningTextBrush");
+        Grid.SetRow(warnGlyph, 0);
         Grid.SetColumn(warnGlyph, 0);
 
-        var textPanel = new StackPanel { Margin = new Thickness(6, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center };
+        var textPanel = new StackPanel { Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
         var titleTb = new TextBlock
         {
             Text = L.Format("Folders_ExtensionBannerTitle", providerLabel),
             FontFamily = (FontFamily)FindResource("Win10Font"),
             FontSize = 13,
-            FontWeight = FontWeights.SemiBold
+            FontWeight = FontWeights.SemiBold,
+            TextWrapping = TextWrapping.Wrap
         };
         titleTb.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
         var descTb = new TextBlock
@@ -1745,12 +1774,13 @@ public partial class FoldersView : UserControl
         descTb.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
         textPanel.Children.Add(titleTb);
         textPanel.Children.Add(descTb);
+        Grid.SetRow(textPanel, 0);
         Grid.SetColumn(textPanel, 1);
 
-        var actionPanel = new StackPanel
+        var actionPanel = new WrapPanel
         {
             Orientation = Orientation.Horizontal,
-            VerticalAlignment = VerticalAlignment.Center
+            Margin = new Thickness(6, 10, 0, 0)
         };
         if (recoveryMatches.Count > 0)
         {
@@ -1759,7 +1789,7 @@ public partial class FoldersView : UserControl
             {
                 Style = (Style)FindResource("Win10PrimaryButtonStyle"),
                 Content = L.Get("Folders_SwitchSource"),
-                Margin = new Thickness(0, 0, 8, 0),
+                Margin = new Thickness(0, 0, 8, 4),
                 VerticalAlignment = VerticalAlignment.Center
             };
             switchBtn.Click += (_, _) => PromptEditCloudSource(root, string.Empty, bestMatchId);
@@ -1770,11 +1800,13 @@ public partial class FoldersView : UserControl
         {
             Style = (Style)FindResource("Win10ButtonStyle"),
             Content = L.Get("Folders_ManageExtensions"),
+            Margin = new Thickness(0, 0, 0, 4),
             VerticalAlignment = VerticalAlignment.Center
         };
         manageBtn.Click += (_, _) => _ctx?.OpenExtensions?.Invoke();
         actionPanel.Children.Add(manageBtn);
-        Grid.SetColumn(actionPanel, 2);
+        Grid.SetRow(actionPanel, 1);
+        Grid.SetColumn(actionPanel, 1);
 
         grid.Children.Add(warnGlyph);
         grid.Children.Add(textPanel);
@@ -1787,6 +1819,7 @@ public partial class FoldersView : UserControl
     {
         var badge = new Border
         {
+            MaxWidth = 140,
             Margin = new Thickness(8, 0, 0, 0),
             Padding = new Thickness(6, 2, 6, 2),
             BorderThickness = new Thickness(1),
@@ -1805,7 +1838,8 @@ public partial class FoldersView : UserControl
             Text = isLocal ? L.Format("Folders_CloudLocalBadge", cloudName) : cloudName,
             FontFamily = (FontFamily)FindResource("Win10Font"),
             FontSize = 10,
-            FontWeight = FontWeights.SemiBold
+            FontWeight = FontWeights.SemiBold,
+            TextTrimming = TextTrimming.CharacterEllipsis
         };
         badgeText.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
         badge.Child = badgeText;

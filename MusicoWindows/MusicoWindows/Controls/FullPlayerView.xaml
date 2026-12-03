@@ -145,6 +145,7 @@
                             Style="{StaticResource Win10ButtonStyle}"
                             Height="26"
                             MinHeight="26"
+                            MaxWidth="130"
                             Padding="10,2"
                             FontSize="11"
                             FontWeight="SemiBold"
@@ -152,7 +153,11 @@
                             Margin="8,0,4,0"
                             Visibility="Collapsed"
                             ToolTip="{DynamicResource Str_FullPlayer_QualityTooltip}"
-                            Click="Quality_Click" />
+                            Click="Quality_Click">
+                        <TextBlock x:Name="QualityButtonText"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                    </Button>
                     <Button x:Name="SongInfoButton"
                             Grid.Column="2"
                             Style="{StaticResource Win10IconButtonStyle}"
@@ -277,7 +282,9 @@
                            FontFamily="{StaticResource Win10Font}"
                            FontSize="12"
                            Foreground="{DynamicResource TextSecondaryBrush}"
-                           HorizontalAlignment="Center"
+                           HorizontalAlignment="Stretch"
+                           TextAlignment="Center"
+                           TextTrimming="CharacterEllipsis"
                            Margin="0,0,0,14" />
 
                 <!-- Bottom Utility Buttons (Queue/Lyrics in narrow Status 2, plus EQ, Sleep Timer) -->

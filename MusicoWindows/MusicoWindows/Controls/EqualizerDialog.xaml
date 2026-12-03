@@ -16,7 +16,9 @@
                 CornerRadius="8"
                 Padding="24"
                 MouseDown="Card_MouseDown">
-            <StackPanel>
+            <ScrollViewer VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled">
+                <StackPanel>
                 <!-- Header -->
                 <Grid Margin="0,0,0,18">
                     <TextBlock Text="{DynamicResource Str_Equalizer_Title}"
@@ -106,7 +108,8 @@
                             MinWidth="100"
                             Click="Done_Click" />
                 </Grid>
-            </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
         </Border>
     </Grid>
 </UserControl>

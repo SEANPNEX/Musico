@@ -39,7 +39,7 @@
                              Grid.Row="0"
                              Grid.Column="0"
                              Style="{StaticResource Win10TextBoxStyle}"
-                             MinWidth="180"
+                             MinWidth="100"
                              Height="34"
                              Margin="0,0,8,0"
                              ToolTip="{DynamicResource Str_Extensions_UrlPlaceholder}"
@@ -100,13 +100,9 @@
                     Background="{DynamicResource CardBackgroundBrush}"
                     BorderBrush="{DynamicResource DividerBrush}"
                     BorderThickness="0,0,0,1"
-                    Padding="24,10">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    Padding="24,10,24,6">
+                <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,16,4">
                         <TextBlock Text="{DynamicResource Str_Extensions_AutoUpdate}"
                                    FontFamily="{StaticResource Win10Font}"
                                    FontSize="13"
@@ -120,16 +116,16 @@
                                   Unchecked="AutoUpdateToggle_Changed" />
                     </StackPanel>
                     <Button x:Name="CheckUpdatesButton"
-                            Grid.Column="1"
                             Style="{StaticResource Win10ButtonStyle}"
                             Height="32"
+                            Margin="0,0,0,4"
                             Click="CheckUpdates_Click">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="&#xE895;" FontFamily="{StaticResource Win10GlyphFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0" />
                             <TextBlock Text="{DynamicResource Str_Extensions_CheckUpdates}" VerticalAlignment="Center" />
                         </StackPanel>
                     </Button>
-                </Grid>
+                </WrapPanel>
             </Border>
             <Border x:Name="BusyBanner"
                     Background="{DynamicResource CardBackgroundBrush}"
@@ -257,14 +253,21 @@
                             BorderBrush="{DynamicResource DividerBrush}"
                             BorderThickness="0,0,0,1">
                         <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
                             <TextBlock x:Name="LogsHeaderText"
+                                       Grid.Column="0"
                                        Text="{DynamicResource Str_Extensions_LogsTitle}"
                                        FontFamily="{StaticResource Win10Font}"
                                        FontSize="13"
                                        FontWeight="SemiBold"
                                        Foreground="{DynamicResource TextPrimaryBrush}"
+                                       TextTrimming="CharacterEllipsis"
+                                       Margin="0,0,8,0"
                                        VerticalAlignment="Center" />
-                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
                                 <Button Style="{StaticResource Win10ButtonStyle}"
                                         Content="{DynamicResource Str_Extensions_ClearLogs}"
                                         Padding="10,4"
@@ -299,10 +302,11 @@
               Visibility="Collapsed"
               MouseDown="ReviewOverlay_MouseDown">
             <Border x:Name="PermissionReviewCard"
-                    Width="490"
+                    MaxWidth="490"
                     MaxHeight="560"
-                    HorizontalAlignment="Center"
+                    HorizontalAlignment="Stretch"
                     VerticalAlignment="Center"
+                    Margin="16"
                     Background="{DynamicResource DialogSurfaceBrush}"
                     BorderBrush="{DynamicResource ControlBorderBrush}"
                     BorderThickness="1"
@@ -318,22 +322,34 @@
 
                     <StackPanel Grid.Row="0" Margin="0,0,0,14">
                         <Grid>
-                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                <TextBlock Text="&#xE72E;"
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Grid Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0"
+                                           Text="&#xE72E;"
                                            FontFamily="{StaticResource Win10GlyphFont}"
                                            FontSize="18"
                                            Foreground="{DynamicResource AccentBrush}"
                                            VerticalAlignment="Center"
                                            Margin="0,0,10,0" />
                                 <TextBlock x:Name="ReviewTitleText"
+                                           Grid.Column="1"
                                            Text="{DynamicResource Str_Extensions_ReviewTitle}"
                                            FontFamily="{StaticResource Win10Font}"
                                            FontSize="19"
                                            FontWeight="SemiBold"
                                            Foreground="{DynamicResource TextPrimaryBrush}"
+                                           TextTrimming="CharacterEllipsis"
                                            VerticalAlignment="Center" />
-                            </StackPanel>
-                            <Button Style="{StaticResource Win10IconButtonStyle}"
+                            </Grid>
+                            <Button Grid.Column="1"
+                                    Style="{StaticResource Win10IconButtonStyle}"
                                     Content="&#xE711;"
                                     HorizontalAlignment="Right"
                                     ToolTip="{DynamicResource Str_Common_Close}"
@@ -362,11 +378,13 @@
                                                    FontFamily="{StaticResource Win10Font}"
                                                    FontSize="15"
                                                    FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource TextPrimaryBrush}" />
+                                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                                   TextTrimming="CharacterEllipsis" />
                                         <TextBlock x:Name="ReviewExtMetaText"
                                                    FontFamily="{StaticResource Win10Font}"
                                                    FontSize="12"
                                                    Foreground="{DynamicResource TextSecondaryBrush}"
+                                                   TextTrimming="CharacterEllipsis"
                                                    Margin="0,2,0,0" />
                                         <TextBlock x:Name="ReviewExtDescText"
                                                    FontFamily="{StaticResource Win10Font}"
@@ -424,16 +442,18 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="8" />
-                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <Button x:Name="ReviewPrimaryButton"
                                 Grid.Column="0"
                                 Style="{StaticResource Win10PrimaryButtonStyle}"
+                                Padding="12,6"
                                 Content="{DynamicResource Str_Extensions_ApproveEnable}"
                                 Click="ApproveReview_Click" />
                         <Button x:Name="ReviewSecondaryButton"
                                 Grid.Column="2"
                                 Style="{StaticResource Win10ButtonStyle}"
+                                Padding="12,6"
                                 Content="{DynamicResource Str_Extensions_KeepDisabled}"
                                 Click="KeepDisabledReview_Click" />
                     </Grid>
@@ -447,10 +467,11 @@
               Background="{DynamicResource DialogOverlayBrush}"
               Visibility="Collapsed"
               MouseDown="QrOverlay_MouseDown">
-            <Border Width="420"
+            <Border MaxWidth="420"
                     MaxHeight="560"
-                    HorizontalAlignment="Center"
+                    HorizontalAlignment="Stretch"
                     VerticalAlignment="Center"
+                    Margin="16"
                     Background="{DynamicResource DialogSurfaceBrush}"
                     BorderBrush="{DynamicResource ControlBorderBrush}"
                     BorderThickness="1"
@@ -466,21 +487,33 @@
 
                     <StackPanel Grid.Row="0" Margin="0,0,0,16">
                         <Grid>
-                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                <TextBlock Text="&#xED14;"
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Grid Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0"
+                                           Text="&#xED14;"
                                            FontFamily="{StaticResource Win10GlyphFont}"
                                            FontSize="18"
                                            Foreground="{DynamicResource AccentBrush}"
                                            VerticalAlignment="Center"
                                            Margin="0,0,10,0" />
-                                <TextBlock Text="{DynamicResource Str_Extensions_QrLoginTitle}"
+                                <TextBlock Grid.Column="1"
+                                           Text="{DynamicResource Str_Extensions_QrLoginTitle}"
                                            FontFamily="{StaticResource Win10Font}"
                                            FontSize="19"
                                            FontWeight="SemiBold"
                                            Foreground="{DynamicResource TextPrimaryBrush}"
+                                           TextTrimming="CharacterEllipsis"
                                            VerticalAlignment="Center" />
-                            </StackPanel>
-                            <Button Style="{StaticResource Win10IconButtonStyle}"
+                            </Grid>
+                            <Button Grid.Column="1"
+                                    Style="{StaticResource Win10IconButtonStyle}"
                                     Content="&#xE711;"
                                     HorizontalAlignment="Right"
                                     ToolTip="{DynamicResource Str_Common_Close}"
