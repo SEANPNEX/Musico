@@ -103,7 +103,9 @@ struct BatchTagEditSheet: View {
                             HStack {
                                 Text(L10n.tr("Artist"))
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 68, alignment: .leading)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .frame(minWidth: 68, alignment: .leading)
                                 TextField(
                                     uniformArtist == nil ? L10n.tr("Mixed") : L10n.tr("Artist"),
                                     text: $artistInput
@@ -114,7 +116,9 @@ struct BatchTagEditSheet: View {
                             HStack {
                                 Text(L10n.tr("Album"))
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 68, alignment: .leading)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .frame(minWidth: 68, alignment: .leading)
                                 TextField(
                                     uniformAlbum == nil ? L10n.tr("Mixed") : L10n.tr("Album"),
                                     text: $albumInput
@@ -201,36 +205,67 @@ struct BatchSelectionBottomBar: View {
     }
 
     var body: some View {
+        let countLabel = Text(L10n.tr("%@ selected", String(selectedCount)))
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+
+        let selectAllButton = Button {
+            onToggleSelectAll()
+        } label: {
+            Text(allSelected ? L10n.tr("Deselect All") : L10n.tr("Select All"))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(totalCount == 0)
+
+        let editTagsButton = Button {
+            onEditTags()
+        } label: {
+            Text(L10n.tr("Edit Tags…"))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .tint(themeManager.accentColor)
+        .disabled(selectedCount == 0)
+
+        let doneButton = Button {
+            onDone()
+        } label: {
+            Text(L10n.tr("Done"))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+
         VStack(spacing: 0) {
             Divider()
-            HStack(spacing: 10) {
-                Text(L10n.tr("%@ selected", String(selectedCount)))
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-
-                Spacer(minLength: 8)
-
-                Button(allSelected ? L10n.tr("Deselect All") : L10n.tr("Select All")) {
-                    onToggleSelectAll()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    countLabel
+                    Spacer(minLength: 8)
+                    selectAllButton
+                    editTagsButton
+                    doneButton
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(totalCount == 0)
-
-                Button(L10n.tr("Edit Tags…")) {
-                    onEditTags()
+                VStack(spacing: 8) {
+                    HStack {
+                        countLabel
+                        Spacer(minLength: 8)
+                        doneButton
+                    }
+                    HStack(spacing: 8) {
+                        selectAllButton
+                        Spacer(minLength: 8)
+                        editTagsButton
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .tint(themeManager.accentColor)
-                .disabled(selectedCount == 0)
-
-                Button(L10n.tr("Done")) {
-                    onDone()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)

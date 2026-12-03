@@ -10,6 +10,7 @@ struct ToastOverlayView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             if let toast = toastManager.currentToast {
+                let toastShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
                 HStack(spacing: 10) {
                     if let systemImage = toast.systemImage {
                         Image(systemName: systemImage)
@@ -22,27 +23,32 @@ struct ToastOverlayView: View {
                         .lineLimit(2)
 
                     if toast.undoAction != nil {
-                        Button(toast.undoTitle ?? L10n.tr("Undo")) {
+                        Button {
                             toastManager.performUndo()
+                        } label: {
+                            Text(toast.undoTitle ?? L10n.tr("Undo"))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(themeManager.accentColor)
                         .buttonStyle(.borderless)
+                        .layoutPriority(1)
                         .padding(.leading, 4)
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .background(.regularMaterial, in: Capsule())
+                .background(.regularMaterial, in: toastShape)
                 .overlay {
-                    Capsule()
+                    toastShape
                         .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
                         .allowsHitTesting(false)
                 }
                 .shadow(color: .black.opacity(0.16), radius: 12, y: 4)
                 .padding(.horizontal, 16)
                 .padding(.bottom, bottomPadding)
-                .contentShape(Capsule())
+                .contentShape(toastShape)
                 .onTapGesture {
                     toastManager.dismiss()
                 }

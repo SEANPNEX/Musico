@@ -441,6 +441,7 @@ struct PlaylistDetailView: View {
     @State private var isSelecting = false
     @State private var selectedTrackIDs: Set<String> = []
     @State private var batchEditTarget: BatchTagEditTarget?
+    @State private var availableWidth: CGFloat = 0
 
     private var isFavourites: Bool {
         if case .favourites = ref { return true }
@@ -475,9 +476,17 @@ struct PlaylistDetailView: View {
 
     private var usesWideHero: Bool {
         #if targetEnvironment(macCatalyst)
-        return true
+        return AppLayout.usesWideDetailHero(
+            forWidth: availableWidth,
+            isRegularSizeClass: sizeClass == .regular,
+            isMacCatalyst: true
+        )
         #else
-        return sizeClass == .regular
+        return AppLayout.usesWideDetailHero(
+            forWidth: availableWidth,
+            isRegularSizeClass: sizeClass == .regular,
+            isMacCatalyst: false
+        )
         #endif
     }
 
@@ -628,6 +637,7 @@ struct PlaylistDetailView: View {
         }
         .listStyle(.plain)
         .hiddenScrollBackgroundIfThemed(themeManager)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .task(id: ref) {
@@ -694,7 +704,7 @@ struct PlaylistDetailView: View {
                     }
                     .fontWeight(.semibold)
                 } else {
-                    if !selectableIDs.isEmpty {
+                    if !selectableIDs.isEmpty && sizeClass != .compact {
                         Button(L10n.tr("Select")) {
                             selectedTrackIDs.removeAll()
                             isSelecting = true
@@ -721,6 +731,13 @@ struct PlaylistDetailView: View {
                     }
                     if playlistID != nil || !trackIDs.isEmpty {
                         Menu(L10n.tr("More"), systemImage: "ellipsis.circle") {
+                            if !selectableIDs.isEmpty && sizeClass == .compact {
+                                Button(L10n.tr("Select"), systemImage: "checkmark.circle") {
+                                    selectedTrackIDs.removeAll()
+                                    isSelecting = true
+                                }
+                                Divider()
+                            }
                             detailMoreMenu(trackIDs: trackIDs)
                         }
                     }
@@ -842,6 +859,16 @@ struct PlaylistDetailView: View {
                                         }
                                         heroMoreMenu(trackIDs: trackIDs)
                                     }
+                                }
+                            }
+                            VStack(alignment: .leading, spacing: 8) {
+                                heroPlayButton(trackIDs: trackIDs, title: title)
+                                heroShuffleButton(trackIDs: trackIDs, title: title)
+                                if playlistID != nil {
+                                    heroAddSongsButton
+                                }
+                                if playlistID != nil || !trackIDs.isEmpty {
+                                    heroMoreMenu(trackIDs: trackIDs)
                                 }
                             }
                         }
@@ -1068,14 +1095,20 @@ struct AddSongsToPlaylistSheet: View {
                                         Text(L10n.tr("Added"))
                                             .font(.caption2.weight(.medium))
                                             .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
                                             .padding(.horizontal, 8)
                                             .padding(.vertical, 3)
                                             .background(Color.primary.opacity(0.06), in: Capsule())
+                                            .layoutPriority(1)
                                     }
 
                                     Text(formatTime(track.duration))
                                         .font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .layoutPriority(1)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .contentShape(Rectangle())

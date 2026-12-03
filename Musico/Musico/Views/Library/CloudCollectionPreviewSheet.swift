@@ -185,14 +185,18 @@ private struct CloudCollectionPreviewContent: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
-                    HStack(spacing: 6) {
-                        badge(item.kind == .album ? L10n.tr("Album") : L10n.tr("Playlist"), tint: .secondary)
-                        badge(extensionDescriptor.badgeLabel, tint: themeManager.accentColor)
-                        let count = previewTracks.isEmpty ? (item.trackCount ?? 0) : previewTracks.count
-                        if count > 0 {
-                            Text(L10n.songCount(count))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            badge(item.kind == .album ? L10n.tr("Album") : L10n.tr("Playlist"), tint: .secondary)
+                            badge(extensionDescriptor.badgeLabel, tint: themeManager.accentColor)
+                            let count = previewTracks.isEmpty ? (item.trackCount ?? 0) : previewTracks.count
+                            if count > 0 {
+                                Text(L10n.songCount(count))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
                         }
                     }
                     .padding(.top, 2)
@@ -313,6 +317,8 @@ private struct CloudCollectionPreviewContent: View {
                     Text(formatTime(track.duration))
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -351,6 +357,8 @@ private struct CloudCollectionPreviewContent: View {
     private func badge(_ text: String, tint: Color) -> some View {
         Text(text)
             .font(.caption2.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(tint.opacity(0.14), in: Capsule())

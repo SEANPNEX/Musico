@@ -469,12 +469,15 @@ private struct PlayerPage: View {
         } label: {
             HStack(spacing: 3) {
                 Text(label)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 8, weight: .bold))
             }
             .font(.caption2.weight(.semibold))
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
+            .frame(maxWidth: 120)
             .background(themeManager.accentColor.opacity(0.14), in: Capsule())
             .foregroundStyle(themeManager.accentColor)
             .fixedSize(horizontal: true, vertical: false)
@@ -573,7 +576,7 @@ private struct PlayerPage: View {
     private var panelButtons: some View {
         let queueActive = activeSidePane == .queue || panel == .queue
         let lyricsActive = activeSidePane == .lyrics || isLyricsOverlayOpen || panel == .lyrics
-        return HStack(spacing: 10) {
+        return HStack(spacing: 8) {
             panelButton(L10n.tr("Queue"), "list.bullet", .queue, active: queueActive)
             panelButton(L10n.tr("Lyrics"), "quote.bubble", .lyrics, active: lyricsActive)
             panelButton(L10n.tr("Equalizer"), "slider.vertical.3", .equalizer, active: player.eq.enabled)
@@ -613,6 +616,7 @@ private struct PlayerPanelButton: View {
     @State private var isHovered = false
 
     var body: some View {
+        let tileShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         Button(action: action) {
             VStack(spacing: 4) {
                 Image(systemName: icon)
@@ -621,19 +625,19 @@ private struct PlayerPanelButton: View {
                 Text(title)
                     .font(.caption.weight(.medium))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                    .minimumScaleFactor(0.72)
             }
             .frame(maxWidth: .infinity, minHeight: 50)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 4)
             .padding(.vertical, 7)
-            .contentShape(Capsule())
+            .contentShape(tileShape)
         }
         .buttonStyle(.plain)
         .foregroundStyle(active ? themeManager.accentColor : Color.primary)
         .background {
             ZStack {
-                Capsule().fill(.regularMaterial)
-                Capsule().fill(
+                tileShape.fill(.regularMaterial)
+                tileShape.fill(
                     active
                         ? themeManager.accentColor.opacity(0.15)
                         : (isHovered ? Color.primary.opacity(0.09) : Color.primary.opacity(0.04))
@@ -642,7 +646,7 @@ private struct PlayerPanelButton: View {
             .allowsHitTesting(false)
         }
         .overlay {
-            Capsule()
+            tileShape
                 .strokeBorder(
                     active ? themeManager.accentColor.opacity(0.38) : Color.primary.opacity(0.14),
                     lineWidth: 0.75

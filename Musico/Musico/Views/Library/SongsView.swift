@@ -1132,12 +1132,17 @@ struct SongsView: View {
                 .background(Color(.secondarySystemFill), in: Capsule())
 
                 if isSearchFieldFocused {
-                    Button(L10n.tr("Cancel")) {
+                    Button {
                         navigation.updateSearchQueryFromUser("")
                         isSearchFieldFocused = false
                         navigation.isSearchPresented = false
+                    } label: {
+                        Text(L10n.tr("Cancel"))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .foregroundStyle(themeManager.accentColor)
+                    .layoutPriority(1)
                     .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
                 }
             }
@@ -1323,12 +1328,19 @@ struct SongsView: View {
                     .foregroundStyle(themeManager.accentColor)
                 Text("\(navigation.searchField.localizedTitle): \(trimmedQuery)")
                     .font(.subheadline.weight(.medium))
-                Spacer()
-                Button(L10n.tr("Clear Filter")) {
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 8)
+                Button {
                     navigation.clearSearchFieldTag()
+                } label: {
+                    Text(L10n.tr("Clear Filter"))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .font(.caption)
                 .buttonStyle(.borderless)
+                .layoutPriority(1)
             }
             .listRowSeparator(.hidden)
             .listRowInsets(Self.rowInsets)
@@ -1549,6 +1561,8 @@ struct SongsView: View {
                     Text(formatTime(duration))
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1611,10 +1625,13 @@ struct SongsView: View {
                     HStack(spacing: 6) {
                         Text(kindLabel)
                             .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(themeManager.accentColor.opacity(0.14), in: Capsule())
                             .foregroundStyle(themeManager.accentColor)
+                            .layoutPriority(1)
                         if let artist = item.artist, !artist.isEmpty {
                             Text(artist)
                                 .font(.subheadline)
@@ -1626,6 +1643,8 @@ struct SongsView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .layoutPriority(1)
                         }
                     }
                 }

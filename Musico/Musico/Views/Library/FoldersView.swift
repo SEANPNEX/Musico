@@ -96,10 +96,17 @@ struct FoldersView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
-                            Spacer()
-                            Button(L10n.tr("Retry")) { Task { await library.rescan() } }
-                                .buttonStyle(.borderless)
-                                .disabled(library.isScanning)
+                            Spacer(minLength: 8)
+                            Button {
+                                Task { await library.rescan() }
+                            } label: {
+                                Text(L10n.tr("Retry"))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .buttonStyle(.borderless)
+                            .layoutPriority(1)
+                            .disabled(library.isScanning)
                         }
                     }
                 }
@@ -409,10 +416,15 @@ struct FoldersView: View {
                         if let label = Self.sourceLabel(for: root, library: library, extensionStore: extensionStore) {
                             Text(label)
                                 .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .frame(maxWidth: 140)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(themeManager.accentColor.opacity(0.14), in: Capsule())
                                 .foregroundStyle(themeManager.accentColor)
+                                .layoutPriority(1)
                         }
                     }
                     if let syncProgress {
@@ -693,6 +705,7 @@ struct FolderDetailView: View {
     @Environment(\.themeManager) private var themeManager
     @Environment(\.appNavigation) private var navigation
     @Environment(DeleteItemPrompt.self) private var deletePrompt: DeleteItemPrompt?
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.dismiss) private var dismiss
     @State private var exportingRoot: LibraryRoot?
     @State private var showExtensionsSheet = false
@@ -804,11 +817,15 @@ struct FolderDetailView: View {
                                 extensionStore: extensionStore
                             ))
                                 .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .frame(maxWidth: 140)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(themeManager.accentColor.opacity(0.14), in: Capsule())
                                 .foregroundStyle(themeManager.accentColor)
-                                .lineLimit(1)
+                                .layoutPriority(1)
                         }
                         Spacer()
                         Button(L10n.tr("Remove Folder"), systemImage: "minus.circle") {
@@ -951,7 +968,12 @@ struct FolderDetailView: View {
                     }
                     .fontWeight(.semibold)
                 } else {
-                    if !editableDirectIDs.isEmpty {
+                    let hasCompactSecondaryActions = !editableAllIDs.isEmpty
+                        || (ref.path.isEmpty && (root?.kind.isCloud == true))
+                        || (root?.kind.isLocal == true && currentTracking != nil)
+                        || excludedCount > 0
+                        || canRemoveCurrentFolder
+                    if !editableDirectIDs.isEmpty && sizeClass != .compact {
                         Button(L10n.tr("Select")) {
                             selectedTrackIDs.removeAll()
                             isSelecting = true
@@ -962,50 +984,101 @@ struct FolderDetailView: View {
                             library.setFolderSortOrder(order, root: ref.root, path: ref.path)
                         }
                     }
-                    if !editableAllIDs.isEmpty {
-                        Menu(L10n.tr("More"), systemImage: "ellipsis.circle") {
-                            Button(L10n.tr("Edit All Songs' Tags…"), systemImage: "tag") {
-                                batchEditTarget = BatchTagEditTarget(trackIDs: editableAllIDs)
+                    if sizeClass == .compact {
+                        if hasCompactSecondaryActions || !editableDirectIDs.isEmpty {
+                            Menu(L10n.tr("More"), systemImage: "ellipsis.circle") {
+                                if !editableDirectIDs.isEmpty {
+                                    Button(L10n.tr("Select"), systemImage: "checkmark.circle") {
+                                        selectedTrackIDs.removeAll()
+                                        isSelecting = true
+                                    }
+                                }
+                                if !editableAllIDs.isEmpty {
+                                    Button(L10n.tr("Edit All Songs' Tags…"), systemImage: "tag") {
+                                        batchEditTarget = BatchTagEditTarget(trackIDs: editableAllIDs)
+                                    }
+                                }
+                                if ref.path.isEmpty, let root, root.kind.isCloud {
+                                    Button(L10n.tr("Edit Cloud Source…"), systemImage: "link") {
+                                        editingTarget = FolderTrackingTarget(root: root, path: "", displayName: currentName)
+                                    }
+                                    Button(L10n.tr("Save to Local Folder…"), systemImage: "square.and.arrow.down") {
+                                        exportingRoot = root
+                                    }
+                                }
+                                if let root, root.kind.isLocal, currentTracking != nil {
+                                    Button(L10n.tr("Update from Cloud"), systemImage: "icloud.and.arrow.down") {
+                                        updatingTarget = FolderTrackingTarget(root: root, path: ref.path, displayName: currentName)
+                                    }
+                                    Button(L10n.tr("Edit Cloud Source…"), systemImage: "link") {
+                                        editingTarget = FolderTrackingTarget(root: root, path: ref.path, displayName: currentName)
+                                    }
+                                }
+                                if excludedCount > 0 {
+                                    Button(L10n.tr("Restore Removed Subfolders (%@)", String(excludedCount)), systemImage: "arrow.uturn.backward") {
+                                        Task { await library.restoreExcludedFolders(ref.root) }
+                                    }
+                                }
+                                if canRemoveCurrentFolder {
+                                    Divider()
+                                    Button(L10n.tr("Remove Folder"), systemImage: "trash", role: .destructive) {
+                                        confirmRemoveFolder(
+                                            rootID: ref.root,
+                                            path: ref.path,
+                                            name: currentName,
+                                            root: root,
+                                            onCompleted: { dismiss() }
+                                        )
+                                    }
+                                }
                             }
                         }
-                    }
-                    if ref.path.isEmpty, let root, root.kind.isCloud {
-                        Button(L10n.tr("Edit Cloud Source…"), systemImage: "link") {
-                            editingTarget = FolderTrackingTarget(root: root, path: "", displayName: currentName)
+                    } else {
+                        if !editableAllIDs.isEmpty {
+                            Menu(L10n.tr("More"), systemImage: "ellipsis.circle") {
+                                Button(L10n.tr("Edit All Songs' Tags…"), systemImage: "tag") {
+                                    batchEditTarget = BatchTagEditTarget(trackIDs: editableAllIDs)
+                                }
+                            }
                         }
-                        .help(L10n.tr("Edit Cloud Source…"))
-                        Button(L10n.tr("Save to Local Folder…"), systemImage: "square.and.arrow.down") {
-                            exportingRoot = root
+                        if ref.path.isEmpty, let root, root.kind.isCloud {
+                            Button(L10n.tr("Edit Cloud Source…"), systemImage: "link") {
+                                editingTarget = FolderTrackingTarget(root: root, path: "", displayName: currentName)
+                            }
+                            .help(L10n.tr("Edit Cloud Source…"))
+                            Button(L10n.tr("Save to Local Folder…"), systemImage: "square.and.arrow.down") {
+                                exportingRoot = root
+                            }
+                            .help(L10n.tr("Save to Local Folder…"))
                         }
-                        .help(L10n.tr("Save to Local Folder…"))
-                    }
-                    if let root, root.kind.isLocal, currentTracking != nil {
-                        Button(L10n.tr("Update from Cloud"), systemImage: "icloud.and.arrow.down") {
-                            updatingTarget = FolderTrackingTarget(root: root, path: ref.path, displayName: currentName)
+                        if let root, root.kind.isLocal, currentTracking != nil {
+                            Button(L10n.tr("Update from Cloud"), systemImage: "icloud.and.arrow.down") {
+                                updatingTarget = FolderTrackingTarget(root: root, path: ref.path, displayName: currentName)
+                            }
+                            .help(L10n.tr("Update from Cloud"))
+                            Button(L10n.tr("Edit Cloud Source…"), systemImage: "link") {
+                                editingTarget = FolderTrackingTarget(root: root, path: ref.path, displayName: currentName)
+                            }
+                            .help(L10n.tr("Edit Cloud Source…"))
                         }
-                        .help(L10n.tr("Update from Cloud"))
-                        Button(L10n.tr("Edit Cloud Source…"), systemImage: "link") {
-                            editingTarget = FolderTrackingTarget(root: root, path: ref.path, displayName: currentName)
+                        if excludedCount > 0 {
+                            Button(L10n.tr("Restore Removed Subfolders (%@)", String(excludedCount)), systemImage: "arrow.uturn.backward") {
+                                Task { await library.restoreExcludedFolders(ref.root) }
+                            }
+                            .help(L10n.tr("Restore Removed Subfolders (%@)", String(excludedCount)))
                         }
-                        .help(L10n.tr("Edit Cloud Source…"))
-                    }
-                    if excludedCount > 0 {
-                        Button(L10n.tr("Restore Removed Subfolders (%@)", String(excludedCount)), systemImage: "arrow.uturn.backward") {
-                            Task { await library.restoreExcludedFolders(ref.root) }
+                        if canRemoveCurrentFolder {
+                            Button(L10n.tr("Remove Folder"), systemImage: "trash", role: .destructive) {
+                                confirmRemoveFolder(
+                                    rootID: ref.root,
+                                    path: ref.path,
+                                    name: currentName,
+                                    root: root,
+                                    onCompleted: { dismiss() }
+                                )
+                            }
+                            .help(L10n.tr("Remove Folder"))
                         }
-                        .help(L10n.tr("Restore Removed Subfolders (%@)", String(excludedCount)))
-                    }
-                    if canRemoveCurrentFolder {
-                        Button(L10n.tr("Remove Folder"), systemImage: "trash", role: .destructive) {
-                            confirmRemoveFolder(
-                                rootID: ref.root,
-                                path: ref.path,
-                                name: currentName,
-                                root: root,
-                                onCompleted: { dismiss() }
-                            )
-                        }
-                        .help(L10n.tr("Remove Folder"))
                     }
                 }
             }
@@ -1231,11 +1304,17 @@ struct SaveCloudPlaylistSheet: View {
                 Section(L10n.tr("Destination")) {
                     TextField(L10n.tr("Folder Name"), text: $folderName)
                         .disabled(isExporting || summary != nil)
-                    HStack {
+                    HStack(spacing: 8) {
                         Text(L10n.tr("Location"))
-                        Spacer()
-                        Button(parentFolderURL?.lastPathComponent ?? L10n.tr("Choose Folder…")) {
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 8)
+                        Button {
                             showLocationPicker = true
+                        } label: {
+                            Text(parentFolderURL?.lastPathComponent ?? L10n.tr("Choose Folder…"))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         }
                         .disabled(isExporting || summary != nil)
                     }
@@ -1326,7 +1405,7 @@ struct SaveCloudPlaylistSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if isExporting {
-                        Button(L10n.tr("Run in Background")) {
+                        Button(L10n.tr("Hide")) {
                             dismiss()
                         }
                     } else if summary == nil {
@@ -1565,7 +1644,7 @@ struct UpdateTrackedFolderSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if isUpdating {
-                        Button(L10n.tr("Run in Background")) {
+                        Button(L10n.tr("Hide")) {
                             dismiss()
                         }
                     }

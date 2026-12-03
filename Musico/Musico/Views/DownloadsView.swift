@@ -292,6 +292,8 @@ struct DownloadProgressMetricsView: View {
                     Text(DownloadManager.formattedPercentage(fraction))
                         .monospacedDigit()
                         .fontWeight(.medium)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
             .font(.subheadline)
@@ -307,12 +309,16 @@ struct DownloadProgressMetricsView: View {
                 HStack(spacing: 8) {
                     if let total = job.totalBytes, total > 0 {
                         Text("\(DownloadManager.formattedBytes(job.bytesDownloaded)) / \(DownloadManager.formattedBytes(total))")
+                            .lineLimit(1)
                     } else {
                         Text(DownloadManager.formattedBytes(job.bytesDownloaded))
+                            .lineLimit(1)
                     }
-                    Spacer()
+                    Spacer(minLength: 8)
                     if job.bytesPerSecond > 0 {
                         Text(DownloadManager.formattedSpeed(job.bytesPerSecond))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
                 .font(.caption.monospacedDigit())

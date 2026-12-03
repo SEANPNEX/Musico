@@ -117,11 +117,13 @@ private struct QueuesContentView: View {
                 .help(L10n.tr("Clear This Queue"))
 
                 #if targetEnvironment(macCatalyst)
-                Button(L10n.tr("Delete Queue"), systemImage: "trash", role: .destructive) {
-                    deleteQueue(viewed)
+                if !embeddedInInspector {
+                    Button(L10n.tr("Delete Queue"), systemImage: "trash", role: .destructive) {
+                        deleteQueue(viewed)
+                    }
+                    .disabled(!canDeleteQueues)
+                    .help(canDeleteQueues ? L10n.tr("Delete Queue") : L10n.tr("At least one queue is required"))
                 }
-                .disabled(!canDeleteQueues)
-                .help(canDeleteQueues ? L10n.tr("Delete Queue") : L10n.tr("At least one queue is required"))
                 #endif
 
                 if let onDone {
@@ -279,9 +281,12 @@ private struct QueuesContentView: View {
                         Text("\(queues.queues.count)")
                             .font(.caption.weight(.semibold).monospacedDigit())
                             .foregroundStyle(themeManager.accentColor)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(themeManager.accentColor.opacity(0.14), in: Capsule())
+                            .layoutPriority(1)
 
                         Image(systemName: "chevron.up.chevron.down")
                             .font(.caption.weight(.semibold))
@@ -771,9 +776,12 @@ private struct QueueSwitcherRowView: View {
                                 Text(L10n.tr("Playing"))
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(themeManager.accentColor)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background(themeManager.accentColor.opacity(0.14), in: Capsule())
+                                    .layoutPriority(1)
                             }
                         }
                         QueueSummary(queue: queue, isPlayingQueue: isPlayingQueue, player: player, library: library)

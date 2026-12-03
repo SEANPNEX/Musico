@@ -104,15 +104,16 @@ struct SettingsView: View {
         return Section(L10n.tr("Appearance")) {
             appearanceLivePreviewCard
 
-            Picker(L10n.tr("Theme Mode"), selection: Binding(
-                get: { themeManager.settings.themeMode },
-                set: { themeManager.setThemeMode($0) }
-            )) {
-                ForEach(AppThemeMode.allCases) { mode in
-                    Text(mode.displayName).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
+            ContentSizedSegmentedControl(
+                items: AppThemeMode.allCases,
+                selection: Binding(
+                    get: { themeManager.settings.themeMode },
+                    set: { themeManager.setThemeMode($0) }
+                ),
+                title: { $0.displayName }
+            )
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.vertical, 2)
 
             VStack(alignment: .leading, spacing: 10) {
                 Text(L10n.tr("Background Color"))
@@ -322,7 +323,7 @@ struct SettingsView: View {
             mainPreview
             #endif
         }
-        .frame(height: 76)
+        .frame(minHeight: 76)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -602,9 +603,11 @@ struct SettingsView: View {
 
     private var googleDriveSection: some View {
         Section {
-            HStack {
+            HStack(spacing: 8) {
                 Text(L10n.tr("Account Status"))
-                Spacer()
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 8)
                 if googleDriveOAuth.isSignedIn {
                     Text(googleDriveOAuth.accountEmail ?? L10n.tr("Connected"))
                         .foregroundStyle(.green)

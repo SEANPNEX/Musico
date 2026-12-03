@@ -72,6 +72,8 @@ struct ExtensionQRLoginSheet: View {
                         if let account = pollResult?.accountName, !account.isEmpty {
                             Text(account)
                                 .font(.subheadline.weight(.medium))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 4)
                                 .background(Color.green.opacity(0.14), in: Capsule())
@@ -102,6 +104,8 @@ struct ExtensionQRLoginSheet: View {
                                 if let account = pollResult?.accountName, !account.isEmpty {
                                     Text(account)
                                         .font(.subheadline.weight(.medium))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 3)
                                         .background(themeManager.accentColor.opacity(0.14), in: Capsule())

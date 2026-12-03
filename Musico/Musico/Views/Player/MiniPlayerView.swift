@@ -41,7 +41,15 @@ struct MiniPlayerView: View {
                             .scaleEffect(x: 1, y: 0.5, anchor: .top)
                         platformRow(track: track, buttonSize: buttonSize)
                     }
-                    .background(.bar)
+                    .background {
+                        #if targetEnvironment(macCatalyst)
+                        if !themeManager.isWindowTranslucent && themeManager.activeBackgroundColor == nil {
+                            Rectangle().fill(.bar)
+                        }
+                        #else
+                        Rectangle().fill(.bar)
+                        #endif
+                    }
                 }
             }
         }
@@ -176,25 +184,28 @@ struct MiniPlayerView: View {
                 .padding(.horizontal, 2)
                 .accessibilityHidden(true)
 
+            let showSecondaryActions = barWidth <= 0 || barWidth >= 430
             HStack(spacing: 2) {
-                Menu {
-                    TrackMenuItems(ids: [track.id], favouriteID: track.isEphemeral ? nil : track.id)
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.body)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
-                        .background(
-                            isMoreHovered ? Color.primary.opacity(0.08) : .clear,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                if showSecondaryActions {
+                    Menu {
+                        TrackMenuItems(ids: [track.id], favouriteID: track.isEphemeral ? nil : track.id)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 28)
+                            .background(
+                                isMoreHovered ? Color.primary.opacity(0.08) : .clear,
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.borderless)
+                    .onHover { isMoreHovered = $0 }
+                    .animation(MusicoMotion.microInteraction(reduceMotion: reduceMotion), value: isMoreHovered)
+                    .help(L10n.tr("Song options"))
+                    .accessibilityLabel(L10n.tr("Song options"))
                 }
-                .buttonStyle(.borderless)
-                .onHover { isMoreHovered = $0 }
-                .animation(MusicoMotion.microInteraction(reduceMotion: reduceMotion), value: isMoreHovered)
-                .help(L10n.tr("Song options"))
-                .accessibilityLabel(L10n.tr("Song options"))
 
                 DockIconButton(
                     title: L10n.tr("Lyrics"),
@@ -220,15 +231,17 @@ struct MiniPlayerView: View {
                     onQueue?()
                 }
 
-                DockIconButton(
-                    title: L10n.tr("Mini Player"),
-                    systemImage: "pip.enter",
-                    font: .subheadline,
-                    foreground: .secondary,
-                    width: 28,
-                    height: 28
-                ) {
-                    openWindow(id: "mini-player")
+                if showSecondaryActions {
+                    DockIconButton(
+                        title: L10n.tr("Mini Player"),
+                        systemImage: "pip.enter",
+                        font: .subheadline,
+                        foreground: .secondary,
+                        width: 28,
+                        height: 28
+                    ) {
+                        openWindow(id: "mini-player")
+                    }
                 }
             }
             .fixedSize(horizontal: true, vertical: false)

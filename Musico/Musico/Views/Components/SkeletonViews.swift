@@ -39,11 +39,11 @@ struct SkeletonTrackRowView: View {
             VStack(alignment: .leading, spacing: 6) {
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .fill(Color(.tertiarySystemFill))
-                    .frame(width: titleWidth, height: 13)
+                    .frame(maxWidth: titleWidth, minHeight: 13, maxHeight: 13, alignment: .leading)
 
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .fill(Color(.quaternarySystemFill))
-                    .frame(width: subtitleWidth, height: 10)
+                    .frame(maxWidth: subtitleWidth, minHeight: 10, maxHeight: 10, alignment: .leading)
             }
 
             Spacer(minLength: 8)

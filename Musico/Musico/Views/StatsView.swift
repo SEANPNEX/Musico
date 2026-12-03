@@ -92,18 +92,15 @@ struct StatsView: View {
         .animation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion), value: order)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Picker(L10n.tr("Show"), selection: Binding(
-                    get: { section },
-                    set: { newValue in
-                        withAnimation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion)) {
-                            section = newValue
-                        }
+                ContentSizedSegmentedControl(
+                    items: Section.allCases,
+                    selection: $section,
+                    title: { $0.localizedTitle }
+                ) { newValue in
+                    withAnimation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion)) {
+                        section = newValue
                     }
-                )) {
-                    ForEach(Section.allCases) { Text($0.localizedTitle).tag($0) }
                 }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 340)
             }
         }
     }
@@ -125,10 +122,13 @@ struct StatsView: View {
                 HStack {
                     Text(L10n.tr("Library Explored"))
                         .font(.subheadline.weight(.medium))
-                    Spacer()
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
                     Text("\(Int((fraction * 100).rounded()))% · \(playedCount) / \(eligible.count)")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 GeometryReader { proxy in
                     ZStack(alignment: .leading) {
@@ -220,6 +220,7 @@ struct StatsView: View {
                     Text(title)
                         .font(.subheadline.weight(.medium))
                         .lineLimit(1)
+                        .layoutPriority(0.5)
                     if let subtitle, !subtitle.isEmpty {
                         Text(subtitle)
                             .font(.caption)
@@ -230,6 +231,9 @@ struct StatsView: View {
                     Text(L10n.playCount(playCount))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                 }
                 GeometryReader { proxy in
                     ZStack(alignment: .leading) {
@@ -259,7 +263,11 @@ struct StatsView: View {
     private func total(_ value: String, _ label: String) -> some View {
         VStack(spacing: 2) {
             Text(value).font(.title3.weight(.semibold).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.6)
-            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity)
     }
@@ -290,6 +298,8 @@ private struct StatsListeningTimeCell: View {
             Text(L10n.tr("listened"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity)
     }

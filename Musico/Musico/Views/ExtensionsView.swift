@@ -247,10 +247,13 @@ struct ExtensionsView: View {
                         .lineLimit(1)
                     Text(ext.manifest.effectiveBadgeLabel)
                         .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(themeManager.accentColor.opacity(0.14), in: Capsule())
                         .foregroundStyle(themeManager.accentColor)
+                        .layoutPriority(1)
                 }
                 Text("v\(ext.manifest.version) · \(statusText(for: ext))")
                     .font(.caption)
@@ -276,20 +279,20 @@ struct ExtensionsView: View {
                         .foregroundStyle(subtitle.color)
                         .lineLimit(1)
                 }
-            }
-            Spacer()
-            if let pending = extensionStore.pendingUpdates[ext.id] {
-                Button {
-                    updateReviewTarget = pending
-                } label: {
-                    Text(L10n.tr("Review Update"))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                if let pending = extensionStore.pendingUpdates[ext.id] {
+                    Button {
+                        updateReviewTarget = pending
+                    } label: {
+                        Text(L10n.tr("Review Update"))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .padding(.top, 2)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .layoutPriority(1)
             }
+            Spacer(minLength: 8)
             Toggle(
                 "",
                 isOn: Binding(
@@ -436,12 +439,12 @@ struct ExtensionPermissionReviewSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.tr("Keep Disabled")) {
+                    Button(L10n.tr("Cancel")) {
                         dismiss()
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.tr("Allow & Enable")) {
+                    Button(L10n.tr("Enable")) {
                         extensionStore.approvePermissionsAndEnable(id: extensionItem.id)
                         dismiss()
                     }
@@ -524,12 +527,12 @@ struct ExtensionBatchPermissionReviewSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.tr("Keep Disabled")) {
+                    Button(L10n.tr("Cancel")) {
                         dismiss()
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.tr("Allow & Enable (%@)", String(selectedIDs.count))) {
+                    Button(L10n.tr("Enable (%@)", String(selectedIDs.count))) {
                         let chosenIDs = extensions.map(\.id).filter { selectedIDs.contains($0) }
                         extensionStore.approvePermissionsAndEnable(ids: chosenIDs)
                         dismiss()
@@ -630,7 +633,9 @@ struct ExtensionDetailView: View {
                     let isRefreshingAccount = extensionStore.refreshingAccountIDs.contains(ext.id)
                     HStack(spacing: 8) {
                         Text(L10n.tr("Account"))
-                        Spacer()
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 8)
                         if isRefreshingAccount {
                             ProgressView()
                                 .controlSize(.small)
@@ -801,20 +806,26 @@ struct ExtensionDetailView: View {
                             .foregroundStyle(.green)
                     }
                 }
-                HStack {
+                HStack(alignment: .top, spacing: 8) {
                     Text(L10n.tr("Capabilities"))
-                    Spacer()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 8)
                     Text(ext.manifest.capabilities.map(\.rawValue).joined(separator: ", "))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
                 }
                 if ext.manifest.capabilities.contains(.search) {
-                    HStack {
+                    HStack(alignment: .top, spacing: 8) {
                         Text(L10n.tr("Search Kinds"))
-                        Spacer()
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 8)
                         Text(ext.manifest.effectiveSearchKinds.map(\.localizedTitle).joined(separator: ", "))
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
                     }
                 }
                 Button(L10n.tr("Review Permissions…")) {
@@ -881,10 +892,13 @@ struct ExtensionDetailView: View {
                             HStack(spacing: 6) {
                                 Text(entry.level.rawValue.uppercased())
                                     .font(.caption2.weight(.bold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1)
                                     .background(levelColor(entry.level).opacity(0.16), in: Capsule())
                                     .foregroundStyle(levelColor(entry.level))
+                                    .layoutPriority(1)
                                 Text(L10n.formatDateTime(Date(timeIntervalSince1970: Double(entry.timestampMs) / 1000.0)))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)

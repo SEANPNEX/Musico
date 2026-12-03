@@ -23,6 +23,7 @@ struct EqualizerSheet: View {
 private struct EqualizerContent: View {
     @Bindable var player: PlayerController
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var sizeClass
 
     private static let labels = ["31", "62", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"]
 
@@ -51,9 +52,15 @@ private struct EqualizerContent: View {
                             Text(gainText(player.eq.gains[index]))
                                 .font(.system(size: 10).monospacedDigit())
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
                             VerticalSlider(value: band(index), range: EQSettings.gainRange)
                                 .frame(height: 170)
-                            Text(label).font(.caption2).foregroundStyle(.secondary)
+                            Text(label)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
                         }
                         .frame(maxWidth: .infinity)
                         .accessibilityElement(children: .combine)
@@ -70,7 +77,8 @@ private struct EqualizerContent: View {
                 .disabled(!player.eq.enabled)
 
             }
-            .padding(20)
+            .padding(.horizontal, sizeClass == .compact ? 12 : 20)
+            .padding(.vertical, 20)
             }
             .navigationTitle(L10n.tr("Equalizer"))
             .navigationBarTitleDisplayMode(.inline)

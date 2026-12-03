@@ -408,7 +408,7 @@ struct LyricsView: View {
                                 if distance <= 3 { return 0.36 }
                                 return 0.22
                             }()
-                            let lineScale: CGFloat = reduceMotion ? 1.0 : (isCurrent ? 1.04 : (distance <= 1 ? 0.96 : 0.92))
+                            let lineScale: CGFloat = reduceMotion ? 1.0 : (isCurrent ? 1.02 : (distance <= 1 ? 0.96 : 0.92))
 
                             Text(line.text.isEmpty ? "♪" : line.text)
                                 .font(.system(size: timedLyricBaseFontSize, weight: isCurrent ? .bold : .medium))
@@ -493,7 +493,9 @@ struct LyricsView: View {
                     } label: {
                         Label(L10n.tr("Sync to current line"), systemImage: "arrow.down.to.line")
                             .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 14)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .padding(.horizontal, 16)
                             .padding(.vertical, 8)
                             .background(.regularMaterial, in: Capsule())
                             .overlay {

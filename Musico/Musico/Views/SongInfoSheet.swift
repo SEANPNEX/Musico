@@ -232,7 +232,9 @@ struct SongInfoSheet: View {
         HStack {
             Text(label)
                 .foregroundStyle(.secondary)
-                .frame(width: 64, alignment: .leading)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(minWidth: 64, alignment: .leading)
             TextField(label, text: text)
                 .multilineTextAlignment(.trailing)
                 .onChange(of: text.wrappedValue) { _, _ in
@@ -249,7 +251,10 @@ struct SongInfoSheet: View {
             HStack {
                 Label(label, systemImage: icon)
                     .foregroundStyle(.primary)
-                Spacer()
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+                Spacer(minLength: 8)
                 Text(value.isEmpty ? "—" : value)
                     .foregroundStyle(value.isEmpty ? Color.secondary : themeManager.accentColor)
                     .lineLimit(1)
@@ -267,7 +272,10 @@ struct SongInfoSheet: View {
         HStack {
             Text(label)
                 .foregroundStyle(.secondary)
-            Spacer()
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
+            Spacer(minLength: 8)
             Text(value)
                 .monospacedDigit()
                 .multilineTextAlignment(.trailing)
@@ -278,6 +286,9 @@ struct SongInfoSheet: View {
         HStack(alignment: .top, spacing: 12) {
             Text(label)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
             Spacer(minLength: 8)
             Text(value)
                 .multilineTextAlignment(.trailing)

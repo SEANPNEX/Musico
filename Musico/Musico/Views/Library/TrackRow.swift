@@ -83,6 +83,9 @@ struct TrackRow: View {
             Text(formatTime(track.duration))
                 .font(.subheadline.monospacedDigit())
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
         }
         .contentShape(Rectangle())
         .opacity(library.isAvailable(track) ? 1 : 0.4)
@@ -221,7 +224,10 @@ struct ReorderableTrackRow: View {
                         Text("\(trackNumber)")
                             .font(.subheadline.monospacedDigit())
                             .foregroundStyle(isActive ? themeManager.accentColor : .secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .frame(minWidth: 26, alignment: .trailing)
+                            .layoutPriority(1)
                     }
                     TrackRow(track: track, subtitle: subtitle)
                 }
@@ -464,6 +470,8 @@ struct NamePromptSheet: View {
                         Text(badgeText)
                             .font(.caption.weight(.medium))
                             .foregroundStyle(themeManager.accentColor)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(themeManager.accentColor.opacity(0.12), in: Capsule())

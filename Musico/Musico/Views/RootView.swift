@@ -451,59 +451,56 @@ private struct CatalystCompactTabBar: View {
     let onReselect: (AppTab) -> Void
 
     @Environment(\.themeManager) private var themeManager
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var selectionNamespace
     @State private var hoveredTab: AppTab?
+    @State private var containerWidth: CGFloat = 0
+
+    private var isTightWidth: Bool {
+        containerWidth > 0 && containerWidth < 420
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                Spacer(minLength: 0)
-                pillSwitcher
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            Divider()
-                .opacity(0.35)
+        HStack(spacing: 0) {
+            Spacer(minLength: 0)
+            pillSwitcher
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, isTightWidth ? 8 : 12)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
+            containerWidth = newWidth
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("catalyst.compactTabBar")
     }
 
+    @ViewBuilder
     private var pillSwitcher: some View {
-        HStack(spacing: 2) {
+        let tabsRow = HStack(spacing: isTightWidth ? 1 : 2) {
             ForEach(AppTab.allCases, id: \.self) { tab in
                 tabButton(for: tab)
             }
         }
         .padding(3)
-        .background {
-            pillBackdrop
-                .allowsHitTesting(false)
-        }
-    }
 
-    @ViewBuilder
-    private var pillBackdrop: some View {
-        let shape = Capsule()
         if #available(macCatalyst 26.0, *) {
-            if themeManager.isWindowTranslucent {
-                Color.clear
-                    .background(.ultraThinMaterial, in: shape)
-                    .opacity(themeManager.effectiveBackgroundOpacity)
-                    .overlay {
-                        shape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
-                    }
-            } else {
-                Color.clear
-                    .glassEffect(.regular, in: shape)
+            GlassEffectContainer(spacing: 4) {
+                tabsRow
+                    .glassEffect(.regular.interactive(), in: Capsule())
             }
         } else {
-            shape
-                .fill(.regularMaterial)
-                .overlay {
-                    shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+            tabsRow
+                .background {
+                    Capsule()
+                        .fill(.regularMaterial)
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                        }
+                        .allowsHitTesting(false)
                 }
         }
     }
@@ -511,6 +508,12 @@ private struct CatalystCompactTabBar: View {
     private func tabButton(for tab: AppTab) -> some View {
         let isSelected = selectedTab == tab
         let isHovered = hoveredTab == tab
+        let labelFont: Font = isTightWidth
+            ? .footnote.weight(isSelected ? .semibold : .medium)
+            : .subheadline.weight(isSelected ? .semibold : .medium)
+        let iconFont: Font = isTightWidth
+            ? .footnote.weight(isSelected ? .semibold : .regular)
+            : .subheadline.weight(isSelected ? .semibold : .regular)
         return Button {
             if isSelected {
                 onReselect(tab)
@@ -520,24 +523,25 @@ private struct CatalystCompactTabBar: View {
                 }
             }
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: isTightWidth ? 4 : 5) {
                 Image(systemName: tab.systemImage)
-                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                    .font(iconFont)
                     .foregroundStyle(isSelected ? themeManager.accentColor : .secondary)
+                    .fixedSize()
                 Text(tab.localizedTitle)
-                    .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                    .font(labelFont)
                     .foregroundStyle(isSelected ? .primary : .secondary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                    .minimumScaleFactor(0.78)
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, isTightWidth ? 7 : 9)
             .padding(.vertical, 6)
             .background {
                 if isSelected {
                     selectedPillBackground
                 } else if isHovered {
                     Capsule()
-                        .fill(Color.primary.opacity(0.06))
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05))
                 }
             }
             .contentShape(Capsule())
@@ -564,16 +568,19 @@ private struct CatalystCompactTabBar: View {
 
     @ViewBuilder
     private var selectedPillBackground: some View {
-        let fill = Capsule()
-            .fill(themeManager.accentColor.opacity(0.16))
+        let thumbFill = Capsule()
+            .fill(colorScheme == .dark ? Color.white.opacity(0.16) : Color.primary.opacity(0.08))
             .overlay {
                 Capsule()
-                    .strokeBorder(themeManager.accentColor.opacity(0.24), lineWidth: 0.75)
+                    .strokeBorder(
+                        Color.white.opacity(colorScheme == .dark ? 0.20 : 0.45),
+                        lineWidth: 0.5
+                    )
             }
         if reduceMotion {
-            fill
+            thumbFill
         } else {
-            fill.matchedGeometryEffect(id: "activeTabIndicator", in: selectionNamespace)
+            thumbFill.matchedGeometryEffect(id: "activeTabIndicator", in: selectionNamespace)
         }
     }
 }

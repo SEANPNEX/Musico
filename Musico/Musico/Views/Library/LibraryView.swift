@@ -29,23 +29,73 @@ struct LibraryView: View {
     @State private var transitionForward = true
     @State private var didRestoreStoredSection = false
     @State private var lastObservedSection: Section = .songs
+    @State private var containerWidth: CGFloat = 0
+
+    private var showsSectionSwitcherInHeader: Bool {
+        #if targetEnvironment(macCatalyst)
+        return containerWidth > 0
+            && containerWidth < 560
+            && navigation.librarySection == .songs
+            && navigation.isSearchPresented
+        #else
+        return false
+        #endif
+    }
+
+    private func selectSection(_ newValue: Section) {
+        guard newValue != navigation.librarySection else { return }
+        if navigation.librarySection == .songs && newValue != .songs
+            && navigation.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            navigation.isSearchPresented = false
+        }
+        transitionForward = Section.isForward(from: navigation.librarySection, to: newValue)
+        lastObservedSection = newValue
+        storedSection = newValue
+        withAnimation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion)) {
+            navigation.librarySection = newValue
+        }
+    }
+
+    private var sectionSwitcher: some View {
+        ContentSizedSegmentedControl(
+            items: Section.allCases,
+            selection: Binding(
+                get: { navigation.librarySection },
+                set: { selectSection($0) }
+            ),
+            title: { $0.localizedTitle },
+            onSelect: { selectSection($0) }
+        )
+    }
 
     var body: some View {
         let transition = MusicoMotion.peerSwitchTransition(forward: transitionForward, reduceMotion: reduceMotion)
-        ZStack {
-            switch navigation.librarySection {
-            case .songs:
-                SongsView().transition(transition)
-            case .albums:
-                AlbumsView().transition(transition)
-            case .artists:
-                ArtistsView().transition(transition)
-            case .playlists:
-                PlaylistsView().transition(transition)
+        VStack(spacing: 0) {
+            if showsSectionSwitcherInHeader {
+                HStack {
+                    Spacer(minLength: 0)
+                    sectionSwitcher
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
             }
+            ZStack {
+                switch navigation.librarySection {
+                case .songs:
+                    SongsView().transition(transition)
+                case .albums:
+                    AlbumsView().transition(transition)
+                case .artists:
+                    ArtistsView().transition(transition)
+                case .playlists:
+                    PlaylistsView().transition(transition)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipped()
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { containerWidth = $0 }
         .animation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion), value: navigation.librarySection)
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
@@ -70,26 +120,10 @@ struct LibraryView: View {
             storedSection = newValue
         }
         .toolbar {
-            ToolbarItem(placement: .principal) {
-                Picker(L10n.tr("Show"), selection: Binding(
-                    get: { navigation.librarySection },
-                    set: { newValue in
-                        guard newValue != navigation.librarySection else { return }
-                        if navigation.librarySection == .songs && newValue != .songs
-                            && navigation.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            navigation.isSearchPresented = false
-                        }
-                        transitionForward = Section.isForward(from: navigation.librarySection, to: newValue)
-                        lastObservedSection = newValue
-                        storedSection = newValue
-                        withAnimation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion)) {
-                            navigation.librarySection = newValue
-                        }
-                    }
-                )) {
-                    ForEach(Section.allCases) { Text($0.localizedTitle).tag($0) }
+            if !showsSectionSwitcherInHeader {
+                ToolbarItem(placement: .principal) {
+                    sectionSwitcher
                 }
-                .pickerStyle(.segmented)
             }
         }
     }

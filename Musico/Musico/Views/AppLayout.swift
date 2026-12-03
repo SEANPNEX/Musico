@@ -6,6 +6,8 @@ enum AppLayout: Equatable {
 
     /// Narrowest window that still fits a sidebar, the content and the player bar comfortably.
     static let minimumSidebarWidth: CGFloat = 700
+    /// Narrowest content container that can fit a side-by-side detail hero (artwork + Play/Shuffle buttons).
+    static let minimumWideHeroWidth: CGFloat = 520
 
     static func resolve(width: CGFloat, compactWidth: Bool, phone: Bool) -> AppLayout {
         !phone && !compactWidth && width >= minimumSidebarWidth ? .sidebar : .tabs
@@ -15,6 +17,19 @@ enum AppLayout: Equatable {
     /// instead of falling back to a small floating modal sheet at narrow widths.
     static func usesInWindowPlayer(for layout: AppLayout, isMacCatalyst: Bool) -> Bool {
         isMacCatalyst || layout == .sidebar
+    }
+
+    /// Side-by-side detail hero layout (Album, Artist, Playlist) only fits when the container is
+    /// wide enough for artwork plus action buttons without horizontal overflow.
+    static func usesWideDetailHero(
+        forWidth width: CGFloat,
+        isRegularSizeClass: Bool,
+        isMacCatalyst: Bool
+    ) -> Bool {
+        if width.isFinite && width > 0 {
+            return width >= minimumWideHeroWidth && (isMacCatalyst || isRegularSizeClass)
+        }
+        return isMacCatalyst || isRegularSizeClass
     }
 }
 

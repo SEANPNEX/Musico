@@ -57,9 +57,15 @@ struct PlaybackScrubber: View {
                 }
             case .inline:
                 HStack(spacing: 8) {
-                    elapsed.frame(minWidth: 40, alignment: .trailing)
+                    elapsed
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(minWidth: 40, alignment: .trailing)
                     slider.controlSize(.mini)
-                    remaining.frame(minWidth: 44, alignment: .leading)
+                    remaining
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(minWidth: 44, alignment: .leading)
                 }
             }
         }

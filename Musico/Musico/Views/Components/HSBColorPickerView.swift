@@ -50,6 +50,8 @@ struct HSBColorPickerView: View {
                 Text(currentHex)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
 
                 if let clearActionLabel, let onClear {
                     Button(action: onClear) {
@@ -127,6 +129,8 @@ struct HSBColorPickerView: View {
                 Text(L10n.tr("Hex Color"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
 
                 TextField("#RRGGBB", text: $hexText)
                     .textFieldStyle(.roundedBorder)

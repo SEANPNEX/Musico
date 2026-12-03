@@ -140,6 +140,8 @@ struct CloudLyricsPickerSheet: View {
                 } label: {
                     Text(option.label)
                         .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
                         .background(isSelected ? themeManager.accentColor : Color.secondary.opacity(0.14), in: Capsule())
@@ -147,19 +149,12 @@ struct CloudLyricsPickerSheet: View {
                 }
                 .buttonStyle(.plain)
             }
-            if sourceOptions.count <= 4 {
-                Spacer(minLength: 0)
-            }
         }
         .padding(.horizontal, 16)
         .padding(.bottom, extensionStore.activeLyricsExtensions.isEmpty ? 6 : 10)
 
         VStack(alignment: .leading, spacing: 0) {
-            if sourceOptions.count > 4 {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    chips
-                }
-            } else {
+            ScrollView(.horizontal, showsIndicators: false) {
                 chips
             }
             if extensionStore.activeLyricsExtensions.isEmpty {
@@ -259,19 +254,25 @@ struct CloudLyricsPickerSheet: View {
                                 .lineLimit(1)
                         }
                         HStack(spacing: 6) {
-                            badge(candidate.sourceName, tint: themeManager.accentColor)
-                            badge(formatBadgeText(for: candidate), tint: candidate.isTimed ? .green : .secondary)
-                            if candidate.hasTranslation {
-                                badge(L10n.tr("Translated"), tint: .purple)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    badge(candidate.sourceName, tint: themeManager.accentColor)
+                                    badge(formatBadgeText(for: candidate), tint: candidate.isTimed ? .green : .secondary)
+                                    if candidate.hasTranslation {
+                                        badge(L10n.tr("Translated"), tint: .purple)
+                                    }
+                                }
                             }
                             if let durText = CloudLyricsFormatter.formatDurationAndDelta(
                                 candidateSec: candidate.durationSec,
                                 targetSec: targetDuration
                             ) {
-                                Spacer(minLength: 4)
                                 Text(durText)
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .layoutPriority(1)
                             }
                         }
                     }
@@ -298,21 +299,37 @@ struct CloudLyricsPickerSheet: View {
     private var previewPane: some View {
         if let candidate = selectedCandidate {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.tr("Preview"))
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text("\(candidate.sourceName) · \(formatBadgeText(for: candidate))")
-                            .font(.subheadline.weight(.medium))
+                let headerTitle = VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.tr("Preview"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text("\(candidate.sourceName) · \(formatBadgeText(for: candidate))")
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                let translationControl = HStack(spacing: 6) {
+                    Toggle(L10n.tr("Include Translation"), isOn: $includeTranslation)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                    Text(L10n.tr("Include Translation"))
+                        .font(.caption)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        headerTitle
+                        Spacer(minLength: 8)
+                        if candidate.hasTranslation {
+                            translationControl
+                        }
                     }
-                    Spacer()
-                    if candidate.hasTranslation {
-                        Toggle(L10n.tr("Include Translation"), isOn: $includeTranslation)
-                            .toggleStyle(.switch)
-                            .labelsHidden()
-                        Text(L10n.tr("Include Translation"))
-                            .font(.caption)
+                    VStack(alignment: .leading, spacing: 8) {
+                        headerTitle
+                        if candidate.hasTranslation {
+                            translationControl
+                        }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -375,6 +392,8 @@ struct CloudLyricsPickerSheet: View {
     private func badge(_ text: String, tint: Color) -> some View {
         Text(text)
             .font(.caption2.weight(.medium))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(tint.opacity(0.14), in: Capsule())

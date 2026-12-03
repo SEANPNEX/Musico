@@ -342,6 +342,8 @@ struct CommandPaletteView: View {
                 Text("Esc")
                     .font(.caption2.weight(.semibold).monospaced())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
                     .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
@@ -411,9 +413,12 @@ struct CommandPaletteView: View {
     private var footerHints: some View {
         HStack(spacing: 14) {
             Label(L10n.tr("Navigate"), systemImage: "arrow.up.arrow.down")
+                .lineLimit(1)
             Label(L10n.tr("Open"), systemImage: "return")
-            Spacer()
+                .lineLimit(1)
+            Spacer(minLength: 8)
             Text(L10n.tr("Esc to close"))
+                .lineLimit(1)
         }
         .font(.caption)
         .foregroundStyle(.secondary)

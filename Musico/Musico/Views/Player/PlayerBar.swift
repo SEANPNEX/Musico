@@ -133,7 +133,7 @@ struct PlayerBar: View {
                                 if themeManager.isWindowTranslucent {
                                     Color.clear
                                         .background(.ultraThinMaterial, in: pillShape)
-                                        .opacity(themeManager.effectiveBackgroundOpacity)
+                                        .opacity(max(0.45, themeManager.effectiveBackgroundOpacity))
                                         .overlay {
                                             pillShape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
                                         }

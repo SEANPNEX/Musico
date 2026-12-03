@@ -240,12 +240,21 @@ struct AlbumDetailView: View {
     @State private var isSelecting = false
     @State private var selectedTrackIDs: Set<String> = []
     @State private var batchEditTarget: BatchTagEditTarget?
+    @State private var availableWidth: CGFloat = 0
 
     private var usesWideHero: Bool {
         #if targetEnvironment(macCatalyst)
-        return true
+        return AppLayout.usesWideDetailHero(
+            forWidth: availableWidth,
+            isRegularSizeClass: sizeClass == .regular,
+            isMacCatalyst: true
+        )
         #else
-        return sizeClass == .regular
+        return AppLayout.usesWideDetailHero(
+            forWidth: availableWidth,
+            isRegularSizeClass: sizeClass == .regular,
+            isMacCatalyst: false
+        )
         #endif
     }
 
@@ -275,6 +284,7 @@ struct AlbumDetailView: View {
             )
         }
         .listStyle(.plain)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
         .hiddenScrollBackgroundIfThemed(themeManager)
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -381,27 +391,36 @@ struct AlbumDetailView: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
 
-                        HStack(spacing: 10) {
-                            Button {
-                                player.playInNamedQueue(album.trackIDs, name: queueName, startAt: 0, shuffle: false)
-                            } label: {
-                                Label(L10n.tr("Play"), systemImage: "play.fill")
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(album.trackIDs.isEmpty)
+                        let playButton = Button {
+                            player.playInNamedQueue(album.trackIDs, name: queueName, startAt: 0, shuffle: false)
+                        } label: {
+                            Label(L10n.tr("Play"), systemImage: "play.fill")
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(album.trackIDs.isEmpty)
 
-                            Button {
-                                let start = Int.random(in: 0..<max(album.trackIDs.count, 1))
-                                player.playInNamedQueue(album.trackIDs, name: queueName, startAt: start, shuffle: true)
-                            } label: {
-                                Label(L10n.tr("Shuffle"), systemImage: "shuffle")
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
+                        let shuffleButton = Button {
+                            let start = Int.random(in: 0..<max(album.trackIDs.count, 1))
+                            player.playInNamedQueue(album.trackIDs, name: queueName, startAt: start, shuffle: true)
+                        } label: {
+                            Label(L10n.tr("Shuffle"), systemImage: "shuffle")
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(album.trackIDs.isEmpty)
+
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 10) {
+                                playButton
+                                shuffleButton
                             }
-                            .buttonStyle(.bordered)
-                            .disabled(album.trackIDs.isEmpty)
+                            VStack(alignment: .leading, spacing: 8) {
+                                playButton
+                                shuffleButton
+                            }
                         }
                         .padding(.top, 4)
                     }
@@ -493,9 +512,17 @@ struct ArtistDetailView: View {
 
     private var usesWideHero: Bool {
         #if targetEnvironment(macCatalyst)
-        return true
+        return AppLayout.usesWideDetailHero(
+            forWidth: availableWidth,
+            isRegularSizeClass: sizeClass == .regular,
+            isMacCatalyst: true
+        )
         #else
-        return sizeClass == .regular
+        return AppLayout.usesWideDetailHero(
+            forWidth: availableWidth,
+            isRegularSizeClass: sizeClass == .regular,
+            isMacCatalyst: false
+        )
         #endif
     }
 
@@ -584,27 +611,36 @@ struct ArtistDetailView: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
 
-                        HStack(spacing: 10) {
-                            Button {
-                                player.playInNamedQueue(trackIDs, name: queueName, startAt: 0, shuffle: false)
-                            } label: {
-                                Label(L10n.tr("Play"), systemImage: "play.fill")
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(trackIDs.isEmpty)
+                        let playButton = Button {
+                            player.playInNamedQueue(trackIDs, name: queueName, startAt: 0, shuffle: false)
+                        } label: {
+                            Label(L10n.tr("Play"), systemImage: "play.fill")
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(trackIDs.isEmpty)
 
-                            Button {
-                                let start = Int.random(in: 0..<max(trackIDs.count, 1))
-                                player.playInNamedQueue(trackIDs, name: queueName, startAt: start, shuffle: true)
-                            } label: {
-                                Label(L10n.tr("Shuffle"), systemImage: "shuffle")
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
+                        let shuffleButton = Button {
+                            let start = Int.random(in: 0..<max(trackIDs.count, 1))
+                            player.playInNamedQueue(trackIDs, name: queueName, startAt: start, shuffle: true)
+                        } label: {
+                            Label(L10n.tr("Shuffle"), systemImage: "shuffle")
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(trackIDs.isEmpty)
+
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 10) {
+                                playButton
+                                shuffleButton
                             }
-                            .buttonStyle(.bordered)
-                            .disabled(trackIDs.isEmpty)
+                            VStack(alignment: .leading, spacing: 8) {
+                                playButton
+                                shuffleButton
+                            }
                         }
                         .padding(.top, 4)
                     }

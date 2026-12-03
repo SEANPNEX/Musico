@@ -28,6 +28,48 @@ final class AppLayoutTests: XCTestCase {
         XCTAssertTrue(AppLayout.usesInWindowPlayer(for: .sidebar, isMacCatalyst: false))
     }
 
+    func testDetailHeroLayoutRespectsContainerWidthOnCatalyst() {
+        XCTAssertFalse(AppLayout.usesWideDetailHero(forWidth: 375, isRegularSizeClass: true, isMacCatalyst: true))
+        XCTAssertFalse(AppLayout.usesWideDetailHero(forWidth: 480, isRegularSizeClass: true, isMacCatalyst: true))
+        XCTAssertFalse(AppLayout.usesWideDetailHero(forWidth: AppLayout.minimumWideHeroWidth - 1, isRegularSizeClass: true, isMacCatalyst: true))
+        XCTAssertTrue(AppLayout.usesWideDetailHero(forWidth: AppLayout.minimumWideHeroWidth, isRegularSizeClass: false, isMacCatalyst: true))
+        XCTAssertTrue(AppLayout.usesWideDetailHero(forWidth: 760, isRegularSizeClass: true, isMacCatalyst: true))
+        XCTAssertFalse(AppLayout.usesWideDetailHero(forWidth: 600, isRegularSizeClass: false, isMacCatalyst: false))
+        XCTAssertTrue(AppLayout.usesWideDetailHero(forWidth: 600, isRegularSizeClass: true, isMacCatalyst: false))
+    }
+
+    func testContentSizedSegmentedControlGivesNotLatelyAndFollowSystemBreathingRoom() {
+        let font = UIFont.systemFont(ofSize: 13.5, weight: .semibold)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+
+        let enStats = ["Recent", "Plays", "Not Lately", "Never"]
+        let enWidths = ContentSizedSegmentedControlLayout.segmentWidths(forTitles: enStats, font: font, availableWidth: 343)
+        XCTAssertEqual(enWidths.count, 4)
+        XCTAssertGreaterThan(enWidths[2], enWidths[1], "\"Not Lately\" should receive more width than \"Plays\"")
+        for (title, width) in zip(enStats, enWidths) {
+            let textWidth = ceil((title as NSString).size(withAttributes: attrs).width)
+            XCTAssertGreaterThanOrEqual(width, textWidth + 16, "\(title) segment width \(width) too tight for text \(textWidth)")
+        }
+        XCTAssertLessThanOrEqual(enWidths.reduce(0, +), 343)
+
+        let zhStats = ["最近播放", "播放次数", "久未播放", "从未播放"]
+        let zhWidths = ContentSizedSegmentedControlLayout.segmentWidths(forTitles: zhStats, font: font, availableWidth: 343)
+        XCTAssertEqual(zhWidths.count, 4)
+        for (title, width) in zip(zhStats, zhWidths) {
+            let textWidth = ceil((title as NSString).size(withAttributes: attrs).width)
+            XCTAssertGreaterThanOrEqual(width, textWidth + 16, "\(title) segment width \(width) too tight for text \(textWidth)")
+        }
+        XCTAssertLessThanOrEqual(zhWidths.reduce(0, +), 343)
+
+        let themeModes = ["Follow System", "Light", "Dark"]
+        let themeWidths = ContentSizedSegmentedControlLayout.segmentWidths(forTitles: themeModes, font: font, availableWidth: 311)
+        XCTAssertEqual(themeWidths.count, 3)
+        XCTAssertGreaterThan(themeWidths[0], themeWidths[1], "\"Follow System\" should receive more width than \"Light\"")
+        let followWidth = ceil(("Follow System" as NSString).size(withAttributes: attrs).width)
+        XCTAssertGreaterThanOrEqual(themeWidths[0], followWidth + 16)
+        XCTAssertLessThanOrEqual(themeWidths.reduce(0, +), 311)
+    }
+
     func testPlayerBarVolumeControlsThreshold() {
         XCTAssertFalse(PlayerBar.showsVolumeControls(forWidth: 740))
         XCTAssertFalse(PlayerBar.showsVolumeControls(forWidth: PlayerBar.volumeControlsMinWidth - 1))
@@ -502,6 +544,53 @@ final class AppLayoutTests: XCTestCase {
                 XCTAssertEqual(navigation.selectedTab, .stats)
             }
         }
+    }
+
+    @MainActor
+    func testStatsViewSegmentedControlApportionsWidthByContent() async throws {
+        let dir = makeTempDir()
+        let library = LibraryStore(
+            directory: dir,
+            documentsURL: dir,
+            reader: StubReader(),
+            artwork: ArtworkCache(directory: dir.appendingPathComponent("Artwork"))
+        )
+        let history = PlayHistoryStore(directory: dir)
+        let scene = try XCTUnwrap(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        )
+        let window = UIWindow(windowScene: scene)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        window.frame = CGRect(x: 0, y: 0, width: 460, height: 700)
+        window.rootViewController = UIHostingController(
+            rootView: NavigationStack {
+                StatsView()
+                    .environment(library)
+                    .environment(history)
+                    .applyTheme(ThemeManager.shared)
+            }
+            .frame(width: 460, height: 700)
+        )
+        window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+
+        var foundControl: UISegmentedControl?
+        for _ in 0..<40 {
+            window.layoutIfNeeded()
+            if let match = collectViews(in: window, ofType: UISegmentedControl.self).first(where: { $0.numberOfSegments == 4 }) {
+                foundControl = match
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        let control = try XCTUnwrap(foundControl, "StatsView should mount a 4-segment UISegmentedControl")
+        XCTAssertTrue(control.apportionsSegmentWidthsByContent)
+        XCTAssertGreaterThan(control.widthForSegment(at: 2), 0)
+        XCTAssertGreaterThan(control.widthForSegment(at: 2), control.widthForSegment(at: 1))
     }
 
     private func collectViewControllers<T: UIViewController>(
