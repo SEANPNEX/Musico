@@ -132,17 +132,105 @@ private struct AlbumGridCard: View {
     }
 }
 
+enum HeroHeaderBackdropStyle: Equatable, Sendable {
+    case album
+    case artist
+    case playlist
+}
+
+enum HeroHeaderBackdropLayout {
+    static func clampedTopSafeArea(_ inset: CGFloat) -> CGFloat {
+        guard inset.isFinite else { return 0 }
+        return min(max(inset, 0), 160)
+    }
+
+    static func backdropHeight(
+        for style: HeroHeaderBackdropStyle,
+        usesWideHero: Bool,
+        topSafeAreaInset: CGFloat
+    ) -> CGFloat {
+        let safeTop = clampedTopSafeArea(topSafeAreaInset)
+        let contentHeight: CGFloat
+        switch (style, usesWideHero) {
+        case (.album, true):
+            contentHeight = 236
+        case (.album, false):
+            contentHeight = 376
+        case (.artist, true):
+            contentHeight = 206
+        case (.artist, false):
+            contentHeight = 286
+        case (.playlist, true):
+            contentHeight = 236
+        case (.playlist, false):
+            contentHeight = 376
+        }
+        return safeTop + contentHeight
+    }
+
+    static func scrollOpacity(scrollOffset: CGFloat, backdropHeight: CGFloat) -> Double {
+        guard scrollOffset.isFinite, backdropHeight.isFinite, backdropHeight > 0 else { return 1 }
+        let clampedOffset = max(0, scrollOffset)
+        let fadeDistance = max(120, backdropHeight * 0.65)
+        return max(0, min(1, 1 - Double(clampedOffset / fadeDistance)))
+    }
+
+    static func scrollVerticalOffset(
+        scrollOffset: CGFloat,
+        backdropHeight: CGFloat,
+        reduceMotion: Bool
+    ) -> CGFloat {
+        guard !reduceMotion, scrollOffset.isFinite, backdropHeight.isFinite, backdropHeight > 0 else {
+            return 0
+        }
+        let clampedOffset = max(0, scrollOffset)
+        return -min(clampedOffset * 0.35, backdropHeight * 0.5)
+    }
+}
+
+struct DetailHeroButtonLabel: View {
+    let title: String
+    let systemImage: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: systemImage)
+                .font(.subheadline.weight(.semibold))
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+        }
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+struct DetailScrollOffsetModifier: ViewModifier {
+    @Binding var scrollOffset: CGFloat
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, macCatalyst 18.0, *) {
+            content.onScrollGeometryChange(for: CGFloat.self) { geometry in
+                max(0, geometry.contentOffset.y + geometry.contentInsets.top)
+            } action: { _, newOffset in
+                scrollOffset = newOffset
+            }
+        } else {
+            content
+        }
+    }
+}
+
 struct HeroHeaderBackdrop: View {
     let artworkKey: String?
     var fallbackColor: Color
-    var height: CGFloat = 280
+    var height: CGFloat? = nil
 
     @Environment(LibraryStore.self) private var library
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var image: UIImage?
 
     var body: some View {
-        ZStack(alignment: .top) {
+        let backdrop = ZStack(alignment: .top) {
             LinearGradient(
                 colors: [fallbackColor.opacity(0.24), fallbackColor.opacity(0.06), .clear],
                 startPoint: .top,
@@ -151,7 +239,7 @@ struct HeroHeaderBackdrop: View {
 
             if let image {
                 Color.clear
-                    .frame(maxWidth: .infinity, maxHeight: height)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .overlay {
                         Image(uiImage: image)
                             .resizable()
@@ -171,7 +259,6 @@ struct HeroHeaderBackdrop: View {
                     )
             }
         }
-        .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .top)
         .clipped()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -183,6 +270,12 @@ struct HeroHeaderBackdrop: View {
             }
             let cache = library.artwork
             image = await Task.detached { cache.image(forKey: artworkKey) }.value
+        }
+
+        if let height {
+            backdrop.frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .top)
+        } else {
+            backdrop.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
     }
 }
@@ -248,10 +341,13 @@ struct AlbumDetailView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.languageManager) private var languageManager
     @Environment(\.themeManager) private var themeManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isSelecting = false
     @State private var selectedTrackIDs: Set<String> = []
     @State private var batchEditTarget: BatchTagEditTarget?
     @State private var availableWidth: CGFloat = 0
+    @State private var topSafeAreaInset: CGFloat = 0
+    @State private var scrollOffset: CGFloat = 0
 
     private var usesWideHero: Bool {
         #if targetEnvironment(macCatalyst)
@@ -277,13 +373,24 @@ struct AlbumDetailView: View {
         let allSelected = !selectableIDs.isEmpty && selectableIDs.allSatisfy { selectedTrackIDs.contains($0) }
         let totalDuration = tracks.reduce(0) { $0 + $1.duration }
         let queueName = "Album: \(album.title)"
+        let backdropHeight = HeroHeaderBackdropLayout.backdropHeight(
+            for: .album,
+            usesWideHero: usesWideHero,
+            topSafeAreaInset: topSafeAreaInset
+        )
 
         ZStack(alignment: .top) {
             HeroHeaderBackdrop(
                 artworkKey: album.artworkKey,
                 fallbackColor: themeManager.accentColor,
-                height: 290
+                height: backdropHeight
             )
+            .opacity(HeroHeaderBackdropLayout.scrollOpacity(scrollOffset: scrollOffset, backdropHeight: backdropHeight))
+            .offset(y: HeroHeaderBackdropLayout.scrollVerticalOffset(
+                scrollOffset: scrollOffset,
+                backdropHeight: backdropHeight,
+                reduceMotion: reduceMotion
+            ))
             .ignoresSafeArea(.container, edges: .top)
 
             List {
@@ -309,9 +416,10 @@ struct AlbumDetailView: View {
             }
             .listStyle(.plain)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
+            .modifier(DetailScrollOffsetModifier(scrollOffset: $scrollOffset))
             .scrollContentBackground(.hidden)
-            .hiddenScrollBackgroundIfThemed(themeManager)
         }
+        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { topSafeAreaInset = $0 }
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if isSelecting {
@@ -420,32 +528,18 @@ struct AlbumDetailView: View {
                         let playButton = Button {
                             player.playInNamedQueue(album.trackIDs, name: queueName, startAt: 0, shuffle: false)
                         } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "play.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                Text(L10n.tr("Play"))
-                                    .font(.subheadline.weight(.semibold))
-                            }
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                            DetailHeroButtonLabel(title: L10n.tr("Play"), systemImage: "play.fill")
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(themeManager.accentColor)
-                        .foregroundStyle(.white)
+                        .foregroundStyle(themeManager.prominentAccentForegroundColor)
                         .disabled(album.trackIDs.isEmpty)
 
                         let shuffleButton = Button {
                             let start = Int.random(in: 0..<max(album.trackIDs.count, 1))
                             player.playInNamedQueue(album.trackIDs, name: queueName, startAt: start, shuffle: true)
                         } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "shuffle")
-                                    .font(.subheadline.weight(.semibold))
-                                Text(L10n.tr("Shuffle"))
-                                    .font(.subheadline.weight(.semibold))
-                            }
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                            DetailHeroButtonLabel(title: L10n.tr("Shuffle"), systemImage: "shuffle")
                         }
                         .buttonStyle(.bordered)
                         .disabled(album.trackIDs.isEmpty)
@@ -539,6 +633,8 @@ struct ArtistDetailView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.themeManager) private var themeManager
     @State private var availableWidth: CGFloat = 0
+    @State private var topSafeAreaInset: CGFloat = 0
+    @State private var scrollOffset: CGFloat = 0
 
     private var usesFixedCardSize: Bool {
         #if targetEnvironment(macCatalyst)
@@ -572,13 +668,24 @@ struct ArtistDetailView: View {
         let artworkKey = albums.lazy.compactMap(\.artworkKey).first
             ?? tracks.lazy.compactMap(\.artworkKey).first
         let queueName = "Artist: \(artist)"
+        let backdropHeight = HeroHeaderBackdropLayout.backdropHeight(
+            for: .artist,
+            usesWideHero: usesWideHero,
+            topSafeAreaInset: topSafeAreaInset
+        )
 
         ZStack(alignment: .top) {
             HeroHeaderBackdrop(
                 artworkKey: artworkKey,
                 fallbackColor: themeManager.accentColor,
-                height: 260
+                height: backdropHeight
             )
+            .opacity(HeroHeaderBackdropLayout.scrollOpacity(scrollOffset: scrollOffset, backdropHeight: backdropHeight))
+            .offset(y: HeroHeaderBackdropLayout.scrollVerticalOffset(
+                scrollOffset: scrollOffset,
+                backdropHeight: backdropHeight,
+                reduceMotion: reduceMotion
+            ))
             .ignoresSafeArea(.container, edges: .top)
 
             List {
@@ -625,10 +732,11 @@ struct ArtistDetailView: View {
                     availableWidth = newWidth
                 }
             }
+            .modifier(DetailScrollOffsetModifier(scrollOffset: $scrollOffset))
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
-            .hiddenScrollBackgroundIfThemed(themeManager)
         }
+        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { topSafeAreaInset = $0 }
         .navigationTitle(L10n.displayArtist(artist))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -669,32 +777,18 @@ struct ArtistDetailView: View {
                         let playButton = Button {
                             player.playInNamedQueue(trackIDs, name: queueName, startAt: 0, shuffle: false)
                         } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "play.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                Text(L10n.tr("Play"))
-                                    .font(.subheadline.weight(.semibold))
-                            }
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                            DetailHeroButtonLabel(title: L10n.tr("Play"), systemImage: "play.fill")
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(themeManager.accentColor)
-                        .foregroundStyle(.white)
+                        .foregroundStyle(themeManager.prominentAccentForegroundColor)
                         .disabled(trackIDs.isEmpty)
 
                         let shuffleButton = Button {
                             let start = Int.random(in: 0..<max(trackIDs.count, 1))
                             player.playInNamedQueue(trackIDs, name: queueName, startAt: start, shuffle: true)
                         } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "shuffle")
-                                    .font(.subheadline.weight(.semibold))
-                                Text(L10n.tr("Shuffle"))
-                                    .font(.subheadline.weight(.semibold))
-                            }
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                            DetailHeroButtonLabel(title: L10n.tr("Shuffle"), systemImage: "shuffle")
                         }
                         .buttonStyle(.bordered)
                         .disabled(trackIDs.isEmpty)

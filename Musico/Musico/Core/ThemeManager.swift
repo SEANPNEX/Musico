@@ -627,6 +627,17 @@ final class ThemeManager {
         Color(hex: activeAccentHex) ?? Color(hex: AppearanceSettings.defaultAccentHex)!
     }
 
+    var prominentAccentForegroundHex: String {
+        guard let lum = ThemeColorHex.relativeLuminance(hex: activeAccentHex) else {
+            return "#FFFFFF"
+        }
+        return lum > 0.40 ? AppearanceSettings.darkForegroundHex : "#FFFFFF"
+    }
+
+    var prominentAccentForegroundColor: Color {
+        Color(hex: prominentAccentForegroundHex) ?? .white
+    }
+
     var resolvedForegroundHex: String? {
         if let customForeground = settings.customForegroundHex,
            let normalized = ThemeColorHex.normalize(customForeground) {

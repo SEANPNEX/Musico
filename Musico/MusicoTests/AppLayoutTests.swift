@@ -330,6 +330,56 @@ final class AppLayoutTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(SidebarRootView.sidebarMaxWidth, SidebarRootView.sidebarIdealWidth)
     }
 
+    func testHeroHeaderBackdropLayoutSizingAndScrollFade() {
+        XCTAssertEqual(HeroHeaderBackdropLayout.clampedTopSafeArea(-20), 0)
+        XCTAssertEqual(HeroHeaderBackdropLayout.clampedTopSafeArea(.nan), 0)
+        XCTAssertEqual(HeroHeaderBackdropLayout.clampedTopSafeArea(52), 52)
+        XCTAssertEqual(HeroHeaderBackdropLayout.clampedTopSafeArea(400), 160)
+
+        let styles: [HeroHeaderBackdropStyle] = [.album, .artist, .playlist]
+        for style in styles {
+            for inset in [CGFloat(0), CGFloat(52), CGFloat(98)] {
+                let wide = HeroHeaderBackdropLayout.backdropHeight(for: style, usesWideHero: true, topSafeAreaInset: inset)
+                let compact = HeroHeaderBackdropLayout.backdropHeight(for: style, usesWideHero: false, topSafeAreaInset: inset)
+                XCTAssertGreaterThan(compact, wide, "Compact hero backdrop should be taller than wide for \(style)")
+                XCTAssertEqual(
+                    HeroHeaderBackdropLayout.backdropHeight(for: style, usesWideHero: true, topSafeAreaInset: inset) - inset,
+                    HeroHeaderBackdropLayout.backdropHeight(for: style, usesWideHero: true, topSafeAreaInset: 0),
+                    accuracy: 0.001
+                )
+            }
+        }
+
+        XCTAssertEqual(HeroHeaderBackdropLayout.backdropHeight(for: .album, usesWideHero: true, topSafeAreaInset: 52), 288)
+        XCTAssertEqual(HeroHeaderBackdropLayout.backdropHeight(for: .artist, usesWideHero: true, topSafeAreaInset: 52), 258)
+        XCTAssertEqual(HeroHeaderBackdropLayout.backdropHeight(for: .playlist, usesWideHero: true, topSafeAreaInset: 52), 288)
+        XCTAssertEqual(HeroHeaderBackdropLayout.backdropHeight(for: .album, usesWideHero: false, topSafeAreaInset: 98), 474)
+        XCTAssertEqual(HeroHeaderBackdropLayout.backdropHeight(for: .artist, usesWideHero: false, topSafeAreaInset: 98), 384)
+        XCTAssertEqual(HeroHeaderBackdropLayout.backdropHeight(for: .playlist, usesWideHero: false, topSafeAreaInset: 98), 474)
+
+        let height: CGFloat = 288
+        XCTAssertEqual(HeroHeaderBackdropLayout.scrollOpacity(scrollOffset: -40, backdropHeight: height), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(HeroHeaderBackdropLayout.scrollOpacity(scrollOffset: 0, backdropHeight: height), 1.0, accuracy: 0.0001)
+
+        var previousOpacity = 1.0
+        for offset in stride(from: CGFloat(20), through: CGFloat(320), by: 20) {
+            let opacity = HeroHeaderBackdropLayout.scrollOpacity(scrollOffset: offset, backdropHeight: height)
+            XCTAssertGreaterThanOrEqual(opacity, 0.0)
+            XCTAssertLessThanOrEqual(opacity, previousOpacity)
+            previousOpacity = opacity
+        }
+        XCTAssertEqual(HeroHeaderBackdropLayout.scrollOpacity(scrollOffset: 240, backdropHeight: height), 0.0, accuracy: 0.0001)
+
+        XCTAssertEqual(HeroHeaderBackdropLayout.scrollVerticalOffset(scrollOffset: 100, backdropHeight: height, reduceMotion: true), 0)
+        XCTAssertEqual(HeroHeaderBackdropLayout.scrollVerticalOffset(scrollOffset: -30, backdropHeight: height, reduceMotion: false), 0)
+        XCTAssertLessThan(HeroHeaderBackdropLayout.scrollVerticalOffset(scrollOffset: 100, backdropHeight: height, reduceMotion: false), 0)
+        XCTAssertEqual(
+            HeroHeaderBackdropLayout.scrollVerticalOffset(scrollOffset: 1000, backdropHeight: height, reduceMotion: false),
+            -height * 0.5,
+            accuracy: 0.001
+        )
+    }
+
     #if targetEnvironment(macCatalyst)
     @MainActor
     func testCatalystRepeatedSidebarAndTabsTransitionsHostZeroTabBarControllers() async throws {

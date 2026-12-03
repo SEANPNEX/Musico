@@ -442,6 +442,8 @@ struct PlaylistDetailView: View {
     @State private var selectedTrackIDs: Set<String> = []
     @State private var batchEditTarget: BatchTagEditTarget?
     @State private var availableWidth: CGFloat = 0
+    @State private var topSafeAreaInset: CGFloat = 0
+    @State private var scrollOffset: CGFloat = 0
 
     private var isFavourites: Bool {
         if case .favourites = ref { return true }
@@ -494,15 +496,38 @@ struct PlaylistDetailView: View {
         let tracks = self.tracks
         let trackIDs = tracks.map(\.id)
         let totalDuration = tracks.reduce(0) { $0 + $1.duration }
+        let heroArtworkKey = tracks.lazy.compactMap(\.artworkKey).first
+        let heroFallbackColor = isFavourites ? Color.pink : themeManager.accentColor
+        let backdropHeight = HeroHeaderBackdropLayout.backdropHeight(
+            for: .playlist,
+            usesWideHero: usesWideHero,
+            topSafeAreaInset: topSafeAreaInset
+        )
 
-        List {
-            heroHeader(tracks: tracks, trackIDs: trackIDs, totalDuration: totalDuration)
-                .listRowSeparator(.hidden)
+        ZStack(alignment: .top) {
+            HeroHeaderBackdrop(
+                artworkKey: heroArtworkKey,
+                fallbackColor: heroFallbackColor,
+                height: backdropHeight
+            )
+            .opacity(HeroHeaderBackdropLayout.scrollOpacity(scrollOffset: scrollOffset, backdropHeight: backdropHeight))
+            .offset(y: HeroHeaderBackdropLayout.scrollVerticalOffset(
+                scrollOffset: scrollOffset,
+                backdropHeight: backdropHeight,
+                reduceMotion: reduceMotion
+            ))
+            .ignoresSafeArea(.container, edges: .top)
 
-            if tracks.isEmpty {
-                emptyStateView
+            List {
+                heroHeader(tracks: tracks, trackIDs: trackIDs, totalDuration: totalDuration)
                     .listRowSeparator(.hidden)
-            }
+                    .listRowBackground(Color.clear)
+
+                if tracks.isEmpty {
+                    emptyStateView
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                }
 
             if case .user(let id) = ref {
                 // The same song may be in a playlist twice, so rows are identified by position.
@@ -634,10 +659,13 @@ struct PlaylistDetailView: View {
                     library.moveFavourites(currentTrackIDs: trackIDs, from: source, to: destination)
                 }
             }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .modifier(DetailScrollOffsetModifier(scrollOffset: $scrollOffset))
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
         }
-        .listStyle(.plain)
-        .hiddenScrollBackgroundIfThemed(themeManager)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { topSafeAreaInset = $0 }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .task(id: ref) {
@@ -814,8 +842,6 @@ struct PlaylistDetailView: View {
 
     @ViewBuilder
     private func heroHeader(tracks: [Track], trackIDs: [String], totalDuration: TimeInterval) -> some View {
-        let heroArtworkKey = tracks.lazy.compactMap(\.artworkKey).first
-        let fallbackColor = isFavourites ? Color.pink : themeManager.accentColor
         Group {
             if usesWideHero {
                 HStack(alignment: .bottom, spacing: 22) {
@@ -904,9 +930,6 @@ struct PlaylistDetailView: View {
             }
         }
         .padding(16)
-        .background {
-            HeroHeaderBackdrop(artworkKey: heroArtworkKey, fallbackColor: fallbackColor)
-        }
         .padding(.vertical, 4)
     }
 
@@ -914,11 +937,11 @@ struct PlaylistDetailView: View {
         Button {
             player.playInNamedQueue(trackIDs, name: title, startAt: 0, shuffle: false)
         } label: {
-            Label(L10n.tr("Play"), systemImage: "play.fill")
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
+            DetailHeroButtonLabel(title: L10n.tr("Play"), systemImage: "play.fill")
         }
         .buttonStyle(.borderedProminent)
+        .tint(themeManager.accentColor)
+        .foregroundStyle(themeManager.prominentAccentForegroundColor)
         .disabled(trackIDs.isEmpty)
     }
 
@@ -927,9 +950,7 @@ struct PlaylistDetailView: View {
             let start = Int.random(in: 0..<max(trackIDs.count, 1))
             player.playInNamedQueue(trackIDs, name: title, startAt: start, shuffle: true)
         } label: {
-            Label(L10n.tr("Shuffle"), systemImage: "shuffle")
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
+            DetailHeroButtonLabel(title: L10n.tr("Shuffle"), systemImage: "shuffle")
         }
         .buttonStyle(.bordered)
         .disabled(trackIDs.isEmpty)
@@ -939,9 +960,7 @@ struct PlaylistDetailView: View {
         Button {
             showAddSongs = true
         } label: {
-            Label(L10n.tr("Add Songs"), systemImage: "plus")
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
+            DetailHeroButtonLabel(title: L10n.tr("Add Songs"), systemImage: "plus")
         }
         .buttonStyle(.bordered)
     }

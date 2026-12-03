@@ -363,4 +363,33 @@ final class ThemeManagerTests: XCTestCase {
         XCTAssertEqual(grayPreserved.saturation, 0, accuracy: 0.0001)
         XCTAssertEqual(grayPreserved.brightness, 128.0 / 255.0, accuracy: 0.005)
     }
+
+    func testProminentAccentForegroundContrast() {
+        let dir = makeTempDir()
+        let manager = ThemeManager(directory: dir)
+
+        let whiteForegroundPresets: [ForegroundColorPreset] = [
+            .coral, .ocean, .emerald, .amethyst, .rose, .monochrome
+        ]
+        for preset in whiteForegroundPresets {
+            manager.setForegroundPreset(preset)
+            XCTAssertEqual(
+                manager.prominentAccentForegroundHex,
+                "#FFFFFF",
+                "Expected white prominent foreground for preset \(preset.rawValue)"
+            )
+        }
+
+        manager.setForegroundPreset(.amber)
+        XCTAssertEqual(manager.prominentAccentForegroundHex, AppearanceSettings.darkForegroundHex)
+
+        manager.setCustomAccentHex("#FDE047")
+        XCTAssertEqual(manager.prominentAccentForegroundHex, AppearanceSettings.darkForegroundHex)
+
+        manager.setCustomAccentHex("#FFFFFF")
+        XCTAssertEqual(manager.prominentAccentForegroundHex, AppearanceSettings.darkForegroundHex)
+
+        manager.setCustomAccentHex("#111827")
+        XCTAssertEqual(manager.prominentAccentForegroundHex, "#FFFFFF")
+    }
 }
