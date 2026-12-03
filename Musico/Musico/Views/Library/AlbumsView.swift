@@ -17,9 +17,12 @@ struct AlbumsView: View {
     var body: some View {
         ScrollView {
             if library.albums.isEmpty {
-                ContentUnavailableView(L10n.tr("No Albums Yet"), systemImage: "square.stack",
-                                       description: Text(L10n.tr("Albums appear once your library has songs.")))
-                    .padding(.top, 80)
+                ContentUnavailableView(
+                    L10n.tr("No Albums Yet"),
+                    systemImage: "square.stack",
+                    description: Text(L10n.tr("Albums appear once your library has songs."))
+                )
+                .padding(.top, 80)
             } else {
                 AlbumGrid(albums: library.albums, availableWidth: availableWidth, centered: true)
                     .padding(.horizontal, 16)
@@ -76,6 +79,7 @@ struct AlbumGrid: View {
         let fixedGridWidth: CGFloat? = usesFixedCardSize
             ? StableCardGridLayout.albums.resolvedGridWidth(forAvailableWidth: effectiveWidth)
             : nil
+
         LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 20) {
             ForEach(albums) { album in
                 AlbumGridCard(album: album, artworkSize: fixedCardWidth)
@@ -131,26 +135,32 @@ private struct AlbumGridCard: View {
 struct HeroHeaderBackdrop: View {
     let artworkKey: String?
     var fallbackColor: Color
+    var height: CGFloat = 280
 
     @Environment(LibraryStore.self) private var library
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var image: UIImage?
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: .top) {
             LinearGradient(
-                colors: [fallbackColor.opacity(0.22), fallbackColor.opacity(0.04), .clear],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
+                colors: [fallbackColor.opacity(0.24), fallbackColor.opacity(0.06), .clear],
+                startPoint: .top,
+                endPoint: .bottom
             )
+
             if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .blur(radius: 46)
-                    .saturation(1.25)
-                    .opacity(0.32)
-                    .scaleEffect(1.25)
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: height)
+                    .overlay {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .blur(radius: 46)
+                            .saturation(1.25)
+                            .opacity(0.32)
+                            .scaleEffect(1.15)
+                    }
                     .clipped()
                     .mask(
                         LinearGradient(
@@ -161,7 +171,8 @@ struct HeroHeaderBackdrop: View {
                     )
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .top)
+        .clipped()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .animation(MusicoMotion.contentChange(reduceMotion: reduceMotion), value: image != nil)
@@ -266,26 +277,41 @@ struct AlbumDetailView: View {
         let allSelected = !selectableIDs.isEmpty && selectableIDs.allSatisfy { selectedTrackIDs.contains($0) }
         let totalDuration = tracks.reduce(0) { $0 + $1.duration }
         let queueName = "Album: \(album.title)"
-        List {
-            heroHeader(album: album, tracks: tracks, totalDuration: totalDuration, queueName: queueName)
-                .listRowSeparator(.hidden)
-            if !usesWideHero {
-                PlayShuffleButtons(ids: album.trackIDs, queueName: queueName)
-            }
-            TrackRows(
-                tracks: tracks,
-                queueName: queueName,
-                subtitle: { track in
-                    let artist = L10n.displayArtist(track.artist)
-                    return track.trackNumber.map { "\($0) · \(artist)" } ?? artist
-                },
-                isSelecting: isSelecting,
-                selectedIDs: $selectedTrackIDs
+
+        ZStack(alignment: .top) {
+            HeroHeaderBackdrop(
+                artworkKey: album.artworkKey,
+                fallbackColor: themeManager.accentColor,
+                height: 290
             )
+            .ignoresSafeArea(.container, edges: .top)
+
+            List {
+                heroHeader(album: album, tracks: tracks, totalDuration: totalDuration, queueName: queueName)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+
+                if !usesWideHero {
+                    PlayShuffleButtons(ids: album.trackIDs, queueName: queueName)
+                        .listRowBackground(Color.clear)
+                }
+
+                TrackRows(
+                    tracks: tracks,
+                    queueName: queueName,
+                    subtitle: { track in
+                        let artist = L10n.displayArtist(track.artist)
+                        return track.trackNumber.map { "\($0) · \(artist)" } ?? artist
+                    },
+                    isSelecting: isSelecting,
+                    selectedIDs: $selectedTrackIDs
+                )
+            }
+            .listStyle(.plain)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
+            .scrollContentBackground(.hidden)
+            .hiddenScrollBackgroundIfThemed(themeManager)
         }
-        .listStyle(.plain)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
-        .hiddenScrollBackgroundIfThemed(themeManager)
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if isSelecting {
@@ -394,20 +420,32 @@ struct AlbumDetailView: View {
                         let playButton = Button {
                             player.playInNamedQueue(album.trackIDs, name: queueName, startAt: 0, shuffle: false)
                         } label: {
-                            Label(L10n.tr("Play"), systemImage: "play.fill")
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
+                            HStack(spacing: 6) {
+                                Image(systemName: "play.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                Text(L10n.tr("Play"))
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         }
                         .buttonStyle(.borderedProminent)
+                        .tint(themeManager.accentColor)
+                        .foregroundStyle(.white)
                         .disabled(album.trackIDs.isEmpty)
 
                         let shuffleButton = Button {
                             let start = Int.random(in: 0..<max(album.trackIDs.count, 1))
                             player.playInNamedQueue(album.trackIDs, name: queueName, startAt: start, shuffle: true)
                         } label: {
-                            Label(L10n.tr("Shuffle"), systemImage: "shuffle")
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
+                            HStack(spacing: 6) {
+                                Image(systemName: "shuffle")
+                                    .font(.subheadline.weight(.semibold))
+                                Text(L10n.tr("Shuffle"))
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         }
                         .buttonStyle(.bordered)
                         .disabled(album.trackIDs.isEmpty)
@@ -444,9 +482,6 @@ struct AlbumDetailView: View {
             }
         }
         .padding(16)
-        .background {
-            HeroHeaderBackdrop(artworkKey: album.artworkKey, fallbackColor: themeManager.accentColor)
-        }
         .padding(.vertical, 4)
     }
 }
@@ -458,8 +493,11 @@ struct ArtistsView: View {
     var body: some View {
         List {
             if library.artists.isEmpty {
-                ContentUnavailableView(L10n.tr("No Artists Yet"), systemImage: "music.mic",
-                                       description: Text(L10n.tr("Artists appear once your library has songs.")))
+                ContentUnavailableView(
+                    L10n.tr("No Artists Yet"),
+                    systemImage: "music.mic",
+                    description: Text(L10n.tr("Artists appear once your library has songs."))
+                )
             }
             ForEach(library.artists, id: \.self) { artist in
                 let artistAlbums = library.albums(byArtist: artist)
@@ -534,46 +572,63 @@ struct ArtistDetailView: View {
         let artworkKey = albums.lazy.compactMap(\.artworkKey).first
             ?? tracks.lazy.compactMap(\.artworkKey).first
         let queueName = "Artist: \(artist)"
-        List {
-            heroHeader(
+
+        ZStack(alignment: .top) {
+            HeroHeaderBackdrop(
                 artworkKey: artworkKey,
-                albumsCount: albums.count,
-                tracksCount: tracks.count,
-                totalDuration: totalDuration,
-                trackIDs: trackIDs,
-                queueName: queueName
+                fallbackColor: themeManager.accentColor,
+                height: 260
             )
-            .listRowSeparator(.hidden)
-            if !usesWideHero {
-                PlayShuffleButtons(ids: trackIDs, queueName: queueName)
-            }
-            if !albums.isEmpty {
-                Section(L10n.tr("Albums")) {
-                    AlbumGrid(albums: albums, availableWidth: availableWidth).listRowSeparator(.hidden)
+            .ignoresSafeArea(.container, edges: .top)
+
+            List {
+                heroHeader(
+                    artworkKey: artworkKey,
+                    albumsCount: albums.count,
+                    tracksCount: tracks.count,
+                    totalDuration: totalDuration,
+                    trackIDs: trackIDs,
+                    queueName: queueName
+                )
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+
+                if !usesWideHero {
+                    PlayShuffleButtons(ids: trackIDs, queueName: queueName)
+                        .listRowBackground(Color.clear)
+                }
+
+                if !albums.isEmpty {
+                    Section(L10n.tr("Albums")) {
+                        AlbumGrid(albums: albums, availableWidth: availableWidth)
+                            .listRowSeparator(.hidden)
+                    }
+                }
+
+                Section(L10n.tr("Songs")) {
+                    TrackRows(tracks: tracks, queueName: queueName) { L10n.displayAlbum($0.album) }
                 }
             }
-            Section(L10n.tr("Songs")) {
-                TrackRows(tracks: tracks, queueName: queueName) { L10n.displayAlbum($0.album) }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                StableCardGridLayout.availableContentWidth(
+                    containerWidth: proxy.size.width,
+                    horizontalPadding: 16
+                )
+            } action: { newWidth in
+                var transaction = Transaction()
+                transaction.animation = StableCardGridLayout.albums.shouldAnimateColumnReflow(
+                    previousAvailableWidth: availableWidth,
+                    newAvailableWidth: newWidth,
+                    usesFixedSize: usesFixedCardSize
+                ) ? MusicoMotion.gridReflow(reduceMotion: reduceMotion) : nil
+                withTransaction(transaction) {
+                    availableWidth = newWidth
+                }
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .hiddenScrollBackgroundIfThemed(themeManager)
         }
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            StableCardGridLayout.availableContentWidth(
-                containerWidth: proxy.size.width,
-                horizontalPadding: 16
-            )
-        } action: { newWidth in
-            var transaction = Transaction()
-            transaction.animation = StableCardGridLayout.albums.shouldAnimateColumnReflow(
-                previousAvailableWidth: availableWidth,
-                newAvailableWidth: newWidth,
-                usesFixedSize: usesFixedCardSize
-            ) ? MusicoMotion.gridReflow(reduceMotion: reduceMotion) : nil
-            withTransaction(transaction) {
-                availableWidth = newWidth
-            }
-        }
-        .listStyle(.plain)
-        .hiddenScrollBackgroundIfThemed(themeManager)
         .navigationTitle(L10n.displayArtist(artist))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -614,20 +669,32 @@ struct ArtistDetailView: View {
                         let playButton = Button {
                             player.playInNamedQueue(trackIDs, name: queueName, startAt: 0, shuffle: false)
                         } label: {
-                            Label(L10n.tr("Play"), systemImage: "play.fill")
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
+                            HStack(spacing: 6) {
+                                Image(systemName: "play.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                Text(L10n.tr("Play"))
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         }
                         .buttonStyle(.borderedProminent)
+                        .tint(themeManager.accentColor)
+                        .foregroundStyle(.white)
                         .disabled(trackIDs.isEmpty)
 
                         let shuffleButton = Button {
                             let start = Int.random(in: 0..<max(trackIDs.count, 1))
                             player.playInNamedQueue(trackIDs, name: queueName, startAt: start, shuffle: true)
                         } label: {
-                            Label(L10n.tr("Shuffle"), systemImage: "shuffle")
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
+                            HStack(spacing: 6) {
+                                Image(systemName: "shuffle")
+                                    .font(.subheadline.weight(.semibold))
+                                Text(L10n.tr("Shuffle"))
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         }
                         .buttonStyle(.bordered)
                         .disabled(trackIDs.isEmpty)
@@ -661,9 +728,6 @@ struct ArtistDetailView: View {
             }
         }
         .padding(16)
-        .background {
-            HeroHeaderBackdrop(artworkKey: artworkKey, fallbackColor: themeManager.accentColor)
-        }
         .padding(.vertical, 4)
     }
 }
