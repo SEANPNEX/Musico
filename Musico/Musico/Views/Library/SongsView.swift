@@ -1,4 +1,7 @@
 import SwiftUI
+#if targetEnvironment(macCatalyst)
+import UIKit
+#endif
 
 enum SongSort: String, CaseIterable, Identifiable {
     case title = "Title", artist = "Artist", album = "Album", dateAdded = "Recently Added"
@@ -139,8 +142,11 @@ struct SongsView: View {
     @State private var lastHandledSearchFocusTrigger = 0
     #if targetEnvironment(macCatalyst)
     @State private var macContainerWidth: CGFloat = 0
-    #endif
+    @State private var macSearchFocusRequestID = 0
+    @State private var macSearchIsFocused = false
+    #else
     @FocusState private var isSearchFieldFocused: Bool
+    #endif
 
     private var activeSearchExtensions: [CloudSearchExtensionDescriptor] {
         extensionStore.activeSearchExtensions
@@ -163,9 +169,11 @@ struct SongsView: View {
         !isCloudMode && !trimmedQuery.isEmpty
     }
 
+    #if targetEnvironment(macCatalyst)
     private var shouldShowMacExpandedBar: Bool {
-        macSearchState.shouldShowExpandedBar(isFocused: isSearchFieldFocused, query: navigation.searchQuery)
+        macSearchState.shouldShowExpandedBar(isFocused: macSearchIsFocused, query: navigation.searchQuery)
     }
+    #endif
 
     private var songs: [Track] {
         if isSearchingLocal {
@@ -250,9 +258,11 @@ struct SongsView: View {
         .onChange(of: navigation.isSearchPresented) { _, presented in
             syncFocusFromNavigation(presented: presented)
         }
+        #if !targetEnvironment(macCatalyst)
         .onChange(of: isSearchFieldFocused) { oldFocused, focused in
             syncNavigationFromFocus(wasFocused: oldFocused, focused: focused)
         }
+        #endif
         .animation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion), value: sort)
         .animation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion), value: trimmedQuery)
         .animation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion), value: navigation.searchSource)
@@ -265,7 +275,7 @@ struct SongsView: View {
                     showsTrailingActions: showsTrailingActions
                 )
                 ToolbarItem(placement: .topBarTrailing) {
-                    MacToolbarSearchFieldView(
+                    MacCatalystToolbarSearchField(
                         searchPrompt: searchPrompt,
                         text: searchTextBinding,
                         isQueryEmpty: navigation.searchQuery.isEmpty,
@@ -273,7 +283,12 @@ struct SongsView: View {
                         accentColor: themeManager.accentColor,
                         colorScheme: colorScheme,
                         reduceMotion: reduceMotion,
-                        isSearchFieldFocused: $isSearchFieldFocused,
+                        focusRequestID: macSearchFocusRequestID,
+                        onFocusChange: { focused in
+                            let previous = macSearchIsFocused
+                            macSearchIsFocused = focused
+                            syncNavigationFromFocus(wasFocused: previous, focused: focused)
+                        },
                         onSubmit: {
                             if let selectedExt {
                                 cloudSearch.submitSearch(
@@ -287,11 +302,15 @@ struct SongsView: View {
                             collapseMacSearch()
                         }
                     )
+                    .frame(width: capsuleWidth, height: ToolbarSearchCapsuleView.fixedHeight)
+                    .fixedSize()
                 }
             } else {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(L10n.tr("Search"), systemImage: "magnifyingglass") {
-                        expandMacSearch()
+                        DispatchQueue.main.async {
+                            navigation.openSearchFocus()
+                        }
                     }
                     .help(L10n.tr("Search"))
                 }
@@ -395,9 +414,7 @@ struct SongsView: View {
         #if targetEnvironment(macCatalyst)
         .onDisappear {
             macSearchFocusGeneration += 1
-            if isSearchFieldFocused {
-                isSearchFieldFocused = false
-            }
+            macSearchIsFocused = false
             if !navigation.isSearchPresented && navigation.searchQuery.isEmpty {
                 macSearchState.collapse()
             }
@@ -464,12 +481,12 @@ struct SongsView: View {
     private func syncFocusFromNavigation(presented: Bool) {
         #if targetEnvironment(macCatalyst)
         if presented {
-            expandMacSearch()
+            if !(macSearchState.isExpanded && macSearchState.isFocusProtected()) {
+                expandMacSearch()
+            }
         } else {
             macSearchFocusGeneration += 1
-            if isSearchFieldFocused {
-                isSearchFieldFocused = false
-            }
+            macSearchIsFocused = false
             withAnimation(macSearchCollapseAnimation) {
                 _ = macSearchState.syncFromNavigation(
                     presented: false,
@@ -487,20 +504,17 @@ struct SongsView: View {
 
     private func syncNavigationFromFocus(wasFocused: Bool, focused: Bool) {
         #if targetEnvironment(macCatalyst)
-        let action = withAnimation(focused ? macSearchExpandAnimation : macSearchCollapseAnimation) {
-            macSearchState.syncFromFocus(
-                wasFocused: wasFocused,
-                focused: focused,
-                query: navigation.searchQuery
-            )
-        }
+        let action = macSearchState.syncFromFocus(
+            wasFocused: wasFocused,
+            focused: focused,
+            query: navigation.searchQuery
+        )
         switch action {
         case .none:
             break
         case .clearFocus:
-            if isSearchFieldFocused {
-                isSearchFieldFocused = false
-            }
+            macSearchFocusGeneration += 1
+            macSearchIsFocused = false
         case .reassertFocus:
             scheduleMacSearchFocus()
         case .setNavigationPresented(let desiredPresented):
@@ -528,8 +542,14 @@ struct SongsView: View {
     }
 
     private func expandMacSearch() {
-        let action = withAnimation(macSearchExpandAnimation) {
-            macSearchState.beginExpand(isFocused: isSearchFieldFocused)
+        let wasExpanded = macSearchState.isExpanded
+        let action: MacToolbarSearchState.ExpandAction
+        if wasExpanded {
+            action = macSearchState.beginExpand(isFocused: macSearchIsFocused)
+        } else {
+            action = withAnimation(macSearchExpandAnimation) {
+                macSearchState.beginExpand(isFocused: macSearchIsFocused)
+            }
         }
         if !navigation.isSearchPresented {
             navigation.isSearchPresented = true
@@ -541,27 +561,13 @@ struct SongsView: View {
 
     private func scheduleMacSearchFocus() {
         macSearchFocusGeneration += 1
-        let generation = macSearchFocusGeneration
-        Task { @MainActor in
-            await Task.yield()
-            if generation == macSearchFocusGeneration && macSearchState.isExpanded && !isSearchFieldFocused {
-                isSearchFieldFocused = true
-            }
-            try? await Task.sleep(for: .milliseconds(110))
-            if generation == macSearchFocusGeneration && macSearchState.isExpanded && !isSearchFieldFocused {
-                isSearchFieldFocused = true
-            }
-            try? await Task.sleep(for: .milliseconds(150))
-            if generation == macSearchFocusGeneration && macSearchState.isExpanded && !isSearchFieldFocused {
-                isSearchFieldFocused = true
-            }
-        }
+        macSearchFocusRequestID += 1
     }
 
     private func collapseMacSearch() {
         macSearchFocusGeneration += 1
+        macSearchIsFocused = false
         navigation.updateSearchQueryFromUser("")
-        isSearchFieldFocused = false
         navigation.isSearchPresented = false
         withAnimation(macSearchCollapseAnimation) {
             macSearchState.collapse()
@@ -570,7 +576,405 @@ struct SongsView: View {
 
     // MARK: - macOS Toolbar Search Field
 
-    private struct MacToolbarSearchFieldView: View {
+    private final class ToolbarSearchTextField: UITextField {
+        var onEscape: (() -> Void)?
+
+        override var keyCommands: [UIKeyCommand]? {
+            let escape = UIKeyCommand(
+                input: UIKeyCommand.inputEscape,
+                modifierFlags: [],
+                action: #selector(handleEscapeCommand)
+            )
+            escape.wantsPriorityOverSystemBehavior = true
+            return (super.keyCommands ?? []) + [escape]
+        }
+
+        @objc private func handleEscapeCommand() {
+            onEscape?()
+        }
+
+        override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            if presses.contains(where: { $0.key?.keyCode == .keyboardEscape }) {
+                onEscape?()
+                return
+            }
+            super.pressesBegan(presses, with: event)
+        }
+    }
+
+    private final class ToolbarSearchCapsuleView: UIView {
+        static let fixedHeight: CGFloat = 28
+
+        let textField = ToolbarSearchTextField()
+        let clearButton = UIButton(type: .custom)
+
+        private let contentStack = UIStackView()
+        private let iconView = UIImageView()
+        private let clearBadgeView = UIView()
+        private let clearIconView = UIImageView()
+
+        private var targetWidth: CGFloat
+        private var reduceMotion = false
+        private var hasAnimatedIn = false
+        private var lastHandledFocusRequestID = 0
+        private var pendingFocusRequest = false
+
+        private weak var constrainedHostView: UIView?
+        private var hostExactWidthConstraint: NSLayoutConstraint?
+        private var hostMaxWidthConstraint: NSLayoutConstraint?
+
+        var onCollapse: (() -> Void)?
+
+        init(initialWidth: CGFloat) {
+            self.targetWidth = Self.clampWidth(initialWidth)
+            super.init(frame: CGRect(x: 0, y: 0, width: self.targetWidth, height: Self.fixedHeight))
+            configureHierarchy()
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        private static func clampWidth(_ width: CGFloat) -> CGFloat {
+            guard width.isFinite, width > 0 else {
+                return MacToolbarSearchState.maxExpandedCapsuleWidth
+            }
+            return min(
+                MacToolbarSearchState.maxExpandedCapsuleWidth,
+                max(MacToolbarSearchState.minExpandedCapsuleWidth, width)
+            )
+        }
+
+        private func configureHierarchy() {
+            clipsToBounds = true
+            backgroundColor = .clear
+            setContentHuggingPriority(.required, for: .horizontal)
+            setContentCompressionResistancePriority(.required, for: .horizontal)
+            setContentHuggingPriority(.required, for: .vertical)
+            setContentCompressionResistancePriority(.required, for: .vertical)
+
+            let iconConfig = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+            iconView.image = UIImage(systemName: "magnifyingglass", withConfiguration: iconConfig)
+            iconView.contentMode = .scaleAspectFit
+            iconView.setContentHuggingPriority(.required, for: .horizontal)
+            iconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+            textField.borderStyle = .none
+            textField.backgroundColor = .clear
+            textField.font = .systemFont(ofSize: 14)
+            textField.clearButtonMode = .never
+            textField.returnKeyType = .search
+            textField.autocorrectionType = .no
+            textField.autocapitalizationType = .none
+            textField.spellCheckingType = .no
+            textField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            textField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            textField.onEscape = { [weak self] in
+                self?.triggerCollapse()
+            }
+
+            clearButton.translatesAutoresizingMaskIntoConstraints = false
+            clearButton.accessibilityIdentifier = "mac-toolbar-search-close"
+            clearButton.setContentHuggingPriority(.required, for: .horizontal)
+            clearButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+            clearButton.addTarget(self, action: #selector(handleClearButtonTap), for: .touchUpInside)
+
+            clearBadgeView.translatesAutoresizingMaskIntoConstraints = false
+            clearBadgeView.isUserInteractionEnabled = false
+            clearBadgeView.layer.cornerRadius = 8
+            clearBadgeView.clipsToBounds = true
+            clearButton.addSubview(clearBadgeView)
+
+            let xmarkConfig = UIImage.SymbolConfiguration(pointSize: 7, weight: .bold)
+            clearIconView.translatesAutoresizingMaskIntoConstraints = false
+            clearIconView.isUserInteractionEnabled = false
+            clearIconView.image = UIImage(systemName: "xmark", withConfiguration: xmarkConfig)
+            clearIconView.contentMode = .scaleAspectFit
+            clearBadgeView.addSubview(clearIconView)
+
+            NSLayoutConstraint.activate([
+                clearButton.widthAnchor.constraint(equalToConstant: 24),
+                clearButton.heightAnchor.constraint(equalToConstant: 24),
+                clearBadgeView.widthAnchor.constraint(equalToConstant: 16),
+                clearBadgeView.heightAnchor.constraint(equalToConstant: 16),
+                clearBadgeView.centerXAnchor.constraint(equalTo: clearButton.centerXAnchor),
+                clearBadgeView.centerYAnchor.constraint(equalTo: clearButton.centerYAnchor),
+                clearIconView.centerXAnchor.constraint(equalTo: clearBadgeView.centerXAnchor),
+                clearIconView.centerYAnchor.constraint(equalTo: clearBadgeView.centerYAnchor)
+            ])
+
+            contentStack.axis = .horizontal
+            contentStack.alignment = .center
+            contentStack.distribution = .fill
+            contentStack.spacing = 6
+            contentStack.translatesAutoresizingMaskIntoConstraints = false
+            contentStack.addArrangedSubview(iconView)
+            contentStack.addArrangedSubview(textField)
+            contentStack.addArrangedSubview(clearButton)
+            addSubview(contentStack)
+
+            NSLayoutConstraint.activate([
+                contentStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+                contentStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+                contentStack.topAnchor.constraint(equalTo: topAnchor),
+                contentStack.bottomAnchor.constraint(equalTo: bottomAnchor),
+                contentStack.heightAnchor.constraint(equalToConstant: Self.fixedHeight)
+            ])
+        }
+
+        override var intrinsicContentSize: CGSize {
+            CGSize(width: targetWidth, height: Self.fixedHeight)
+        }
+
+        override func sizeThatFits(_ size: CGSize) -> CGSize {
+            CGSize(width: targetWidth, height: Self.fixedHeight)
+        }
+
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            syncHostWidthConstraints()
+        }
+
+        override func willMove(toWindow newWindow: UIWindow?) {
+            if newWindow == nil {
+                clearHostWidthConstraints()
+            }
+            super.willMove(toWindow: newWindow)
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil else {
+                clearHostWidthConstraints()
+                return
+            }
+            syncHostWidthConstraints()
+            DispatchQueue.main.async { [weak self] in
+                self?.syncHostWidthConstraints()
+            }
+            if !hasAnimatedIn {
+                hasAnimatedIn = true
+                if !reduceMotion {
+                    contentStack.alpha = 0.4
+                    contentStack.transform = CGAffineTransform(translationX: 6, y: 0)
+                    UIView.animate(
+                        withDuration: 0.22,
+                        delay: 0,
+                        usingSpringWithDamping: 0.90,
+                        initialSpringVelocity: 0,
+                        options: [.allowUserInteraction, .beginFromCurrentState]
+                    ) {
+                        self.contentStack.alpha = 1
+                        self.contentStack.transform = .identity
+                    }
+                }
+            }
+            if pendingFocusRequest {
+                attemptFocus(forRequestID: lastHandledFocusRequestID)
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            syncHostWidthConstraints()
+        }
+
+        func updateAppearance(
+            searchPrompt: String,
+            text: String,
+            isQueryEmpty: Bool,
+            capsuleWidth: CGFloat,
+            accentColor: Color,
+            colorScheme: ColorScheme,
+            reduceMotion: Bool
+        ) {
+            self.reduceMotion = reduceMotion
+            if textField.placeholder != searchPrompt {
+                textField.placeholder = searchPrompt
+            }
+            if textField.markedTextRange == nil && textField.text != text {
+                textField.text = text
+            }
+            iconView.tintColor = UIColor(accentColor)
+            clearBadgeView.backgroundColor = UIColor.secondaryLabel.withAlphaComponent(isQueryEmpty ? 0.25 : 0.85)
+            clearIconView.tintColor = colorScheme == .dark
+                ? UIColor.black.withAlphaComponent(isQueryEmpty ? 0.75 : 0.85)
+                : .white
+            clearButton.accessibilityLabel = isQueryEmpty ? L10n.tr("Close Search") : L10n.tr("Clear Filter")
+            updateTargetWidth(capsuleWidth)
+        }
+
+        func updateTargetWidth(_ width: CGFloat) {
+            let clamped = Self.clampWidth(width)
+            if clamped != targetWidth {
+                targetWidth = clamped
+                invalidateIntrinsicContentSize()
+            }
+            syncHostWidthConstraints()
+        }
+
+        func handleFocusRequest(id: Int) {
+            guard id > 0, id != lastHandledFocusRequestID else { return }
+            lastHandledFocusRequestID = id
+            pendingFocusRequest = true
+            attemptFocus(forRequestID: id)
+        }
+
+        func clearPendingFocus() {
+            pendingFocusRequest = false
+        }
+
+        private func attemptFocus(forRequestID requestID: Int) {
+            if window != nil && !textField.isFirstResponder {
+                _ = textField.becomeFirstResponder()
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self,
+                      self.lastHandledFocusRequestID == requestID,
+                      self.window != nil,
+                      !self.textField.isFirstResponder else {
+                    return
+                }
+                _ = self.textField.becomeFirstResponder()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(110)) { [weak self] in
+                guard let self,
+                      self.lastHandledFocusRequestID == requestID,
+                      self.window != nil,
+                      !self.textField.isFirstResponder else {
+                    return
+                }
+                _ = self.textField.becomeFirstResponder()
+            }
+        }
+
+        @objc private func handleClearButtonTap() {
+            triggerCollapse()
+        }
+
+        private func triggerCollapse() {
+            pendingFocusRequest = false
+            onCollapse?()
+            _ = textField.resignFirstResponder()
+        }
+
+        func clearHostWidthConstraints() {
+            hostExactWidthConstraint?.isActive = false
+            hostMaxWidthConstraint?.isActive = false
+            hostExactWidthConstraint = nil
+            hostMaxWidthConstraint = nil
+            constrainedHostView = nil
+        }
+
+        private func syncHostWidthConstraints() {
+            guard window != nil else {
+                clearHostWidthConstraints()
+                return
+            }
+            guard let hostView = findEnclosingBarButtonCustomView() else { return }
+
+            let desiredMaxPriority: UILayoutPriority = hostView.translatesAutoresizingMaskIntoConstraints
+                ? UILayoutPriority(999)
+                : .required
+
+            if constrainedHostView === hostView,
+               let exact = hostExactWidthConstraint,
+               let max = hostMaxWidthConstraint,
+               exact.isActive,
+               max.isActive,
+               exact.constant == targetWidth,
+               max.constant == targetWidth,
+               max.priority == desiredMaxPriority,
+               hostView.contentHuggingPriority(for: .horizontal) == .required,
+               hostView.contentCompressionResistancePriority(for: .horizontal) == .required {
+                return
+            }
+
+            if constrainedHostView !== hostView {
+                clearHostWidthConstraints()
+            }
+
+            hostView.setContentHuggingPriority(.required, for: .horizontal)
+            hostView.setContentCompressionResistancePriority(.required, for: .horizontal)
+            hostView.clipsToBounds = true
+
+            if let exact = hostExactWidthConstraint,
+               let max = hostMaxWidthConstraint,
+               constrainedHostView === hostView {
+                exact.constant = targetWidth
+                max.constant = targetWidth
+                max.priority = desiredMaxPriority
+                exact.isActive = true
+                max.isActive = true
+            } else {
+                let maxConstraint = hostView.widthAnchor.constraint(lessThanOrEqualToConstant: targetWidth)
+                maxConstraint.priority = desiredMaxPriority
+                let exactConstraint = hostView.widthAnchor.constraint(equalToConstant: targetWidth)
+                exactConstraint.priority = UILayoutPriority(999)
+                NSLayoutConstraint.activate([maxConstraint, exactConstraint])
+                constrainedHostView = hostView
+                hostExactWidthConstraint = exactConstraint
+                hostMaxWidthConstraint = maxConstraint
+            }
+            hostView.invalidateIntrinsicContentSize()
+        }
+
+        private func findEnclosingBarButtonCustomView() -> UIView? {
+            let candidateWindows: [UIWindow]
+            if let sceneWindows = window?.windowScene?.windows, !sceneWindows.isEmpty {
+                candidateWindows = sceneWindows
+            } else if let window {
+                candidateWindows = [window]
+            } else {
+                return nil
+            }
+
+            for candidateWindow in candidateWindows {
+                if let match = findCustomView(in: candidateWindow.rootViewController) {
+                    return match
+                }
+            }
+            return nil
+        }
+
+        private func findCustomView(in controller: UIViewController?) -> UIView? {
+            guard let controller else { return nil }
+
+            let items = controller.navigationItem.trailingItemGroups.flatMap(\.barButtonItems)
+                + (controller.navigationItem.rightBarButtonItems ?? [])
+            for item in items {
+                if let customView = item.customView, self.isDescendant(of: customView) {
+                    return customView
+                }
+            }
+
+            if let navController = controller as? UINavigationController {
+                if let match = findCustomView(in: navController.topViewController) {
+                    return match
+                }
+                if navController.visibleViewController !== navController.topViewController,
+                   let match = findCustomView(in: navController.visibleViewController) {
+                    return match
+                }
+            }
+
+            for child in controller.children {
+                if let match = findCustomView(in: child) {
+                    return match
+                }
+            }
+
+            if let presented = controller.presentedViewController,
+               let match = findCustomView(in: presented) {
+                return match
+            }
+
+            return nil
+        }
+    }
+
+    private struct MacCatalystToolbarSearchField: UIViewRepresentable {
         let searchPrompt: String
         let text: Binding<String>
         let isQueryEmpty: Bool
@@ -578,71 +982,102 @@ struct SongsView: View {
         let accentColor: Color
         let colorScheme: ColorScheme
         let reduceMotion: Bool
-        let isSearchFieldFocused: FocusState<Bool>.Binding
+        let focusRequestID: Int
+        let onFocusChange: (Bool) -> Void
         let onSubmit: () -> Void
         let onCollapse: () -> Void
 
-        @State private var hasEntered = false
+        final class Coordinator: NSObject, UITextFieldDelegate {
+            var parent: MacCatalystToolbarSearchField
+            weak var capsuleView: ToolbarSearchCapsuleView?
 
-        private var expandAnimation: Animation {
-            reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.22, dampingFraction: 0.90)
+            init(parent: MacCatalystToolbarSearchField) {
+                self.parent = parent
+            }
+
+            @objc func textDidChange(_ sender: UITextField) {
+                let updated = sender.text ?? ""
+                if parent.text.wrappedValue != updated {
+                    parent.text.wrappedValue = updated
+                }
+            }
+
+            func textFieldDidBeginEditing(_ textField: UITextField) {
+                capsuleView?.clearPendingFocus()
+                parent.onFocusChange(true)
+            }
+
+            func textFieldDidEndEditing(_ textField: UITextField) {
+                parent.onFocusChange(false)
+            }
+
+            func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+                parent.onSubmit()
+                return true
+            }
         }
 
-        var body: some View {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(accentColor)
-                    .fixedSize()
+        func makeCoordinator() -> Coordinator {
+            Coordinator(parent: self)
+        }
 
-                TextField(searchPrompt, text: text)
-                    .textFieldStyle(.plain)
-                    .lineLimit(1)
-                    .focused(isSearchFieldFocused)
-                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                    .onSubmit(onSubmit)
-                    .onKeyPress(.escape) {
-                        onCollapse()
-                        return .handled
-                    }
+        func makeUIView(context: Context) -> ToolbarSearchCapsuleView {
+            let view = ToolbarSearchCapsuleView(initialWidth: capsuleWidth)
+            context.coordinator.capsuleView = view
+            view.textField.delegate = context.coordinator
+            view.textField.addTarget(
+                context.coordinator,
+                action: #selector(Coordinator.textDidChange(_:)),
+                for: .editingChanged
+            )
+            view.onCollapse = {
+                context.coordinator.parent.onCollapse()
+            }
+            view.updateAppearance(
+                searchPrompt: searchPrompt,
+                text: text.wrappedValue,
+                isQueryEmpty: isQueryEmpty,
+                capsuleWidth: capsuleWidth,
+                accentColor: accentColor,
+                colorScheme: colorScheme,
+                reduceMotion: reduceMotion
+            )
+            view.handleFocusRequest(id: focusRequestID)
+            return view
+        }
 
-                Button(action: onCollapse) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 7, weight: .bold))
-                        .foregroundStyle(
-                            colorScheme == .dark
-                                ? Color.black.opacity(isQueryEmpty ? 0.75 : 0.85)
-                                : .white
-                        )
-                        .frame(width: 16, height: 16)
-                        .background(
-                            Color.secondary.opacity(isQueryEmpty ? 0.25 : 0.85),
-                            in: Circle()
-                        )
-                        .frame(width: 24, height: 24)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.borderless)
-                .fixedSize()
-                .accessibilityLabel(isQueryEmpty ? L10n.tr("Close Search") : L10n.tr("Clear Filter"))
+        func updateUIView(_ uiView: ToolbarSearchCapsuleView, context: Context) {
+            context.coordinator.parent = self
+            context.coordinator.capsuleView = uiView
+            uiView.onCollapse = {
+                context.coordinator.parent.onCollapse()
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .frame(width: capsuleWidth)
-            .fixedSize(horizontal: true, vertical: false)
-            .clipped()
-            .opacity(hasEntered ? 1 : 0.4)
-            .offset(x: (reduceMotion || hasEntered) ? 0 : 6)
-            .animation(expandAnimation, value: hasEntered)
-            .onAppear {
-                guard !hasEntered else { return }
-                DispatchQueue.main.async {
-                    guard !hasEntered else { return }
-                    withAnimation(expandAnimation) {
-                        hasEntered = true
-                    }
-                }
-            }
+            uiView.updateAppearance(
+                searchPrompt: searchPrompt,
+                text: text.wrappedValue,
+                isQueryEmpty: isQueryEmpty,
+                capsuleWidth: capsuleWidth,
+                accentColor: accentColor,
+                colorScheme: colorScheme,
+                reduceMotion: reduceMotion
+            )
+            uiView.handleFocusRequest(id: focusRequestID)
+        }
+
+        static func dismantleUIView(_ uiView: ToolbarSearchCapsuleView, coordinator: Coordinator) {
+            uiView.clearHostWidthConstraints()
+        }
+
+        func sizeThatFits(
+            _ proposal: ProposedViewSize,
+            uiView: ToolbarSearchCapsuleView,
+            context: Context
+        ) -> CGSize? {
+            let clamped = min(
+                MacToolbarSearchState.maxExpandedCapsuleWidth,
+                max(MacToolbarSearchState.minExpandedCapsuleWidth, capsuleWidth)
+            )
+            return CGSize(width: clamped, height: ToolbarSearchCapsuleView.fixedHeight)
         }
     }
     #endif

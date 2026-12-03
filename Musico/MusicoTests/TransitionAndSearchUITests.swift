@@ -766,16 +766,23 @@ final class TransitionAndSearchUITests: XCTestCase {
             wideMaxAllowed,
             "Wide search UITextField width (\(wideTextField.frame.width)) exceeded hard cap \(wideMaxAllowed)"
         )
-        if let wideCustomView = collectTrailingBarButtonItems(in: wideWindow)
-            .compactMap(\.customView)
-            .first(where: { !collectViews(UITextField.self, in: $0).isEmpty }) {
-            XCTAssertGreaterThan(wideCustomView.frame.width, 0)
-            XCTAssertLessThanOrEqual(
-                wideCustomView.frame.width,
-                wideMaxAllowed,
-                "Wide toolbar search customView width (\(wideCustomView.frame.width)) exceeded hard cap \(wideMaxAllowed)"
-            )
-        }
+        let wideCustomView = try XCTUnwrap(
+            collectTrailingBarButtonItems(in: wideWindow)
+                .compactMap(\.customView)
+                .first(where: { !collectViews(UITextField.self, in: $0).isEmpty }),
+            "Expanded Mac Catalyst search bar should expose a toolbar customView"
+        )
+        XCTAssertGreaterThan(wideCustomView.frame.width, 0)
+        XCTAssertLessThanOrEqual(
+            wideCustomView.frame.width,
+            wideMaxAllowed,
+            "Wide toolbar search customView width (\(wideCustomView.frame.width)) exceeded hard cap \(wideMaxAllowed)"
+        )
+        XCTAssertEqual(wideCustomView.contentHuggingPriority(for: .horizontal), .required)
+        XCTAssertTrue(
+            wideCustomView.constraints.contains { $0.firstAttribute == .width && $0.isActive && $0.constant <= wideMaxAllowed },
+            "Wide toolbar search customView must carry active UIKit width constraints <= \(wideMaxAllowed)"
+        )
 
         // Clear query, resign first responder, and wait past the 500ms focus-protection window:
         // search bar must remain open until explicitly dismissed.
@@ -840,15 +847,196 @@ final class TransitionAndSearchUITests: XCTestCase {
             narrowMaxAllowed,
             "Narrow search UITextField width (\(narrowTextField.frame.width)) exceeded narrow cap \(narrowMaxAllowed)"
         )
-        if let narrowCustomView = collectTrailingBarButtonItems(in: narrowWindow)
-            .compactMap(\.customView)
-            .first(where: { !collectViews(UITextField.self, in: $0).isEmpty }) {
-            XCTAssertGreaterThan(narrowCustomView.frame.width, 0)
-            XCTAssertLessThanOrEqual(
-                narrowCustomView.frame.width,
-                narrowMaxAllowed,
-                "Narrow toolbar search customView width (\(narrowCustomView.frame.width)) exceeded narrow cap \(narrowMaxAllowed)"
+        let narrowCustomView = try XCTUnwrap(
+            collectTrailingBarButtonItems(in: narrowWindow)
+                .compactMap(\.customView)
+                .first(where: { !collectViews(UITextField.self, in: $0).isEmpty }),
+            "Narrow expanded Mac Catalyst search bar should expose a toolbar customView"
+        )
+        XCTAssertGreaterThan(narrowCustomView.frame.width, 0)
+        XCTAssertLessThanOrEqual(
+            narrowCustomView.frame.width,
+            narrowMaxAllowed,
+            "Narrow toolbar search customView width (\(narrowCustomView.frame.width)) exceeded narrow cap \(narrowMaxAllowed)"
+        )
+        XCTAssertEqual(narrowCustomView.contentHuggingPriority(for: .horizontal), .required)
+        XCTAssertTrue(
+            narrowCustomView.constraints.contains { $0.firstAttribute == .width && $0.isActive && $0.constant <= narrowMaxAllowed },
+            "Narrow toolbar search customView must carry active UIKit width constraints <= \(narrowMaxAllowed)"
+        )
+    }
+
+    func testMacCatalystClickExpandRepeatedlyEnforcesHostWidthConstraintsAndCloseButton() async throws {
+        let stores = try await makeStores(withSampleTrack: true)
+        defer { stores.player.shutdown() }
+
+        let longQuery = String(repeating: "z", count: 60)
+        let maxAllowed = MacToolbarSearchState.maxExpandedCapsuleWidth + 12
+
+        // Part 1: Repeated click-expand -> long query -> verify UIKit host constraints -> close button tap in NavigationStack.
+        let nav = AppNavigation()
+        nav.selectedTab = .library
+        nav.librarySection = .songs
+        nav.sidebarSelection = .songs
+        nav.searchSource = .local
+
+        let stackWindow = try hostInWindow(
+            NavigationStack {
+                SongsView()
+                    .environment(stores.library)
+                    .environment(stores.player)
+                    .environment(stores.queues)
+                    .environment(stores.history)
+                    .environment(\.appNavigation, nav)
+            },
+            size: CGSize(width: 1000, height: 700)
+        )
+        defer { tearDownWindow(stackWindow) }
+
+        for cycle in 1...3 {
+            var searchItem: UIBarButtonItem?
+            try await waitUntil("Stack cycle \(cycle): native Search toolbar button should appear") {
+                stackWindow.layoutIfNeeded()
+                if let match = self.collectTrailingBarButtonItems(in: stackWindow).first(where: { self.isSearchBarButtonItem($0) }) {
+                    searchItem = match
+                    return true
+                }
+                return false
+            }
+            let buttonItem = try XCTUnwrap(searchItem)
+            XCTAssertNil(buttonItem.customView)
+
+            triggerBarButtonItem(buttonItem)
+
+            try await waitUntil("Stack cycle \(cycle): clicking Search should mount visible UITextField") {
+                stackWindow.layoutIfNeeded()
+                return nav.isSearchPresented && self.hasVisibleMountedTextField(in: stackWindow)
+            }
+
+            nav.updateSearchQueryFromUser(longQuery)
+            try await Task.sleep(for: .milliseconds(120))
+            stackWindow.layoutIfNeeded()
+
+            let textField = try XCTUnwrap(collectAllTextFields(in: stackWindow).first)
+            let customView = try XCTUnwrap(
+                collectTrailingBarButtonItems(in: stackWindow)
+                    .compactMap(\.customView)
+                    .first(where: { !collectViews(UITextField.self, in: $0).isEmpty })
             )
+            XCTAssertGreaterThan(textField.frame.width, 0)
+            XCTAssertLessThanOrEqual(textField.frame.width, maxAllowed)
+            XCTAssertGreaterThan(customView.frame.width, 0)
+            XCTAssertLessThanOrEqual(customView.frame.width, maxAllowed)
+            XCTAssertEqual(customView.contentHuggingPriority(for: .horizontal), .required)
+            XCTAssertTrue(
+                customView.constraints.contains { $0.firstAttribute == .width && $0.isActive && $0.constant <= maxAllowed },
+                "Stack cycle \(cycle): host customView missing active width constraint <= \(maxAllowed)"
+            )
+
+            // Close via the trailing UIButton inside the search capsule.
+            let closeButton = try XCTUnwrap(
+                collectViews(UIButton.self, in: customView)
+                    .first(where: { $0.accessibilityIdentifier == "mac-toolbar-search-close" }),
+                "Stack cycle \(cycle): expanded search capsule should expose a close UIButton"
+            )
+            closeButton.sendActions(for: .touchUpInside)
+
+            try await waitUntil("Stack cycle \(cycle): close button should clear query and restore native Search button") {
+                stackWindow.layoutIfNeeded()
+                let item = self.collectTrailingBarButtonItems(in: stackWindow).first(where: { self.isSearchBarButtonItem($0) })
+                return !nav.isSearchPresented
+                    && nav.searchQuery.isEmpty
+                    && item != nil
+                    && item?.customView == nil
+                    && self.collectAllTextFields(in: stackWindow).isEmpty
+            }
+        }
+
+        // Part 2: SidebarRootView (NavigationSplitView) with Songs selected — click-expand + Cmd+F + blur + close.
+        let sidebarNav = AppNavigation()
+        sidebarNav.selectedTab = .library
+        sidebarNav.librarySection = .songs
+        sidebarNav.sidebarSelection = .songs
+        sidebarNav.searchSource = .local
+
+        let sidebarWindow = try hostInWindow(
+            RootView(showPlayer: false, layout: .sidebar)
+                .environment(stores.library)
+                .environment(stores.queues)
+                .environment(stores.player)
+                .environment(stores.history)
+                .environment(\.lyricsStore, LyricsStore(directory: makeTempDir()))
+                .environment(\.appNavigation, sidebarNav)
+                .environment(\.downloadManager, DownloadManager())
+                .environment(\.extensionStore, ExtensionStore.shared)
+                .environment(\.languageManager, LanguageManager.shared)
+                .environment(\.locale, LanguageManager.shared.effectiveLocale)
+                .environment(\.toastManager, ToastManager.shared)
+                .environment(\.updateManager, UpdateManager())
+                .applyTheme(ThemeManager.shared),
+            size: CGSize(width: 1100, height: 700)
+        )
+        defer { tearDownWindow(sidebarWindow) }
+
+        var sidebarSearchItem: UIBarButtonItem?
+        try await waitUntil("SidebarRootView Songs toolbar should expose native Search button") {
+            sidebarWindow.layoutIfNeeded()
+            if let match = self.collectTrailingBarButtonItems(in: sidebarWindow).first(where: { self.isSearchBarButtonItem($0) }) {
+                sidebarSearchItem = match
+                return true
+            }
+            return false
+        }
+        let sidebarButton = try XCTUnwrap(sidebarSearchItem)
+        XCTAssertNil(sidebarButton.customView)
+
+        triggerBarButtonItem(sidebarButton)
+        try await waitUntil("SidebarRootView click-expand should mount visible UITextField") {
+            sidebarWindow.layoutIfNeeded()
+            return sidebarNav.isSearchPresented && self.hasVisibleMountedTextField(in: sidebarWindow)
+        }
+
+        sidebarNav.updateSearchQueryFromUser(longQuery)
+        try await Task.sleep(for: .milliseconds(150))
+        sidebarWindow.layoutIfNeeded()
+
+        let sidebarTextField = try XCTUnwrap(collectAllTextFields(in: sidebarWindow).first)
+        let sidebarCustomView = try XCTUnwrap(
+            collectTrailingBarButtonItems(in: sidebarWindow)
+                .compactMap(\.customView)
+                .first(where: { !collectViews(UITextField.self, in: $0).isEmpty })
+        )
+        XCTAssertGreaterThan(sidebarTextField.frame.width, 0)
+        XCTAssertLessThanOrEqual(sidebarTextField.frame.width, maxAllowed)
+        XCTAssertGreaterThan(sidebarCustomView.frame.width, 0)
+        XCTAssertLessThanOrEqual(sidebarCustomView.frame.width, maxAllowed)
+        XCTAssertEqual(sidebarCustomView.contentHuggingPriority(for: .horizontal), .required)
+        XCTAssertTrue(
+            sidebarCustomView.constraints.contains { $0.firstAttribute == .width && $0.isActive && $0.constant <= maxAllowed },
+            "SidebarRootView search customView must carry active UIKit width constraints <= \(maxAllowed)"
+        )
+
+        // Resign focus past 500ms protection window: must stay open.
+        sidebarNav.updateSearchQueryFromUser("")
+        _ = sidebarTextField.resignFirstResponder()
+        try await Task.sleep(for: .milliseconds(600))
+        sidebarWindow.layoutIfNeeded()
+        XCTAssertTrue(sidebarNav.isSearchPresented)
+        XCTAssertTrue(hasVisibleMountedTextField(in: sidebarWindow))
+
+        // Close button collapses back cleanly to native Search UIBarButtonItem.
+        let sidebarCloseButton = try XCTUnwrap(
+            collectViews(UIButton.self, in: sidebarCustomView)
+                .first(where: { $0.accessibilityIdentifier == "mac-toolbar-search-close" })
+        )
+        sidebarCloseButton.sendActions(for: .touchUpInside)
+        try await waitUntil("SidebarRootView close button should restore native Search button") {
+            sidebarWindow.layoutIfNeeded()
+            let item = self.collectTrailingBarButtonItems(in: sidebarWindow).first(where: { self.isSearchBarButtonItem($0) })
+            return !sidebarNav.isSearchPresented
+                && item != nil
+                && item?.customView == nil
+                && self.collectAllTextFields(in: sidebarWindow).isEmpty
         }
     }
 
