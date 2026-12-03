@@ -179,14 +179,95 @@ struct RootView: View {
 
     @ViewBuilder
     private var tabs: some View {
-        if #available(iOS 26.0, macCatalyst 26.0, *) {
+        #if targetEnvironment(macCatalyst)
+        catalystCompactTabs
+        #else
+        if #available(iOS 26.0, *) {
             modernTabs
         } else {
             legacyTabs
         }
+        #endif
     }
 
-    @available(iOS 26.0, macCatalyst 26.0, *)
+    #if targetEnvironment(macCatalyst)
+    private var catalystCompactTabs: some View {
+        @Bindable var navigation = navigation
+        return VStack(spacing: 0) {
+            CatalystCompactTabBar(
+                selectedTab: Binding(
+                    get: { navigation.selectedTab },
+                    set: { newTab in
+                        showCompactLyrics = false
+                        previousNonQueueTab = nil
+                        navigation.selectedTab = newTab
+                    }
+                ),
+                onReselect: handleCatalystTabReselect
+            )
+
+            catalystActiveTabContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if player.currentTrack != nil {
+                Divider().opacity(0.35)
+                miniPlayer(isGlassAccessory: false)
+                    .background {
+                        ThemeBackdropView(role: .playerBar)
+                    }
+            }
+        }
+        .background {
+            if !themeManager.hasCustomBackdrop {
+                Color(.systemBackground)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var catalystActiveTabContent: some View {
+        @Bindable var navigation = navigation
+        switch navigation.selectedTab {
+        case .folders:
+            NavigationStack(path: $navigation.foldersPath) {
+                FoldersView()
+                    .background { ThemeBackdropView() }
+            }
+        case .library:
+            NavigationStack(path: $navigation.libraryPath) {
+                LibraryView()
+                    .background { ThemeBackdropView() }
+            }
+        case .queues:
+            NavigationStack {
+                QueuesView()
+                    .background { ThemeBackdropView() }
+            }
+        case .stats:
+            NavigationStack {
+                StatsView()
+                    .background { ThemeBackdropView() }
+            }
+        }
+    }
+
+    private func handleCatalystTabReselect(_ tab: AppTab) {
+        showCompactLyrics = false
+        switch tab {
+        case .folders:
+            if !navigation.foldersPath.isEmpty {
+                navigation.foldersPath = NavigationPath()
+            }
+        case .library:
+            if !navigation.libraryPath.isEmpty {
+                navigation.libraryPath = NavigationPath()
+            }
+        case .queues, .stats:
+            break
+        }
+    }
+    #else
+    @available(iOS 26.0, *)
     @ViewBuilder
     private var modernTabs: some View {
         @Bindable var navigation = navigation
@@ -206,7 +287,7 @@ struct RootView: View {
         }
         .tabBarMinimizeBehavior(.onScrollDown)
 
-        if #available(iOS 26.1, macCatalyst 26.1, *) {
+        if #available(iOS 26.1, *) {
             baseTabs.tabViewBottomAccessory(isEnabled: player.currentTrack != nil) {
                 miniPlayer(isGlassAccessory: true)
             }
@@ -228,11 +309,13 @@ struct RootView: View {
             tab(L10n.tr("Stats"), "chart.bar", tag: .stats) { StatsView() }
         }
     }
+    #endif
 
     private func playerShown(when active: Bool) -> Binding<Bool> {
         Binding(
             get: { localShowPlayer && active },
             set: { newValue in
+                guard active else { return }
                 localShowPlayer = newValue
                 navigation.showPlayer = newValue
             }
@@ -311,6 +394,7 @@ struct RootView: View {
         )
     }
 
+    #if !targetEnvironment(macCatalyst)
     private func tab(_ title: String, _ icon: String, tag: AppTab, path: Binding<NavigationPath>? = nil, @ViewBuilder content: () -> some View) -> some View {
         Group {
             if let path {
@@ -330,4 +414,181 @@ struct RootView: View {
             .tabItem { Label(title, systemImage: icon) }
             .tag(tag)
     }
+    #endif
 }
+
+#if targetEnvironment(macCatalyst)
+private extension AppTab {
+    @MainActor
+    var localizedTitle: String {
+        switch self {
+        case .folders: L10n.tr("Folders")
+        case .library: L10n.tr("Library")
+        case .queues: L10n.tr("Queues")
+        case .stats: L10n.tr("Stats")
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .folders: "folder"
+        case .library: "music.note.list"
+        case .queues: "list.bullet"
+        case .stats: "chart.bar"
+        }
+    }
+}
+
+/// Self-contained SwiftUI top tab switcher for narrow Mac Catalyst windows.
+/// Avoids UIKit's `UITabBarController`, which injects a floating tab pill into
+/// `UIWindowScene.titlebar` / `NSToolbar` on macOS 26 and leaks across layout switches.
+private struct CatalystCompactTabBar: View {
+    @Binding var selectedTab: AppTab
+    let onReselect: (AppTab) -> Void
+
+    @Environment(\.themeManager) private var themeManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var selectionNamespace
+    @State private var hoveredTab: AppTab?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                pillSwitcher
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            Divider()
+                .opacity(0.35)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("catalyst.compactTabBar")
+    }
+
+    private var pillSwitcher: some View {
+        HStack(spacing: 2) {
+            ForEach(AppTab.allCases, id: \.self) { tab in
+                tabButton(for: tab)
+            }
+        }
+        .padding(3)
+        .background {
+            pillBackdrop
+                .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private var pillBackdrop: some View {
+        let shape = Capsule()
+        if #available(macCatalyst 26.0, *) {
+            if themeManager.isWindowTranslucent {
+                Color.clear
+                    .background(.ultraThinMaterial, in: shape)
+                    .opacity(themeManager.effectiveBackgroundOpacity)
+                    .overlay {
+                        shape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+                    }
+            } else {
+                Color.clear
+                    .glassEffect(.regular, in: shape)
+            }
+        } else {
+            shape
+                .fill(.regularMaterial)
+                .overlay {
+                    shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                }
+        }
+    }
+
+    private func tabButton(for tab: AppTab) -> some View {
+        let isSelected = selectedTab == tab
+        let isHovered = hoveredTab == tab
+        return Button {
+            if isSelected {
+                onReselect(tab)
+            } else {
+                withAnimation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion)) {
+                    selectedTab = tab
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: tab.systemImage)
+                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? themeManager.accentColor : .secondary)
+                Text(tab.localizedTitle)
+                    .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? .primary : .secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background {
+                if isSelected {
+                    selectedPillBackground
+                } else if isHovered {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.06))
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(
+            CatalystCompactTabButtonStyle(
+                isSelected: isSelected,
+                accentColor: themeManager.accentColor,
+                reduceMotion: reduceMotion
+            )
+        )
+        .onHover { hovering in
+            if hovering {
+                hoveredTab = tab
+            } else if hoveredTab == tab {
+                hoveredTab = nil
+            }
+        }
+        .animation(MusicoMotion.microInteraction(reduceMotion: reduceMotion), value: hoveredTab)
+        .accessibilityLabel(tab.localizedTitle)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityIdentifier("catalyst.compactTab.\(tab.rawValue)")
+    }
+
+    @ViewBuilder
+    private var selectedPillBackground: some View {
+        let fill = Capsule()
+            .fill(themeManager.accentColor.opacity(0.16))
+            .overlay {
+                Capsule()
+                    .strokeBorder(themeManager.accentColor.opacity(0.24), lineWidth: 0.75)
+            }
+        if reduceMotion {
+            fill
+        } else {
+            fill.matchedGeometryEffect(id: "activeTabIndicator", in: selectionNamespace)
+        }
+    }
+}
+
+private struct CatalystCompactTabButtonStyle: ButtonStyle {
+    let isSelected: Bool
+    let accentColor: Color
+    let reduceMotion: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background {
+                if configuration.isPressed {
+                    Capsule()
+                        .fill(isSelected ? accentColor.opacity(0.10) : Color.primary.opacity(0.08))
+                }
+            }
+            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.98 : 1.0)
+            .animation(MusicoMotion.microInteraction(reduceMotion: reduceMotion), value: configuration.isPressed)
+    }
+}
+#endif

@@ -287,4 +287,264 @@ final class AppLayoutTests: XCTestCase {
         XCTAssertEqual(SidebarRootView.sidebarMinWidth, SidebarRootView.sidebarIdealWidth)
         XCTAssertGreaterThanOrEqual(SidebarRootView.sidebarMaxWidth, SidebarRootView.sidebarIdealWidth)
     }
+
+    #if targetEnvironment(macCatalyst)
+    @MainActor
+    func testCatalystRepeatedSidebarAndTabsTransitionsHostZeroTabBarControllers() async throws {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            throw XCTSkip("No active UIWindowScene available")
+        }
+
+        let state = makeTempDir()
+        let docs = makeTempDir()
+        let fixture = try XCTUnwrap(Bundle(for: AppLayoutTests.self).url(forResource: "sample", withExtension: "mp3"))
+        try FileManager.default.copyItem(at: fixture, to: docs.appendingPathComponent("sample.mp3"))
+
+        let library = LibraryStore(
+            directory: state,
+            documentsURL: docs,
+            reader: StubReader(),
+            artwork: ArtworkCache(directory: state.appendingPathComponent("Artwork"))
+        )
+        await library.rescan()
+        let queues = QueueStore(directory: state)
+        let history = PlayHistoryStore(directory: state)
+        let player = PlayerController(
+            library: library,
+            queues: queues,
+            history: history,
+            engine: AudioEngine(),
+            settingsURL: state.appendingPathComponent("settings.json")
+        )
+        defer { player.shutdown() }
+        if let firstTrackID = library.tracks.first?.id {
+            player.play([firstTrackID], startAt: 0)
+            player.pause()
+        }
+
+        let navigation = AppNavigation(defaults: nil)
+        let lyrics = LyricsStore(directory: state.appendingPathComponent("Lyrics"))
+        let downloads = DownloadManager()
+        let updates = UpdateManager()
+
+        let savedAnimations = UIView.areAnimationsEnabled
+        UIView.setAnimationsEnabled(false)
+        defer { UIView.setAnimationsEnabled(savedAnimations) }
+
+        let hosted = RootView()
+            .environment(library)
+            .environment(queues)
+            .environment(player)
+            .environment(history)
+            .environment(\.lyricsStore, lyrics)
+            .environment(\.appNavigation, navigation)
+            .environment(\.downloadManager, downloads)
+            .environment(\.extensionStore, ExtensionStore.shared)
+            .environment(\.languageManager, LanguageManager.shared)
+            .environment(\.locale, LanguageManager.shared.effectiveLocale)
+            .environment(\.toastManager, ToastManager.shared)
+            .environment(\.updateManager, updates)
+            .applyTheme(ThemeManager.shared)
+
+        let window = UIWindow(windowScene: scene)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        let wideWidth: CGFloat = max(AppLayout.minimumSidebarWidth + 320, 1020)
+        let narrowWidth: CGFloat = max(AppLayout.minimumSidebarWidth - 100, 560)
+        window.frame = CGRect(x: 0, y: 0, width: wideWidth, height: 700)
+        let hostingController = UIHostingController(rootView: hosted)
+        window.rootViewController = hostingController
+        window.makeKeyAndVisible()
+
+        func pumpLayout(width: CGFloat) async throws {
+            window.frame = CGRect(x: 0, y: 0, width: width, height: 700)
+            window.setNeedsLayout()
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(90))
+            window.layoutIfNeeded()
+        }
+
+        func assertZeroTabBarHierarchy(context: String) {
+            let tabBarControllers = collectViewControllers(in: hostingController, ofType: UITabBarController.self)
+            let tabBars = collectViews(in: window, ofType: UITabBar.self)
+            XCTAssertTrue(tabBarControllers.isEmpty, "Unexpected UITabBarController hosted during \(context)")
+            XCTAssertTrue(tabBars.isEmpty, "Unexpected UITabBar hosted during \(context)")
+        }
+
+        // Cycle 1: .sidebar -> .tabs -> .sidebar -> .tabs -> .sidebar
+        let phases: [(label: String, width: CGFloat, expectedLayout: AppLayout)] = [
+            ("initial wide sidebar", wideWidth, .sidebar),
+            ("first narrow tabs", narrowWidth, .tabs),
+            ("return to wide sidebar", wideWidth, .sidebar),
+            ("second narrow tabs", narrowWidth, .tabs),
+            ("final wide sidebar", wideWidth, .sidebar)
+        ]
+
+        for phase in phases {
+            try await pumpLayout(width: phase.width)
+            assertZeroTabBarHierarchy(context: phase.label)
+
+            let splitControllers = collectViewControllers(in: hostingController, ofType: UISplitViewController.self)
+            let navControllers = collectViewControllers(in: hostingController, ofType: UINavigationController.self)
+
+            switch phase.expectedLayout {
+            case .sidebar:
+                XCTAssertFalse(splitControllers.isEmpty, "Expected SidebarRootView UISplitViewController in \(phase.label)")
+            case .tabs:
+                XCTAssertTrue(splitControllers.isEmpty, "Expected SidebarRootView to unmount in \(phase.label)")
+                XCTAssertEqual(navControllers.count, 1, "Expected single active tab NavigationStack in \(phase.label)")
+
+                for tab in AppTab.allCases {
+                    navigation.selectedTab = tab
+                    try await Task.sleep(for: .milliseconds(60))
+                    window.layoutIfNeeded()
+                    XCTAssertEqual(navigation.selectedTab, tab)
+                    assertZeroTabBarHierarchy(context: "\(phase.label) -> tab \(tab.rawValue)")
+                    let activeNavs = collectViewControllers(in: hostingController, ofType: UINavigationController.self)
+                    XCTAssertEqual(activeNavs.count, 1, "Expected single active NavigationStack for tab \(tab.rawValue)")
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testCatalystExplicitLayoutToggleSwitchesTabsCleanly() async throws {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            throw XCTSkip("No active UIWindowScene available")
+        }
+
+        let state = makeTempDir()
+        let docs = makeTempDir()
+        let library = LibraryStore(
+            directory: state,
+            documentsURL: docs,
+            reader: StubReader(),
+            artwork: ArtworkCache(directory: state.appendingPathComponent("Artwork"))
+        )
+        let queues = QueueStore(directory: state)
+        let history = PlayHistoryStore(directory: state)
+        let player = PlayerController(
+            library: library,
+            queues: queues,
+            history: history,
+            engine: AudioEngine(),
+            settingsURL: state.appendingPathComponent("settings.json")
+        )
+        defer { player.shutdown() }
+
+        let navigation = AppNavigation(defaults: nil)
+        let lyrics = LyricsStore(directory: state.appendingPathComponent("Lyrics"))
+        let downloads = DownloadManager()
+        let updates = UpdateManager()
+        let layoutHost = LayoutToggleHost()
+
+        let savedAnimations = UIView.areAnimationsEnabled
+        UIView.setAnimationsEnabled(false)
+        defer { UIView.setAnimationsEnabled(savedAnimations) }
+
+        let window = UIWindow(windowScene: scene)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        window.frame = CGRect(x: 0, y: 0, width: 640, height: 700)
+        let hostingController = UIHostingController(
+            rootView: LayoutToggleRootWrapper(host: layoutHost)
+                .environment(library)
+                .environment(queues)
+                .environment(player)
+                .environment(history)
+                .environment(\.lyricsStore, lyrics)
+                .environment(\.appNavigation, navigation)
+                .environment(\.downloadManager, downloads)
+                .environment(\.extensionStore, ExtensionStore.shared)
+                .environment(\.languageManager, LanguageManager.shared)
+                .environment(\.locale, LanguageManager.shared.effectiveLocale)
+                .environment(\.toastManager, ToastManager.shared)
+                .environment(\.updateManager, updates)
+                .applyTheme(ThemeManager.shared)
+        )
+        window.rootViewController = hostingController
+        window.makeKeyAndVisible()
+
+        let sequence: [AppLayout] = [.sidebar, .tabs, .sidebar, .tabs]
+        for (index, targetLayout) in sequence.enumerated() {
+            layoutHost.layout = targetLayout
+            window.setNeedsLayout()
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(80))
+            window.layoutIfNeeded()
+
+            XCTAssertTrue(
+                collectViewControllers(in: hostingController, ofType: UITabBarController.self).isEmpty,
+                "Unexpected UITabBarController at step \(index) (\(targetLayout))"
+            )
+            XCTAssertTrue(
+                collectViews(in: window, ofType: UITabBar.self).isEmpty,
+                "Unexpected UITabBar at step \(index) (\(targetLayout))"
+            )
+
+            if targetLayout == .tabs {
+                navigation.selectedTab = .folders
+                navigation.foldersPath.append(FolderRef(root: UUID(), path: "Albums"))
+                navigation.selectedTab = .library
+                try await Task.sleep(for: .milliseconds(50))
+                window.layoutIfNeeded()
+                XCTAssertEqual(navigation.selectedTab, .library)
+                XCTAssertFalse(navigation.foldersPath.isEmpty, "Switching away from Folders should preserve foldersPath")
+
+                navigation.selectedTab = .stats
+                try await Task.sleep(for: .milliseconds(50))
+                window.layoutIfNeeded()
+                XCTAssertEqual(navigation.selectedTab, .stats)
+            }
+        }
+    }
+
+    private func collectViewControllers<T: UIViewController>(
+        in root: UIViewController,
+        ofType type: T.Type
+    ) -> [T] {
+        var result: [T] = []
+        if let matched = root as? T {
+            result.append(matched)
+        }
+        for child in root.children {
+            result.append(contentsOf: collectViewControllers(in: child, ofType: type))
+        }
+        if let presented = root.presentedViewController {
+            result.append(contentsOf: collectViewControllers(in: presented, ofType: type))
+        }
+        return result
+    }
+
+    private func collectViews<T: UIView>(in root: UIView, ofType type: T.Type) -> [T] {
+        var result: [T] = []
+        if let matched = root as? T {
+            result.append(matched)
+        }
+        for subview in root.subviews {
+            result.append(contentsOf: collectViews(in: subview, ofType: type))
+        }
+        return result
+    }
+    #endif
 }
+
+#if targetEnvironment(macCatalyst)
+@MainActor @Observable
+private final class LayoutToggleHost {
+    var layout: AppLayout = .sidebar
+}
+
+private struct LayoutToggleRootWrapper: View {
+    let host: LayoutToggleHost
+
+    var body: some View {
+        RootView(showPlayer: false, layout: host.layout)
+    }
+}
+#endif
