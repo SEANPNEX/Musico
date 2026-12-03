@@ -200,6 +200,10 @@ struct RootView: View {
                     set: { newTab in
                         showCompactLyrics = false
                         previousNonQueueTab = nil
+                        if newTab != navigation.selectedTab,
+                           navigation.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            navigation.isSearchPresented = false
+                        }
                         navigation.selectedTab = newTab
                     }
                 ),
