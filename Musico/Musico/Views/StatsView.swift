@@ -57,10 +57,13 @@ struct StatsView: View {
     var body: some View {
         let tracks = self.tracks
         List {
-            totals.listRowSeparator(.hidden)
+            totals
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
             if history.totalPlays > 0 {
                 insightsCard
                     .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
             }
             if section == .counts {
                 // In the list rather than the bar, so the switcher above keeps the full width.
@@ -73,10 +76,12 @@ struct StatsView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
             }
             if tracks.isEmpty {
                 ContentUnavailableView(section.emptyTitle, systemImage: "chart.bar", description: Text(section.emptyText))
                     .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
             } else {
                 PlayShuffleButtons(ids: tracks.map(\.id), queueName: "Stats")
                 TrackRows(tracks: tracks, queueName: "Stats", subtitle: caption)
@@ -86,8 +91,14 @@ struct StatsView: View {
         .hiddenScrollBackgroundIfThemed(themeManager)
         .navigationTitle(L10n.tr("Stats"))
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: String.self) { ArtistDetailView(artist: $0) }
-        .navigationDestination(for: LibraryStore.Album.self) { AlbumDetailView(album: $0) }
+        .navigationDestination(for: String.self) {
+            ArtistDetailView(artist: $0)
+                .background { ThemeBackdropView() }
+        }
+        .navigationDestination(for: LibraryStore.Album.self) {
+            AlbumDetailView(album: $0)
+                .background { ThemeBackdropView() }
+        }
         .animation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion), value: section)
         .animation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion), value: order)
         .toolbar {

@@ -125,12 +125,14 @@ private struct CloudCollectionPreviewContent: View {
                 } else {
                     List {
                         headerSection
+                            .listRowBackground(Color.clear)
                         if previewTracks.isEmpty {
                             ContentUnavailableView(
                                 L10n.tr("No playable tracks found in this collection."),
                                 systemImage: "music.note"
                             )
                             .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
                         } else {
                             ForEach(Array(previewTracks.enumerated()), id: \.element.id) { index, track in
                                 previewTrackRow(track: track, index: index)
@@ -289,9 +291,9 @@ private struct CloudCollectionPreviewContent: View {
     @ViewBuilder
     private func previewTrackRow(track: Track, index: Int) -> some View {
         let isCurrent = player?.currentTrack?.id == track.id
-        Button {
+        InteractiveTrackListRow {
             playAll(startAt: index, shuffle: false)
-        } label: {
+        } content: {
             HStack(spacing: 12) {
                 CloudThumbnailView(
                     urlString: track.remoteArtworkURL ?? item.artworkUrl,
@@ -321,10 +323,7 @@ private struct CloudCollectionPreviewContent: View {
                         .fixedSize(horizontal: true, vertical: false)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .contextMenu {
             Button(L10n.tr("Play Next"), systemImage: "text.line.first.and.arrowtriangle.forward") {
                 guard let library, let player else { return }

@@ -47,7 +47,10 @@ struct AlbumsView: View {
         }
         .navigationTitle(L10n.tr("Albums"))
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: LibraryStore.Album.self) { AlbumDetailView(album: $0) }
+        .navigationDestination(for: LibraryStore.Album.self) {
+            AlbumDetailView(album: $0)
+                .background { ThemeBackdropView() }
+        }
     }
 }
 
@@ -592,6 +595,7 @@ struct ArtistsView: View {
                     systemImage: "music.mic",
                     description: Text(L10n.tr("Artists appear once your library has songs."))
                 )
+                .listRowBackground(Color.clear)
             }
             ForEach(library.artists, id: \.self) { artist in
                 let artistAlbums = library.albums(byArtist: artist)
@@ -613,6 +617,7 @@ struct ArtistsView: View {
                     }
                     .padding(.vertical, 2)
                 }
+                .listRowBackground(Color.clear)
                 .contextMenu { TrackMenuItems(ids: artistTracks.map(\.id)) }
             }
         }
@@ -620,8 +625,14 @@ struct ArtistsView: View {
         .hiddenScrollBackgroundIfThemed(themeManager)
         .navigationTitle(L10n.tr("Artists"))
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: String.self) { ArtistDetailView(artist: $0) }
-        .navigationDestination(for: LibraryStore.Album.self) { AlbumDetailView(album: $0) }
+        .navigationDestination(for: String.self) {
+            ArtistDetailView(artist: $0)
+                .background { ThemeBackdropView() }
+        }
+        .navigationDestination(for: LibraryStore.Album.self) {
+            AlbumDetailView(album: $0)
+                .background { ThemeBackdropView() }
+        }
     }
 }
 
@@ -709,6 +720,7 @@ struct ArtistDetailView: View {
                     Section(L10n.tr("Albums")) {
                         AlbumGrid(albums: albums, availableWidth: availableWidth)
                             .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
                     }
                 }
 

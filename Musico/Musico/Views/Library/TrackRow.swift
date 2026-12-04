@@ -92,6 +92,143 @@ struct TrackRow: View {
     }
 }
 
+enum TrackRowSurface {
+    static let hoverOpacity: Double = 0.05
+    static let pressedOpacity: Double = 0.11
+    static let activeOpacity: Double = 0.12
+    static let activePressedOpacity: Double = 0.22
+    static let dropTargetOpacity: Double = 0.20
+    static let pressedScale: CGFloat = 0.992
+    static let tapFlashHoldNanoseconds: UInt64 = 120_000_000
+
+    static func backgroundOpacity(
+        isDropTargeted: Bool = false,
+        isPressedOrFlashing: Bool = false,
+        isActive: Bool = false,
+        isHovered: Bool = false
+    ) -> Double {
+        if isDropTargeted { return dropTargetOpacity }
+        if isPressedOrFlashing { return isActive ? activePressedOpacity : pressedOpacity }
+        if isActive { return activeOpacity }
+        if isHovered { return hoverOpacity }
+        return 0
+    }
+
+    static func usesAccentTint(
+        isDropTargeted: Bool = false,
+        isActive: Bool = false
+    ) -> Bool {
+        isDropTargeted || isActive
+    }
+
+    static func backgroundColor(
+        accentColor: Color,
+        isDropTargeted: Bool = false,
+        isPressedOrFlashing: Bool = false,
+        isActive: Bool = false,
+        isHovered: Bool = false
+    ) -> Color {
+        let opacity = backgroundOpacity(
+            isDropTargeted: isDropTargeted,
+            isPressedOrFlashing: isPressedOrFlashing,
+            isActive: isActive,
+            isHovered: isHovered
+        )
+        guard opacity > 0 else { return .clear }
+        return usesAccentTint(isDropTargeted: isDropTargeted, isActive: isActive)
+            ? accentColor.opacity(opacity)
+            : Color.primary.opacity(opacity)
+    }
+
+    static func contentScale(isPressed: Bool, reduceMotion: Bool) -> CGFloat {
+        (!reduceMotion && isPressed) ? pressedScale : 1.0
+    }
+
+    @ViewBuilder
+    static func rowBackgroundView(
+        accentColor: Color,
+        isDropTargeted: Bool = false,
+        isPressedOrFlashing: Bool = false,
+        isActive: Bool = false,
+        isHovered: Bool = false
+    ) -> some View {
+        let opacity = backgroundOpacity(
+            isDropTargeted: isDropTargeted,
+            isPressedOrFlashing: isPressedOrFlashing,
+            isActive: isActive,
+            isHovered: isHovered
+        )
+        backgroundColor(
+            accentColor: accentColor,
+            isDropTargeted: isDropTargeted,
+            isPressedOrFlashing: isPressedOrFlashing,
+            isActive: isActive,
+            isHovered: isHovered
+        )
+        .animation(isPressedOrFlashing ? nil : .easeOut(duration: 0.16), value: opacity)
+    }
+}
+
+struct TrackRowPressButtonStyle: ButtonStyle {
+    let reduceMotion: Bool
+    let onPressedChange: (Bool) -> Void
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(TrackRowSurface.contentScale(isPressed: configuration.isPressed, reduceMotion: reduceMotion))
+            .animation(
+                configuration.isPressed ? nil : MusicoMotion.microInteraction(reduceMotion: reduceMotion),
+                value: configuration.isPressed
+            )
+            .onChange(of: configuration.isPressed) { _, pressed in
+                onPressedChange(pressed)
+            }
+    }
+}
+
+struct InteractiveTrackListRow<Content: View>: View {
+    var isActive: Bool = false
+    var isDisabled: Bool = false
+    let action: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    @Environment(\.themeManager) private var themeManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+    @State private var isPressed = false
+    @State private var isTapFlashing = false
+    @State private var tapFlashToken = 0
+
+    var body: some View {
+        Button {
+            tapFlashToken += 1
+            isTapFlashing = true
+            action()
+        } label: {
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(TrackRowPressButtonStyle(reduceMotion: reduceMotion) { isPressed = $0 })
+        .disabled(isDisabled)
+        .onHover { isHovered = $0 }
+        .listRowBackground(
+            TrackRowSurface.rowBackgroundView(
+                accentColor: themeManager.accentColor,
+                isPressedOrFlashing: isPressed || isTapFlashing,
+                isActive: isActive,
+                isHovered: isHovered
+            )
+        )
+        .task(id: tapFlashToken) {
+            guard tapFlashToken > 0 else { return }
+            try? await Task.sleep(nanoseconds: TrackRowSurface.tapFlashHoldNanoseconds)
+            guard !Task.isCancelled else { return }
+            isTapFlashing = false
+        }
+    }
+}
+
 /// Rows for a list of songs. Tapping one plays the whole list from that song.
 struct TrackRows: View {
     let tracks: [Track]
@@ -113,7 +250,7 @@ struct TrackRows: View {
     var body: some View {
         ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
             let isSelected = selectedIDs?.wrappedValue.contains(track.id) == true
-            Button {
+            InteractiveTrackListRow(isDisabled: !isSelecting && !library.isAvailable(track)) {
                 if isSelecting {
                     guard !track.isEphemeral, let selectedIDs else { return }
                     if selectedIDs.wrappedValue.contains(track.id) {
@@ -128,7 +265,7 @@ struct TrackRows: View {
                 } else {
                     player.play((queue ?? tracks).map(\.id), startAt: index)
                 }
-            } label: {
+            } content: {
                 HStack(spacing: 10) {
                     if isSelecting {
                         Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
@@ -137,11 +274,7 @@ struct TrackRows: View {
                     }
                     TrackRow(track: track, subtitle: subtitle?(track))
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .disabled(!isSelecting && !library.isAvailable(track))
             .contextMenu {
                 if !isSelecting {
                     TrackMenuItems(ids: [track.id], favouriteID: track.isEphemeral ? nil : track.id)
@@ -191,12 +324,16 @@ struct ReorderableTrackRow: View {
     var onToggleSelect: (() -> Void)? = nil
 
     @Environment(\.themeManager) private var themeManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if !targetEnvironment(macCatalyst)
     @Environment(\.editMode) private var editMode
     #endif
     @State private var isDropTargeted = false
     @State private var isRowHovered = false
     @State private var isRemoveHovered = false
+    @State private var isPressed = false
+    @State private var isTapFlashing = false
+    @State private var tapFlashToken = 0
     @State private var dropFeedbackTrigger = 0
 
     var body: some View {
@@ -208,6 +345,8 @@ struct ReorderableTrackRow: View {
 
         HStack(spacing: 8) {
             Button {
+                tapFlashToken += 1
+                isTapFlashing = true
                 if isSelecting {
                     onToggleSelect?()
                 } else {
@@ -234,7 +373,7 @@ struct ReorderableTrackRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(TrackRowPressButtonStyle(reduceMotion: reduceMotion) { isPressed = $0 })
             .disabled(!isSelecting && !isAvailable)
 
             if let onRemove, !isEditing, !isSelecting {
@@ -294,12 +433,20 @@ struct ReorderableTrackRow: View {
         }
         .onHover { isRowHovered = $0 }
         .listRowBackground(
-            isDropTargeted
-                ? themeManager.accentColor.opacity(0.20)
-                : (isActive
-                    ? themeManager.accentColor.opacity(0.12)
-                    : (isRowHovered ? Color.primary.opacity(0.04) : nil))
+            TrackRowSurface.rowBackgroundView(
+                accentColor: themeManager.accentColor,
+                isDropTargeted: isDropTargeted,
+                isPressedOrFlashing: isPressed || isTapFlashing,
+                isActive: isActive,
+                isHovered: isRowHovered
+            )
         )
+        .task(id: tapFlashToken) {
+            guard tapFlashToken > 0 else { return }
+            try? await Task.sleep(nanoseconds: TrackRowSurface.tapFlashHoldNanoseconds)
+            guard !Task.isCancelled else { return }
+            isTapFlashing = false
+        }
         #if targetEnvironment(macCatalyst)
         .dropDestination(for: String.self) { items, _ in
             guard let payload = items.first,
@@ -722,6 +869,7 @@ struct PlayShuffleButtons: View {
         }
         .disabled(ids.isEmpty)
         .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
     }
 
     private var playButton: some View {

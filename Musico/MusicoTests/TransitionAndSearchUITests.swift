@@ -45,6 +45,57 @@ final class TransitionAndSearchUITests: XCTestCase {
         XCTAssertFalse(LibraryView.Section.isForward(from: .albums, to: .songs))
     }
 
+    func testTrackRowSurfaceTransparencyAndFeedbackStates() {
+        // Idle row stays completely transparent (opacity 0 -> Color.clear, never opaque systemBackground).
+        XCTAssertEqual(TrackRowSurface.backgroundOpacity(), 0, accuracy: 0.0001)
+        XCTAssertFalse(TrackRowSurface.usesAccentTint())
+
+        // Hover uses a subtle neutral veil without accent tint.
+        XCTAssertEqual(
+            TrackRowSurface.backgroundOpacity(isHovered: true),
+            TrackRowSurface.hoverOpacity,
+            accuracy: 0.0001
+        )
+        XCTAssertFalse(TrackRowSurface.usesAccentTint(isActive: false))
+
+        // Press / tap-flash on an idle row overrides hover with crisp instant feedback.
+        XCTAssertEqual(
+            TrackRowSurface.backgroundOpacity(isPressedOrFlashing: true, isHovered: true),
+            TrackRowSurface.pressedOpacity,
+            accuracy: 0.0001
+        )
+
+        // Active queue row uses translucent accent tint, intensifying on press/tap-flash.
+        XCTAssertEqual(
+            TrackRowSurface.backgroundOpacity(isActive: true, isHovered: true),
+            TrackRowSurface.activeOpacity,
+            accuracy: 0.0001
+        )
+        XCTAssertTrue(TrackRowSurface.usesAccentTint(isActive: true))
+        XCTAssertEqual(
+            TrackRowSurface.backgroundOpacity(isPressedOrFlashing: true, isActive: true, isHovered: true),
+            TrackRowSurface.activePressedOpacity,
+            accuracy: 0.0001
+        )
+
+        // Drop target takes highest visual precedence with accent tint.
+        XCTAssertEqual(
+            TrackRowSurface.backgroundOpacity(isDropTargeted: true, isPressedOrFlashing: true, isActive: true, isHovered: true),
+            TrackRowSurface.dropTargetOpacity,
+            accuracy: 0.0001
+        )
+        XCTAssertTrue(TrackRowSurface.usesAccentTint(isDropTargeted: true))
+
+        // Press micro-scale respects Reduce Motion.
+        XCTAssertEqual(
+            TrackRowSurface.contentScale(isPressed: true, reduceMotion: false),
+            TrackRowSurface.pressedScale,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(TrackRowSurface.contentScale(isPressed: true, reduceMotion: true), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(TrackRowSurface.contentScale(isPressed: false, reduceMotion: false), 1.0, accuracy: 0.0001)
+    }
+
     func testMacToolbarSearchStateSurvivesAppKitCmdFFocusBounce() {
         var state = MacToolbarSearchState()
         XCTAssertFalse(state.shouldShowExpandedBar(isFocused: false, query: ""))

@@ -131,7 +131,10 @@ struct FoldersView: View {
         #if targetEnvironment(macCatalyst)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .navigationDestination(for: FolderRef.self) { FolderDetailView(ref: $0) }
+        .navigationDestination(for: FolderRef.self) {
+            FolderDetailView(ref: $0)
+                .background { ThemeBackdropView() }
+        }
         .refreshable { await library.rescan() }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -767,6 +770,7 @@ struct FolderDetailView: View {
                     }
                 }
                 .padding(.vertical, 4)
+                .listRowBackground(Color.clear)
             }
             if let syncProgress {
                 HStack(spacing: 10) {
@@ -781,6 +785,7 @@ struct FolderDetailView: View {
                     .foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 2)
+                .listRowBackground(Color.clear)
                 if everything.isEmpty && contents.folders.isEmpty {
                     SkeletonTrackListPlaceholder(count: 6)
                 }
@@ -793,6 +798,7 @@ struct FolderDetailView: View {
                                       ? "Pull to refresh to sync tracks from this cloud source."
                                       : "Songs you add to this folder appear after a rescan."))
                 )
+                .listRowBackground(Color.clear)
             } else if !everything.isEmpty {
                 PlayShuffleButtons(ids: everything.map(\.id), queueName: queueName)
             }
@@ -838,6 +844,7 @@ struct FolderDetailView: View {
                         .accessibilityLabel(L10n.tr("Remove Folder"))
                     }
                 }
+                .listRowBackground(Color.clear)
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                     Button(L10n.tr("Remove"), systemImage: "trash") {
                         confirmRemoveFolder(rootID: child.root, path: child.path, name: name, root: root)

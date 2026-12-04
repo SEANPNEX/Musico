@@ -1518,6 +1518,7 @@ struct SongsView: View {
                 .layoutPriority(1)
             }
             .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
             .listRowInsets(Self.rowInsets)
         }
         if library.tracks.isEmpty {
@@ -1526,8 +1527,10 @@ struct SongsView: View {
                 systemImage: "music.note",
                 description: Text(L10n.tr("Add a folder in the Folders tab to build your library."))
             )
+            .listRowBackground(Color.clear)
         } else if songs.isEmpty {
             ContentUnavailableView.search(text: trimmedQuery)
+                .listRowBackground(Color.clear)
         } else {
             if !isSearchingLocal {
                 PlayShuffleButtons(ids: songs.map(\.id), queueName: "Songs")
@@ -1560,6 +1563,7 @@ struct SongsView: View {
         } else if let error = cloudSearch.error, cloudSearch.results.isEmpty {
             cloudErrorView(error: error, ext: ext, cloudSearch: cloudSearch)
                 .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
         } else if !cloudSearch.hasSubmitted && cloudSearch.results.isEmpty {
             ContentUnavailableView(
                 L10n.tr("Search %@", ext.name),
@@ -1567,6 +1571,7 @@ struct SongsView: View {
                 description: Text(L10n.tr("Enter a query and press Search to search %@.", ext.name))
             )
             .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
         } else if cloudSearch.results.isEmpty {
             ContentUnavailableView(
                 L10n.tr("No Results Found"),
@@ -1574,6 +1579,7 @@ struct SongsView: View {
                 description: Text(L10n.tr("Try another keyword or switch search filter."))
             )
             .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
         } else {
             let loadedTrackResults = cloudSearch.trackResults
             ForEach(cloudSearch.results) { item in
@@ -1599,6 +1605,7 @@ struct SongsView: View {
                 }
                 .padding(.vertical, 12)
                 .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
             } else if let loadMoreErr = cloudSearch.loadMoreError {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -1621,6 +1628,7 @@ struct SongsView: View {
                 }
                 .padding(.vertical, 8)
                 .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
             } else if cloudSearch.nextCursor != nil {
                 HStack {
                     Spacer()
@@ -1632,6 +1640,7 @@ struct SongsView: View {
                 }
                 .padding(.vertical, 10)
                 .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
             }
         }
     }
@@ -1712,9 +1721,9 @@ struct SongsView: View {
             .filter { !$0.isEmpty }
         let subtitle = subtitleParts.isEmpty ? ext.badgeLabel : subtitleParts.joined(separator: " — ")
 
-        Button {
+        InteractiveTrackListRow {
             playSearchTracks(from: item, in: allTrackResults, ext: ext, query: activeQuery)
-        } label: {
+        } content: {
             HStack(spacing: 12) {
                 CloudThumbnailView(urlString: item.artworkUrl, placeholderSymbol: "music.note", size: 44)
                 VStack(alignment: .leading, spacing: 2) {
@@ -1740,10 +1749,7 @@ struct SongsView: View {
                         .fixedSize(horizontal: true, vertical: false)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .contextMenu {
             if let track = item.makeEphemeralTrack() {
                 Button(L10n.tr("Play Next"), systemImage: "text.line.first.and.arrowtriangle.forward") {
@@ -1788,9 +1794,9 @@ struct SongsView: View {
         let placeholder = item.kind == .album ? "square.stack" : "music.note.list"
         let hasSourceURL = (item.sourceUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
 
-        Button {
+        InteractiveTrackListRow {
             previewTarget = PreviewTarget(extensionDescriptor: ext, item: item)
-        } label: {
+        } content: {
             HStack(spacing: 12) {
                 CloudThumbnailView(urlString: item.artworkUrl, placeholderSymbol: placeholder, size: 44)
                 VStack(alignment: .leading, spacing: 3) {
@@ -1828,10 +1834,7 @@ struct SongsView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .contextMenu {
             Button(L10n.tr("Open Preview"), systemImage: "eye") {
                 previewTarget = PreviewTarget(extensionDescriptor: ext, item: item)

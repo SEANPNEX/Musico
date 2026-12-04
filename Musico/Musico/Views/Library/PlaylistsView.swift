@@ -216,7 +216,10 @@ struct PlaylistsView: View {
         }
         .navigationTitle(L10n.tr("Playlists"))
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: PlaylistRef.self) { PlaylistDetailView(ref: $0) }
+        .navigationDestination(for: PlaylistRef.self) {
+            PlaylistDetailView(ref: $0)
+                .background { ThemeBackdropView() }
+        }
         .toolbar {
             Button(L10n.tr("New Playlist"), systemImage: "plus") {
                 showNew = true

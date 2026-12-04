@@ -393,16 +393,12 @@ private struct QueuesContentView: View {
                                 removeHelp: L10n.tr("Remove from Queue")
                             )
                         } else {
-                            Button {
+                            InteractiveTrackListRow(isActive: isRowActive) {
                                 player.playTrack(inQueue: viewed.id, at: index)
-                            } label: {
+                            } content: {
                                 Text(L10n.tr("Missing song"))
                                     .foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.borderless)
-                            .listRowBackground(isRowActive ? themeManager.accentColor.opacity(0.12) : nil)
                         }
                     }
                     .contextMenu {
