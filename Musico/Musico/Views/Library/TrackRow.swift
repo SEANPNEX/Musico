@@ -16,11 +16,14 @@ struct ArtworkView: View {
     }
 
     var body: some View {
+        let displayImage = image
+            ?? artworkKey.flatMap { library.artwork.cachedImage(forKey: $0) }
+            ?? remoteArtworkURL.flatMap { CloudThumbnailCache.shared.cachedImage(for: $0) }
         Color(.tertiarySystemFill)
             .aspectRatio(1, contentMode: .fit)
             .overlay {
-                if let image {
-                    Image(uiImage: image).resizable().scaledToFill()
+                if let displayImage {
+                    Image(uiImage: displayImage).resizable().scaledToFill()
                 } else {
                     Image(systemName: "music.note")
                         .font(.system(size: (size ?? 120) * 0.4))
@@ -31,13 +34,24 @@ struct ArtworkView: View {
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius ?? ((size ?? 160) * 0.1), style: .continuous))
             .task(id: taskKey) {
                 if let artworkKey {
+                    if let cached = library.artwork.cachedImage(forKey: artworkKey) {
+                        if image !== cached {
+                            image = cached
+                        }
+                        return
+                    }
                     let cache = library.artwork
-                    image = await Task.detached { cache.image(forKey: artworkKey) }.value
+                    let loaded = await Task.detached { cache.image(forKey: artworkKey) }.value
+                    if !Task.isCancelled {
+                        image = loaded
+                    }
                     return
                 }
                 if let remoteArtworkURL {
                     if let cached = CloudThumbnailCache.shared.cachedImage(for: remoteArtworkURL) {
-                        image = cached
+                        if image !== cached {
+                            image = cached
+                        }
                         return
                     }
                     image = nil
@@ -152,12 +166,6 @@ enum TrackRowSurface {
         isActive: Bool = false,
         isHovered: Bool = false
     ) -> some View {
-        let opacity = backgroundOpacity(
-            isDropTargeted: isDropTargeted,
-            isPressedOrFlashing: isPressedOrFlashing,
-            isActive: isActive,
-            isHovered: isHovered
-        )
         backgroundColor(
             accentColor: accentColor,
             isDropTargeted: isDropTargeted,
@@ -165,7 +173,6 @@ enum TrackRowSurface {
             isActive: isActive,
             isHovered: isHovered
         )
-        .animation(isPressedOrFlashing ? nil : .easeOut(duration: 0.16), value: opacity)
     }
 }
 
@@ -201,8 +208,7 @@ struct InteractiveTrackListRow<Content: View>: View {
 
     var body: some View {
         Button {
-            tapFlashToken += 1
-            isTapFlashing = true
+            triggerTapFlash()
             action()
         } label: {
             content()
@@ -220,11 +226,19 @@ struct InteractiveTrackListRow<Content: View>: View {
                 isHovered: isHovered
             )
         )
-        .task(id: tapFlashToken) {
-            guard tapFlashToken > 0 else { return }
-            try? await Task.sleep(nanoseconds: TrackRowSurface.tapFlashHoldNanoseconds)
-            guard !Task.isCancelled else { return }
-            isTapFlashing = false
+    }
+
+    private func triggerTapFlash() {
+        let nextToken = tapFlashToken + 1
+        tapFlashToken = nextToken
+        isTapFlashing = true
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + .nanoseconds(Int(TrackRowSurface.tapFlashHoldNanoseconds))
+        ) {
+            guard tapFlashToken == nextToken else { return }
+            withAnimation(.easeOut(duration: 0.16)) {
+                isTapFlashing = false
+            }
         }
     }
 }
@@ -345,8 +359,7 @@ struct ReorderableTrackRow: View {
 
         HStack(spacing: 8) {
             Button {
-                tapFlashToken += 1
-                isTapFlashing = true
+                triggerTapFlash()
                 if isSelecting {
                     onToggleSelect?()
                 } else {
@@ -441,12 +454,6 @@ struct ReorderableTrackRow: View {
                 isHovered: isRowHovered
             )
         )
-        .task(id: tapFlashToken) {
-            guard tapFlashToken > 0 else { return }
-            try? await Task.sleep(nanoseconds: TrackRowSurface.tapFlashHoldNanoseconds)
-            guard !Task.isCancelled else { return }
-            isTapFlashing = false
-        }
         #if targetEnvironment(macCatalyst)
         .dropDestination(for: String.self) { items, _ in
             guard let payload = items.first,
@@ -462,6 +469,20 @@ struct ReorderableTrackRow: View {
             isDropTargeted = targeted
         }
         #endif
+    }
+
+    private func triggerTapFlash() {
+        let nextToken = tapFlashToken + 1
+        tapFlashToken = nextToken
+        isTapFlashing = true
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + .nanoseconds(Int(TrackRowSurface.tapFlashHoldNanoseconds))
+        ) {
+            guard tapFlashToken == nextToken else { return }
+            withAnimation(.easeOut(duration: 0.16)) {
+                isTapFlashing = false
+            }
+        }
     }
 
     static func parseSourceIndex(_ payload: String, scopeID: String) -> Int? {

@@ -446,7 +446,7 @@ struct PlaylistDetailView: View {
     @State private var batchEditTarget: BatchTagEditTarget?
     @State private var availableWidth: CGFloat = 0
     @State private var topSafeAreaInset: CGFloat = 0
-    @State private var scrollOffset: CGFloat = 0
+    @State private var backdropScroll = DetailBackdropScrollModel()
 
     private var isFavourites: Bool {
         if case .favourites = ref { return true }
@@ -508,18 +508,12 @@ struct PlaylistDetailView: View {
         )
 
         ZStack(alignment: .top) {
-            HeroHeaderBackdrop(
+            ScrollFadingHeroBackdrop(
                 artworkKey: heroArtworkKey,
                 fallbackColor: heroFallbackColor,
-                height: backdropHeight
+                height: backdropHeight,
+                scrollModel: backdropScroll
             )
-            .opacity(HeroHeaderBackdropLayout.scrollOpacity(scrollOffset: scrollOffset, backdropHeight: backdropHeight))
-            .offset(y: HeroHeaderBackdropLayout.scrollVerticalOffset(
-                scrollOffset: scrollOffset,
-                backdropHeight: backdropHeight,
-                reduceMotion: reduceMotion
-            ))
-            .ignoresSafeArea(.container, edges: .top)
 
             List {
                 heroHeader(tracks: tracks, trackIDs: trackIDs, totalDuration: totalDuration)
@@ -665,7 +659,7 @@ struct PlaylistDetailView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
-            .modifier(DetailScrollOffsetModifier(scrollOffset: $scrollOffset))
+            .modifier(DetailScrollOffsetModifier(scrollModel: backdropScroll, backdropHeight: backdropHeight))
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
         }
         .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { topSafeAreaInset = $0 }

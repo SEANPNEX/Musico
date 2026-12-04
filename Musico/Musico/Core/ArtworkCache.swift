@@ -42,6 +42,10 @@ final class ArtworkCache: @unchecked Sendable {
         return key
     }
 
+    func cachedImage(forKey key: String) -> UIImage? {
+        memory.object(forKey: key as NSString)
+    }
+
     func image(forKey key: String) -> UIImage? {
         if let cached = memory.object(forKey: key as NSString) { return cached }
         guard let image = UIImage(contentsOfFile: fileURL(key).path) else { return nil }

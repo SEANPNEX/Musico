@@ -96,6 +96,23 @@ final class TransitionAndSearchUITests: XCTestCase {
         XCTAssertEqual(TrackRowSurface.contentScale(isPressed: false, reduceMotion: false), 1.0, accuracy: 0.0001)
     }
 
+    func testArtworkCacheMemoryPeekReturnsCachedImageSynchronously() throws {
+        let dir = makeTempDir()
+        let cache = ArtworkCache(directory: dir)
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64))
+        let img = renderer.image { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        }
+        let data = try XCTUnwrap(img.jpegData(compressionQuality: 0.85))
+        let key = try XCTUnwrap(cache.store(data))
+
+        XCTAssertNil(cache.cachedImage(forKey: key), "Cold key should not be in memory before first load")
+        let loaded = try XCTUnwrap(cache.image(forKey: key))
+        let peeked = try XCTUnwrap(cache.cachedImage(forKey: key))
+        XCTAssertTrue(loaded === peeked, "Warm memory peek should synchronously return cached UIImage")
+    }
+
     func testMacToolbarSearchStateSurvivesAppKitCmdFFocusBounce() {
         var state = MacToolbarSearchState()
         XCTAssertFalse(state.shouldShowExpandedBar(isFocused: false, query: ""))

@@ -392,4 +392,37 @@ final class ThemeManagerTests: XCTestCase {
         manager.setCustomAccentHex("#111827")
         XCTAssertEqual(manager.prominentAccentForegroundHex, "#FFFFFF")
     }
+
+    func testBackdropBlurCacheQuantizesAndCachesProcessedImages() {
+        XCTAssertEqual(BackdropBlurCache.quantizedBlurKey(-5), 0)
+        XCTAssertEqual(BackdropBlurCache.quantizedBlurKey(.nan), 0)
+        XCTAssertEqual(BackdropBlurCache.quantizedBlurKey(0), 0)
+        XCTAssertEqual(BackdropBlurCache.quantizedBlurKey(12.25), 25)
+        XCTAssertEqual(BackdropBlurCache.quantizedBlurKey(100), 128)
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 200, height: 120), format: format)
+        let source = renderer.image { ctx in
+            UIColor.systemPink.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 120))
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 40, y: 20, width: 80, height: 80))
+        }
+
+        let cache = BackdropBlurCache()
+        let passthrough = cache.processedImage(from: source, cacheKey: "unit-bg", blurRadius: 0, saturation: 1.0)
+        XCTAssertTrue(passthrough === source)
+
+        let blurredFirst = cache.processedImage(from: source, cacheKey: "unit-bg", blurRadius: 12, saturation: 1.0)
+        XCTAssertFalse(blurredFirst === source)
+        XCTAssertEqual(blurredFirst.size.width, 200, accuracy: 1)
+        XCTAssertEqual(blurredFirst.size.height, 120, accuracy: 1)
+
+        let blurredSecond = cache.processedImage(from: source, cacheKey: "unit-bg", blurRadius: 12, saturation: 1.0)
+        XCTAssertTrue(blurredFirst === blurredSecond, "Expected repeated blur lookup to hit NSCache")
+
+        let saturated = cache.processedImage(from: source, cacheKey: "unit-hero", blurRadius: 28, saturation: 1.25, maxDimension: 120)
+        XCTAssertLessThanOrEqual(max(saturated.size.width, saturated.size.height), 120)
+    }
 }

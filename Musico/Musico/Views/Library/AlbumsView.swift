@@ -171,6 +171,12 @@ enum HeroHeaderBackdropLayout {
         return safeTop + contentHeight
     }
 
+    static func clampedScrollOffset(rawOffset: CGFloat, backdropHeight: CGFloat) -> CGFloat {
+        guard rawOffset.isFinite, backdropHeight.isFinite, backdropHeight > 0 else { return 0 }
+        let fadeDistance = max(120, backdropHeight * 0.65)
+        return min(max(0, rawOffset), fadeDistance)
+    }
+
     static func scrollOpacity(scrollOffset: CGFloat, backdropHeight: CGFloat) -> Double {
         guard scrollOffset.isFinite, backdropHeight.isFinite, backdropHeight > 0 else { return 1 }
         let clampedOffset = max(0, scrollOffset)
@@ -191,6 +197,30 @@ enum HeroHeaderBackdropLayout {
     }
 }
 
+@MainActor @Observable
+final class DetailBackdropScrollModel {
+    private(set) var scrollOffset: CGFloat = 0
+
+    func update(rawOffset: CGFloat, backdropHeight: CGFloat) {
+        let clamped = HeroHeaderBackdropLayout.clampedScrollOffset(
+            rawOffset: rawOffset,
+            backdropHeight: backdropHeight
+        )
+        if clamped == 0 {
+            if scrollOffset != 0 { scrollOffset = 0 }
+            return
+        }
+        let fadeDistance = max(120, backdropHeight * 0.65)
+        if clamped >= fadeDistance {
+            if scrollOffset != clamped { scrollOffset = clamped }
+            return
+        }
+        if abs(clamped - scrollOffset) >= 1.5 {
+            scrollOffset = clamped
+        }
+    }
+}
+
 struct DetailHeroButtonLabel: View {
     let title: String
     let systemImage: String
@@ -208,18 +238,47 @@ struct DetailHeroButtonLabel: View {
 }
 
 struct DetailScrollOffsetModifier: ViewModifier {
-    @Binding var scrollOffset: CGFloat
+    let scrollModel: DetailBackdropScrollModel
+    let backdropHeight: CGFloat
 
     func body(content: Content) -> some View {
         if #available(iOS 18.0, macCatalyst 18.0, *) {
             content.onScrollGeometryChange(for: CGFloat.self) { geometry in
-                max(0, geometry.contentOffset.y + geometry.contentInsets.top)
+                HeroHeaderBackdropLayout.clampedScrollOffset(
+                    rawOffset: geometry.contentOffset.y + geometry.contentInsets.top,
+                    backdropHeight: backdropHeight
+                )
             } action: { _, newOffset in
-                scrollOffset = newOffset
+                scrollModel.update(rawOffset: newOffset, backdropHeight: backdropHeight)
             }
         } else {
             content
         }
+    }
+}
+
+struct ScrollFadingHeroBackdrop: View {
+    let artworkKey: String?
+    let fallbackColor: Color
+    let height: CGFloat
+    let scrollModel: DetailBackdropScrollModel
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let scrollOffset = scrollModel.scrollOffset
+        HeroHeaderBackdrop(
+            artworkKey: artworkKey,
+            fallbackColor: fallbackColor,
+            height: height
+        )
+        .opacity(HeroHeaderBackdropLayout.scrollOpacity(scrollOffset: scrollOffset, backdropHeight: height))
+        .offset(y: HeroHeaderBackdropLayout.scrollVerticalOffset(
+            scrollOffset: scrollOffset,
+            backdropHeight: height,
+            reduceMotion: reduceMotion
+        ))
+        .ignoresSafeArea(.container, edges: .top)
     }
 }
 
@@ -247,8 +306,6 @@ struct HeroHeaderBackdrop: View {
                         Image(uiImage: image)
                             .resizable()
                             .scaledToFill()
-                            .blur(radius: 46)
-                            .saturation(1.25)
                             .opacity(0.32)
                             .scaleEffect(1.15)
                     }
@@ -272,7 +329,19 @@ struct HeroHeaderBackdrop: View {
                 return
             }
             let cache = library.artwork
-            image = await Task.detached { cache.image(forKey: artworkKey) }.value
+            let loaded = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                guard let raw = cache.image(forKey: artworkKey) else { return nil }
+                return BackdropBlurCache.shared.processedImage(
+                    from: raw,
+                    cacheKey: "hero:\(artworkKey)",
+                    blurRadius: 28,
+                    saturation: 1.25,
+                    maxDimension: 240
+                )
+            }.value
+            if !Task.isCancelled {
+                image = loaded
+            }
         }
 
         if let height {
@@ -350,7 +419,7 @@ struct AlbumDetailView: View {
     @State private var batchEditTarget: BatchTagEditTarget?
     @State private var availableWidth: CGFloat = 0
     @State private var topSafeAreaInset: CGFloat = 0
-    @State private var scrollOffset: CGFloat = 0
+    @State private var backdropScroll = DetailBackdropScrollModel()
 
     private var usesWideHero: Bool {
         #if targetEnvironment(macCatalyst)
@@ -383,18 +452,12 @@ struct AlbumDetailView: View {
         )
 
         ZStack(alignment: .top) {
-            HeroHeaderBackdrop(
+            ScrollFadingHeroBackdrop(
                 artworkKey: album.artworkKey,
                 fallbackColor: themeManager.accentColor,
-                height: backdropHeight
+                height: backdropHeight,
+                scrollModel: backdropScroll
             )
-            .opacity(HeroHeaderBackdropLayout.scrollOpacity(scrollOffset: scrollOffset, backdropHeight: backdropHeight))
-            .offset(y: HeroHeaderBackdropLayout.scrollVerticalOffset(
-                scrollOffset: scrollOffset,
-                backdropHeight: backdropHeight,
-                reduceMotion: reduceMotion
-            ))
-            .ignoresSafeArea(.container, edges: .top)
 
             List {
                 heroHeader(album: album, tracks: tracks, totalDuration: totalDuration, queueName: queueName)
@@ -419,7 +482,7 @@ struct AlbumDetailView: View {
             }
             .listStyle(.plain)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
-            .modifier(DetailScrollOffsetModifier(scrollOffset: $scrollOffset))
+            .modifier(DetailScrollOffsetModifier(scrollModel: backdropScroll, backdropHeight: backdropHeight))
             .scrollContentBackground(.hidden)
         }
         .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { topSafeAreaInset = $0 }
@@ -645,7 +708,7 @@ struct ArtistDetailView: View {
     @Environment(\.themeManager) private var themeManager
     @State private var availableWidth: CGFloat = 0
     @State private var topSafeAreaInset: CGFloat = 0
-    @State private var scrollOffset: CGFloat = 0
+    @State private var backdropScroll = DetailBackdropScrollModel()
 
     private var usesFixedCardSize: Bool {
         #if targetEnvironment(macCatalyst)
@@ -686,18 +749,12 @@ struct ArtistDetailView: View {
         )
 
         ZStack(alignment: .top) {
-            HeroHeaderBackdrop(
+            ScrollFadingHeroBackdrop(
                 artworkKey: artworkKey,
                 fallbackColor: themeManager.accentColor,
-                height: backdropHeight
+                height: backdropHeight,
+                scrollModel: backdropScroll
             )
-            .opacity(HeroHeaderBackdropLayout.scrollOpacity(scrollOffset: scrollOffset, backdropHeight: backdropHeight))
-            .offset(y: HeroHeaderBackdropLayout.scrollVerticalOffset(
-                scrollOffset: scrollOffset,
-                backdropHeight: backdropHeight,
-                reduceMotion: reduceMotion
-            ))
-            .ignoresSafeArea(.container, edges: .top)
 
             List {
                 heroHeader(
@@ -744,7 +801,7 @@ struct ArtistDetailView: View {
                     availableWidth = newWidth
                 }
             }
-            .modifier(DetailScrollOffsetModifier(scrollOffset: $scrollOffset))
+            .modifier(DetailScrollOffsetModifier(scrollModel: backdropScroll, backdropHeight: backdropHeight))
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
         }

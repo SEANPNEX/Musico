@@ -380,6 +380,33 @@ final class AppLayoutTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testDetailBackdropScrollModelClampsPastFadeDistanceAndSuppressesJitter() {
+        let model = DetailBackdropScrollModel()
+        let backdropHeight: CGFloat = 288
+        let fadeDistance = max(120, backdropHeight * 0.65)
+
+        XCTAssertEqual(model.scrollOffset, 0)
+
+        // Sub-1.5pt jitter is ignored.
+        model.update(rawOffset: 1.0, backdropHeight: backdropHeight)
+        XCTAssertEqual(model.scrollOffset, 0)
+
+        // Meaningful scroll updates cleanly.
+        model.update(rawOffset: 40, backdropHeight: backdropHeight)
+        XCTAssertEqual(model.scrollOffset, 40, accuracy: 0.001)
+
+        // Scrolling far past fadeDistance clamps so deep-list scrolling stops invalidating views.
+        model.update(rawOffset: 1200, backdropHeight: backdropHeight)
+        XCTAssertEqual(model.scrollOffset, fadeDistance, accuracy: 0.001)
+        model.update(rawOffset: 4800, backdropHeight: backdropHeight)
+        XCTAssertEqual(model.scrollOffset, fadeDistance, accuracy: 0.001)
+
+        // Pull-down bounce resets cleanly to 0.
+        model.update(rawOffset: -24, backdropHeight: backdropHeight)
+        XCTAssertEqual(model.scrollOffset, 0)
+    }
+
     #if targetEnvironment(macCatalyst)
     @MainActor
     func testCatalystRepeatedSidebarAndTabsTransitionsHostZeroTabBarControllers() async throws {
