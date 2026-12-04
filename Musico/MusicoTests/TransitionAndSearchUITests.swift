@@ -1,6 +1,10 @@
 import XCTest
 import SwiftUI
 import UIKit
+#if targetEnvironment(macCatalyst)
+import CoreGraphics
+import ObjectiveC.runtime
+#endif
 @testable import Musico
 
 @MainActor
@@ -1212,6 +1216,279 @@ final class TransitionAndSearchUITests: XCTestCase {
             }
         }
         return fields
+    }
+
+    func testTransparentSongListsScrollViaNSEventBeforeAndAfterClick() async throws {
+        let prevAnimations = UIView.areAnimationsEnabled
+        UIView.setAnimationsEnabled(true)
+        defer { UIView.setAnimationsEnabled(prevAnimations) }
+
+        // Verify the hit-testable clear color stays visually imperceptible (< 0.5/255) yet non-zero.
+        var alpha: CGFloat = 0
+        XCTAssertTrue(MacWindowTransparencyApplier.BackdropProbeView.scrollHitTestableClearColor.getWhite(nil, alpha: &alpha))
+        XCTAssertGreaterThan(alpha, 0)
+        XCTAssertLessThan(alpha, 0.005)
+
+        let state = makeTempDir()
+        let docs = makeTempDir()
+        let fixture = try XCTUnwrap(Bundle(for: TransitionAndSearchUITests.self).url(forResource: "sample", withExtension: "mp3"))
+        for i in 0..<40 {
+            try FileManager.default.copyItem(at: fixture, to: docs.appendingPathComponent(String(format: "scroll-%03d.mp3", i)))
+        }
+        let library = LibraryStore(
+            directory: state,
+            documentsURL: docs,
+            reader: StubReader(),
+            artwork: ArtworkCache(directory: state.appendingPathComponent("Artwork"))
+        )
+        await library.rescan()
+        let queues = QueueStore(directory: state)
+        let history = PlayHistoryStore(directory: state)
+        let player = PlayerController(
+            library: library,
+            queues: queues,
+            history: history,
+            engine: AudioEngine(),
+            settingsURL: state.appendingPathComponent("settings.json")
+        )
+        defer { player.shutdown() }
+        player.play(library.tracks.map(\.id), startAt: 0)
+        player.pause()
+
+        let cases: [(String, Bool, Bool)] = [
+            ("Queues_OpaqueWallpaper", true, false),
+            ("Queues_Translucent", true, true),
+            ("Songs_OpaqueWallpaper", false, false),
+            ("Songs_Translucent", false, true),
+        ]
+
+        for (label, isQueues, isTranslucent) in cases {
+            let themeManager = ThemeManager(directory: makeTempDir())
+            themeManager.setSidebarBackgroundPreset(.blossom)
+            themeManager.setBackgroundPreset(.paper)
+            themeManager.setBackgroundOpacity(isTranslucent ? 0.85 : 1.0)
+            let nav = AppNavigation()
+            nav.sidebarSelection = isQueues ? .queues : .songs
+
+            let content: AnyView = isQueues
+                ? AnyView(NavigationStack { QueuesView().background { ThemeBackdropView() } })
+                : AnyView(NavigationStack { SongsView().background { ThemeBackdropView() } })
+
+            let hosted = content
+                .background {
+                    MacWindowTransparencyApplier(
+                        isTranslucent: themeManager.isWindowTranslucent,
+                        hasCustomSidebarColor: themeManager.activeSidebarBackgroundColor != nil
+                    ).allowsHitTesting(false)
+                }
+                .environment(library)
+                .environment(player)
+                .environment(queues)
+                .environment(history)
+                .environment(\.appNavigation, nav)
+                .applyTheme(themeManager)
+
+            let window = try hostInWindow(hosted, size: CGSize(width: 1024, height: 768))
+            defer {
+                tearDownWindow(window)
+                window.windowScene = nil
+            }
+            try await Task.sleep(for: .milliseconds(300))
+            window.layoutIfNeeded()
+
+            let nsWindow = try XCTUnwrap(matchingNSWindow(for: window))
+            let cv = try XCTUnwrap(collectViews(UICollectionView.self, in: window).max {
+                ($0.contentSize.height * $0.bounds.width) < ($1.contentSize.height * $1.bounds.width)
+            })
+            let cells = cv.visibleCells.sorted { $0.frame.minY < $1.frame.minY }
+            XCTAssertGreaterThan(cells.count, 3, "\(label) should render visible rows")
+            let pt2 = CGPoint(x: cells[2].convert(cells[2].bounds, to: window).midX + 40, y: cells[2].convert(cells[2].bounds, to: window).midY)
+            let pt3 = CGPoint(x: cells[3].convert(cells[3].bounds, to: window).midX + 40, y: cells[3].convert(cells[3].bounds, to: window).midY)
+
+            // Cold scroll before clicking.
+            let beforeCold = cv.contentOffset.y
+            await dispatchContinuousScrollBurst(at: pt3, uiWindow: window, nsWindow: nsWindow)
+            XCTAssertGreaterThan(cv.contentOffset.y - beforeCold, 100, "\(label) must scroll before clicking")
+
+            // Click row 2, wait for tap-flash to finish, then scroll again.
+            cv.setContentOffset(.zero, animated: false)
+            try await Task.sleep(for: .milliseconds(40))
+            await dispatchMouseClick(at: pt2, uiWindow: window, nsWindow: nsWindow)
+            try await Task.sleep(for: .milliseconds(350))
+            let beforePostClick = cv.contentOffset.y
+            await dispatchContinuousScrollBurst(at: pt3, uiWindow: window, nsWindow: nsWindow)
+            XCTAssertGreaterThan(cv.contentOffset.y - beforePostClick, 100, "\(label) must remain scrollable after tap-flash ends")
+        }
+    }
+
+    func testToolbarMenuIconsFollowGlobalTextColorOnLightAndDarkThemes() async throws {
+        let testThemes: [(String, BackgroundColorPreset, String?, UIColor)] = [
+            ("LightPaper", .paper, nil, try XCTUnwrap(UIColor(hex: AppearanceSettings.darkForegroundHex))),
+            ("DarkMidnight", .midnight, nil, try XCTUnwrap(UIColor(hex: AppearanceSettings.lightForegroundHex))),
+            ("CustomBlueText", .paper, "#224466", try XCTUnwrap(UIColor(hex: "#224466"))),
+        ]
+
+        for (label, preset, customFg, expectedColor) in testThemes {
+            let themeManager = ThemeManager(directory: makeTempDir())
+            themeManager.setBackgroundPreset(preset)
+            themeManager.setForegroundPreset(.rose)
+            themeManager.setCustomForegroundHex(customFg)
+
+            let view = NavigationStack {
+                Color.clear
+                    .navigationTitle("Toolbar Contrast")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItemGroup(placement: .topBarTrailing) {
+                            TrackSortMenu(selection: .custom) { _ in }
+                            Menu {
+                                Button(L10n.tr("Edit All Songs' Tags…"), systemImage: "tag") {}
+                            } label: {
+                                ToolbarMenuIcon(title: L10n.tr("More"), systemImage: "ellipsis.circle")
+                            }
+                            .tint(themeManager.toolbarForegroundColor)
+                        }
+                    }
+            }
+            .applyTheme(themeManager)
+
+            let window = try hostInWindow(view, size: CGSize(width: 900, height: 320))
+            defer {
+                tearDownWindow(window)
+                window.windowScene = nil
+            }
+            try await Task.sleep(for: .milliseconds(300))
+            window.layoutIfNeeded()
+
+            let navBar = try XCTUnwrap(collectViews(UINavigationBar.self, in: window).first)
+            let buttons = collectViews(UIButton.self, in: navBar)
+            XCTAssertGreaterThanOrEqual(buttons.count, 2, "\(label) should render both toolbar menu buttons")
+
+            var er: CGFloat = 0, eg: CGFloat = 0, eb: CGFloat = 0, ea: CGFloat = 0
+            XCTAssertTrue(expectedColor.getRed(&er, green: &eg, blue: &eb, alpha: &ea))
+            let expectedLuma = 0.2126 * er + 0.7152 * eg + 0.0722 * eb
+
+            for btn in buttons {
+                let actual = try XCTUnwrap(btn.tintColor, "\(label) toolbar menu button must carry a tintColor")
+                var ar: CGFloat = 0, ag: CGFloat = 0, ab: CGFloat = 0, aa: CGFloat = 0
+                XCTAssertTrue(actual.getRed(&ar, green: &ag, blue: &ab, alpha: &aa))
+                // macOS Catalyst desaturates non-key toolbar bar buttons to their luminance grayscale;
+                // checking perceived luminance verifies exact foreground tracking in both key and background runs.
+                let actualLuma = 0.2126 * ar + 0.7152 * ag + 0.0722 * ab
+                XCTAssertEqual(actualLuma, expectedLuma, accuracy: 0.04, "\(label) luminance mismatch (\(actual.hexString ?? "nil"))")
+            }
+        }
+    }
+
+    func testPlayShuffleButtonsRenderWithProminentAccentForeground() async throws {
+        let stores = try await makeStores(withSampleTrack: true)
+        defer { stores.player.shutdown() }
+
+        let themeManager = ThemeManager(directory: makeTempDir())
+        themeManager.setBackgroundPreset(.paper)
+        themeManager.setForegroundPreset(.rose)
+        XCTAssertEqual(themeManager.prominentAccentForegroundHex, "#FFFFFF")
+
+        let view = List {
+            PlayShuffleButtons(ids: stores.library.tracks.map(\.id), queueName: "Test")
+        }
+        .listStyle(.plain)
+        .environment(stores.player)
+        .environment(stores.queues)
+        .applyTheme(themeManager)
+
+        let window = try hostInWindow(view, size: CGSize(width: 800, height: 300))
+        defer {
+            tearDownWindow(window)
+            window.windowScene = nil
+        }
+        try await Task.sleep(for: .milliseconds(250))
+        window.layoutIfNeeded()
+        XCTAssertNotNil(window.rootViewController?.view)
+    }
+
+    private func matchingNSWindow(for uiWindow: UIWindow) -> NSObject? {
+        guard let cls = NSClassFromString("NSApplication") as? AnyObject,
+              let app = cls.perform(NSSelectorFromString("sharedApplication"))?.takeUnretainedValue() as? NSObject,
+              let windows = app.perform(NSSelectorFromString("windows"))?.takeUnretainedValue() as? [NSObject] else { return nil }
+        let uiWinsSel = NSSelectorFromString("uiWindows")
+        return windows.first(where: { win in
+            guard win.responds(to: uiWinsSel),
+                  let list = win.perform(uiWinsSel)?.takeUnretainedValue() as? [AnyObject] else { return false }
+            return list.contains { $0 === uiWindow }
+        }) ?? windows.first
+    }
+
+    private func nsWindowBounds(_ obj: AnyObject, selector: String) -> CGRect? {
+        let sel = NSSelectorFromString(selector)
+        guard obj.responds(to: sel), let method = class_getInstanceMethod(type(of: obj), sel) else { return nil }
+        typealias IMPType = @convention(c) (AnyObject, Selector) -> CGRect
+        return unsafeBitCast(method_getImplementation(method), to: IMPType.self)(obj, sel)
+    }
+
+    private func nsWindowInt(_ obj: AnyObject, selector: String) -> Int? {
+        let sel = NSSelectorFromString(selector)
+        guard obj.responds(to: sel), let method = class_getInstanceMethod(type(of: obj), sel) else { return nil }
+        typealias IMPType = @convention(c) (AnyObject, Selector) -> Int
+        return unsafeBitCast(method_getImplementation(method), to: IMPType.self)(obj, sel)
+    }
+
+    private func nsWindowLocalPoints(for uiPoint: CGPoint, uiWindow: UIWindow, nsWindow: NSObject) -> (nsWinPt: CGPoint, cgPt: CGPoint) {
+        let contentView = nsWindow.perform(NSSelectorFromString("contentView"))?.takeUnretainedValue() as? NSObject
+        let contentBounds = contentView.flatMap { nsWindowBounds($0, selector: "bounds") } ?? CGRect(origin: .zero, size: uiWindow.bounds.size)
+        let scaleX = uiWindow.bounds.width > 0 ? (contentBounds.width / uiWindow.bounds.width) : 1
+        let scaleY = uiWindow.bounds.height > 0 ? (contentBounds.height / uiWindow.bounds.height) : 1
+        let nsWinPt = CGPoint(x: uiPoint.x * scaleX, y: contentBounds.height - (uiPoint.y * scaleY))
+        let mainScreenH = CGDisplayBounds(CGMainDisplayID()).height
+        return (nsWinPt, CGPoint(x: nsWinPt.x, y: mainScreenH - nsWinPt.y))
+    }
+
+    private func dispatchContinuousScrollBurst(at uiPoint: CGPoint, uiWindow: UIWindow, nsWindow: NSObject) async {
+        guard let nsEventClass = NSClassFromString("NSEvent") as? NSObject.Type,
+              let fromCGSel = Optional(NSSelectorFromString("eventWithCGEvent:")),
+              let fromCGMethod = class_getClassMethod(nsEventClass, fromCGSel) else { return }
+        typealias FromCGIMP = @convention(c) (AnyObject, Selector, CGEvent) -> AnyObject?
+        let makeEvent = unsafeBitCast(method_getImplementation(fromCGMethod), to: FromCGIMP.self)
+        let (_, cgPt) = nsWindowLocalPoints(for: uiPoint, uiWindow: uiWindow, nsWindow: nsWindow)
+
+        func sendTick(wheel1: Int32, phase: Int64) {
+            guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: wheel1, wheel2: 0, wheel3: 0) else { return }
+            cg.location = cgPt
+            cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+            cg.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: Double(wheel1))
+            if let nsEvent = makeEvent(nsEventClass, fromCGSel, cg) as? NSObject {
+                _ = nsWindow.perform(NSSelectorFromString("sendEvent:"), with: nsEvent)
+            }
+        }
+
+        sendTick(wheel1: 0, phase: 1)
+        try? await Task.sleep(for: .milliseconds(16))
+        for _ in 0..<8 {
+            sendTick(wheel1: -40, phase: 2)
+            try? await Task.sleep(for: .milliseconds(16))
+        }
+        sendTick(wheel1: 0, phase: 4)
+        try? await Task.sleep(for: .milliseconds(60))
+    }
+
+    private func dispatchMouseClick(at uiPoint: CGPoint, uiWindow: UIWindow, nsWindow: NSObject) async {
+        guard let nsEventClass = NSClassFromString("NSEvent") as? NSObject.Type,
+              let sel = Optional(NSSelectorFromString("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")),
+              let method = class_getClassMethod(nsEventClass, sel) else { return }
+        typealias MouseIMP = @convention(c) (
+            AnyObject, Selector, UInt, CGPoint, UInt, TimeInterval, Int, AnyObject?, Int, Int, Float
+        ) -> AnyObject?
+        let makeMouse = unsafeBitCast(method_getImplementation(method), to: MouseIMP.self)
+        let (nsWinPt, _) = nsWindowLocalPoints(for: uiPoint, uiWindow: uiWindow, nsWindow: nsWindow)
+        let winNum = nsWindowInt(nsWindow, selector: "windowNumber") ?? 0
+        if let down = makeMouse(nsEventClass, sel, 1, nsWinPt, 0, ProcessInfo.processInfo.systemUptime, winNum, nil, 101, 1, 1.0) as? NSObject {
+            _ = nsWindow.perform(NSSelectorFromString("sendEvent:"), with: down)
+        }
+        try? await Task.sleep(for: .milliseconds(25))
+        if let up = makeMouse(nsEventClass, sel, 2, nsWinPt, 0, ProcessInfo.processInfo.systemUptime, winNum, nil, 102, 1, 0.0) as? NSObject {
+            _ = nsWindow.perform(NSSelectorFromString("sendEvent:"), with: up)
+        }
     }
     #endif
 

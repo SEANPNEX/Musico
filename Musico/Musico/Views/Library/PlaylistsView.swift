@@ -518,12 +518,12 @@ struct PlaylistDetailView: View {
             List {
                 heroHeader(tracks: tracks, trackIDs: trackIDs, totalDuration: totalDuration)
                     .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
+                    .listRowBackground(TrackRowSurface.transparentRowBackground)
 
                 if tracks.isEmpty {
                     emptyStateView
                         .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
+                        .listRowBackground(TrackRowSurface.transparentRowBackground)
                 }
 
             if case .user(let id) = ref {
@@ -755,7 +755,7 @@ struct PlaylistDetailView: View {
                         EditButton()
                     }
                     if playlistID != nil || !trackIDs.isEmpty {
-                        Menu(L10n.tr("More"), systemImage: "ellipsis.circle") {
+                        Menu {
                             if !selectableIDs.isEmpty && sizeClass == .compact {
                                 Button(L10n.tr("Select"), systemImage: "checkmark.circle") {
                                     selectedTrackIDs.removeAll()
@@ -764,7 +764,11 @@ struct PlaylistDetailView: View {
                                 Divider()
                             }
                             detailMoreMenu(trackIDs: trackIDs)
+                        } label: {
+                            ToolbarMenuIcon(title: L10n.tr("More"), systemImage: "ellipsis.circle")
                         }
+                        .tint(themeManager.toolbarForegroundColor)
+                        .help(L10n.tr("More"))
                     }
                 }
             }
@@ -991,8 +995,11 @@ struct PlaylistDetailView: View {
                     showAddSongs = true
                 } label: {
                     Label(L10n.tr("Add Songs…"), systemImage: "plus")
+                        .foregroundStyle(themeManager.prominentAccentForegroundColor)
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(themeManager.accentColor)
+                .foregroundStyle(themeManager.prominentAccentForegroundColor)
             }
         }
         .frame(maxWidth: .infinity)

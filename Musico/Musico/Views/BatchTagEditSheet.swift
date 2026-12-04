@@ -228,10 +228,12 @@ struct BatchSelectionBottomBar: View {
             Text(L10n.tr("Edit Tags…"))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(themeManager.prominentAccentForegroundColor)
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.small)
         .tint(themeManager.accentColor)
+        .foregroundStyle(themeManager.prominentAccentForegroundColor)
         .disabled(selectedCount == 0)
 
         let doneButton = Button {

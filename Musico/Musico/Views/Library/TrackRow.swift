@@ -135,6 +135,17 @@ enum TrackRowSurface {
         isDropTargeted || isActive
     }
 
+    /// Visually identical to `Color.clear` (`0.001 * 255 < 0.5`, i.e. 0/255 in 8-bit sRGB),
+    /// while keeping Mac Catalyst scroll-wheel hit-testing active over transparent list rows
+    /// even inside newly pushed navigation views before window-level probes re-run.
+    static var transparentRowBackground: Color {
+        #if targetEnvironment(macCatalyst)
+        Color.primary.opacity(0.001)
+        #else
+        .clear
+        #endif
+    }
+
     static func backgroundColor(
         accentColor: Color,
         isDropTargeted: Bool = false,
@@ -148,7 +159,7 @@ enum TrackRowSurface {
             isActive: isActive,
             isHovered: isHovered
         )
-        guard opacity > 0 else { return .clear }
+        guard opacity > 0 else { return transparentRowBackground }
         return usesAccentTint(isDropTargeted: isDropTargeted, isActive: isActive)
             ? accentColor.opacity(opacity)
             : Color.primary.opacity(opacity)
@@ -492,12 +503,29 @@ struct ReorderableTrackRow: View {
     }
 }
 
+/// Toolbar menu icon label that explicitly tracks the resolved global text color
+/// so macOS Catalyst / iOS 26 Liquid Glass toolbar menus match sibling toolbar buttons.
+struct ToolbarMenuIcon: View {
+    let title: String
+    let systemImage: String
+
+    @Environment(\.themeManager) private var themeManager
+
+    var body: some View {
+        Image(systemName: systemImage)
+            .foregroundStyle(themeManager.toolbarForegroundColor)
+            .accessibilityLabel(title)
+    }
+}
+
 struct TrackSortMenu: View {
     let selection: TrackSortOrder
     let onSelect: (TrackSortOrder) -> Void
 
+    @Environment(\.themeManager) private var themeManager
+
     var body: some View {
-        Menu(L10n.tr("Sort"), systemImage: "arrow.up.arrow.down") {
+        Menu {
             ForEach(TrackSortOrder.allCases) { order in
                 Button {
                     onSelect(order)
@@ -509,7 +537,11 @@ struct TrackSortMenu: View {
                     }
                 }
             }
+        } label: {
+            ToolbarMenuIcon(title: L10n.tr("Sort"), systemImage: "arrow.up.arrow.down")
         }
+        .tint(themeManager.toolbarForegroundColor)
+        .help(L10n.tr("Sort"))
     }
 }
 
@@ -701,8 +733,11 @@ struct NamePromptSheet: View {
                     Text(confirmLabel)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(themeManager.prominentAccentForegroundColor)
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(themeManager.accentColor)
+                .foregroundStyle(themeManager.prominentAccentForegroundColor)
                 .keyboardShortcut(.defaultAction)
                 .disabled(trimmed.isEmpty)
             }
@@ -855,6 +890,7 @@ struct PlayShuffleButtons: View {
     var queueName: String? = nil
     @Environment(PlayerController.self) private var player
     @Environment(QueueStore.self) private var queues
+    @Environment(\.themeManager) private var themeManager
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     private var usesCompactWidth: Bool {
@@ -871,6 +907,8 @@ struct PlayShuffleButtons: View {
                 HStack(spacing: 12) {
                     playButton
                         .buttonStyle(.glassProminent)
+                        .tint(themeManager.accentColor)
+                        .foregroundStyle(themeManager.prominentAccentForegroundColor)
                     shuffleButton
                         .buttonStyle(.glass)
                     if usesCompactWidth {
@@ -880,17 +918,20 @@ struct PlayShuffleButtons: View {
             } else {
                 HStack(spacing: 12) {
                     playButton
+                        .buttonStyle(.borderedProminent)
+                        .tint(themeManager.accentColor)
+                        .foregroundStyle(themeManager.prominentAccentForegroundColor)
                     shuffleButton
+                        .buttonStyle(.bordered)
                     if usesCompactWidth {
                         Spacer(minLength: 0)
                     }
                 }
-                .buttonStyle(.bordered)
             }
         }
         .disabled(ids.isEmpty)
         .listRowSeparator(.hidden)
-        .listRowBackground(Color.clear)
+        .listRowBackground(TrackRowSurface.transparentRowBackground)
     }
 
     private var playButton: some View {
@@ -902,7 +943,11 @@ struct PlayShuffleButtons: View {
                 player.play(ids, startAt: 0)
             }
         } label: {
-            buttonLabel(title: L10n.tr("Play"), systemImage: "play.fill")
+            buttonLabel(
+                title: L10n.tr("Play"),
+                systemImage: "play.fill",
+                foregroundColor: themeManager.prominentAccentForegroundColor
+            )
         }
     }
 
@@ -921,13 +966,21 @@ struct PlayShuffleButtons: View {
     }
 
     @ViewBuilder
-    private func buttonLabel(title: String, systemImage: String) -> some View {
-        let content = HStack(spacing: 6) {
+    private func buttonLabel(title: String, systemImage: String, foregroundColor: Color? = nil) -> some View {
+        let base = HStack(spacing: 6) {
             Image(systemName: systemImage)
             Text(title)
         }
         .lineLimit(1)
         .minimumScaleFactor(0.85)
+
+        let content = Group {
+            if let foregroundColor {
+                base.foregroundStyle(foregroundColor)
+            } else {
+                base
+            }
+        }
 
         if usesCompactWidth {
             content.frame(minWidth: 0, maxWidth: Self.desktopButtonWidth)

@@ -653,6 +653,12 @@ final class ThemeManager {
         resolvedForegroundHex.flatMap { Color(hex: $0) }
     }
 
+    /// Foreground color for toolbar controls and menu icons so they always follow
+    /// the resolved global text color instead of falling back to glass defaults.
+    var toolbarForegroundColor: Color {
+        primaryForegroundColor ?? .primary
+    }
+
     var secondaryForegroundColor: Color? {
         primaryForegroundColor?.opacity(0.68)
     }

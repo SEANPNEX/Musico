@@ -71,7 +71,7 @@ struct SkeletonTrackListPlaceholder: View {
                 subtitleWidth: Self.subtitleWidths[index % Self.subtitleWidths.count]
             )
             .listRowSeparator(.hidden)
-            .listRowBackground(Color.clear)
+            .listRowBackground(TrackRowSurface.transparentRowBackground)
         }
     }
 }

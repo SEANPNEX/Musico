@@ -462,11 +462,11 @@ struct AlbumDetailView: View {
             List {
                 heroHeader(album: album, tracks: tracks, totalDuration: totalDuration, queueName: queueName)
                     .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
+                    .listRowBackground(TrackRowSurface.transparentRowBackground)
 
                 if !usesWideHero {
                     PlayShuffleButtons(ids: album.trackIDs, queueName: queueName)
-                        .listRowBackground(Color.clear)
+                        .listRowBackground(TrackRowSurface.transparentRowBackground)
                 }
 
                 TrackRows(
@@ -534,7 +534,7 @@ struct AlbumDetailView: View {
                             isSelecting = true
                         }
                     }
-                    Menu(L10n.tr("More"), systemImage: "ellipsis.circle") {
+                    Menu {
                         if !selectableIDs.isEmpty {
                             Button(L10n.tr("Edit All Songs' Tags…"), systemImage: "tag") {
                                 batchEditTarget = BatchTagEditTarget(trackIDs: selectableIDs)
@@ -542,7 +542,11 @@ struct AlbumDetailView: View {
                             Divider()
                         }
                         TrackMenuItems(ids: album.trackIDs)
+                    } label: {
+                        ToolbarMenuIcon(title: L10n.tr("More"), systemImage: "ellipsis.circle")
                     }
+                    .tint(themeManager.toolbarForegroundColor)
+                    .help(L10n.tr("More"))
                 }
             }
         }
@@ -658,7 +662,7 @@ struct ArtistsView: View {
                     systemImage: "music.mic",
                     description: Text(L10n.tr("Artists appear once your library has songs."))
                 )
-                .listRowBackground(Color.clear)
+                .listRowBackground(TrackRowSurface.transparentRowBackground)
             }
             ForEach(library.artists, id: \.self) { artist in
                 let artistAlbums = library.albums(byArtist: artist)
@@ -680,7 +684,7 @@ struct ArtistsView: View {
                     }
                     .padding(.vertical, 2)
                 }
-                .listRowBackground(Color.clear)
+                .listRowBackground(TrackRowSurface.transparentRowBackground)
                 .contextMenu { TrackMenuItems(ids: artistTracks.map(\.id)) }
             }
         }
@@ -766,18 +770,18 @@ struct ArtistDetailView: View {
                     queueName: queueName
                 )
                 .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
+                .listRowBackground(TrackRowSurface.transparentRowBackground)
 
                 if !usesWideHero {
                     PlayShuffleButtons(ids: trackIDs, queueName: queueName)
-                        .listRowBackground(Color.clear)
+                        .listRowBackground(TrackRowSurface.transparentRowBackground)
                 }
 
                 if !albums.isEmpty {
                     Section(L10n.tr("Albums")) {
                         AlbumGrid(albums: albums, availableWidth: availableWidth)
                             .listRowSeparator(.hidden)
-                            .listRowBackground(Color.clear)
+                            .listRowBackground(TrackRowSurface.transparentRowBackground)
                     }
                 }
 
@@ -809,7 +813,13 @@ struct ArtistDetailView: View {
         .navigationTitle(L10n.displayArtist(artist))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            Menu(L10n.tr("More"), systemImage: "ellipsis.circle") { TrackMenuItems(ids: trackIDs) }
+            Menu {
+                TrackMenuItems(ids: trackIDs)
+            } label: {
+                ToolbarMenuIcon(title: L10n.tr("More"), systemImage: "ellipsis.circle")
+            }
+            .tint(themeManager.toolbarForegroundColor)
+            .help(L10n.tr("More"))
         }
     }
 

@@ -382,11 +382,15 @@ struct SongsView: View {
                             selectedTrackIDs.removeAll()
                             isSelecting = true
                         }
-                        Menu(L10n.tr("Sort"), systemImage: "arrow.up.arrow.down") {
+                        Menu {
                             Picker(L10n.tr("Sort By"), selection: $sort) {
                                 ForEach(SongSort.allCases) { Text($0.localizedTitle).tag($0) }
                             }
+                        } label: {
+                            ToolbarMenuIcon(title: L10n.tr("Sort"), systemImage: "arrow.up.arrow.down")
                         }
+                        .tint(themeManager.toolbarForegroundColor)
+                        .help(L10n.tr("Sort"))
                     }
                 }
             }
@@ -1433,6 +1437,8 @@ struct SongsView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(themeManager.accentColor)
+                .foregroundStyle(themeManager.prominentAccentForegroundColor)
                 .controlSize(.small)
                 .fixedSize(horizontal: true, vertical: false)
                 .layoutPriority(1)
@@ -1518,7 +1524,7 @@ struct SongsView: View {
                 .layoutPriority(1)
             }
             .listRowSeparator(.hidden)
-            .listRowBackground(Color.clear)
+            .listRowBackground(TrackRowSurface.transparentRowBackground)
             .listRowInsets(Self.rowInsets)
         }
         if library.tracks.isEmpty {
@@ -1527,10 +1533,10 @@ struct SongsView: View {
                 systemImage: "music.note",
                 description: Text(L10n.tr("Add a folder in the Folders tab to build your library."))
             )
-            .listRowBackground(Color.clear)
+            .listRowBackground(TrackRowSurface.transparentRowBackground)
         } else if songs.isEmpty {
             ContentUnavailableView.search(text: trimmedQuery)
-                .listRowBackground(Color.clear)
+                .listRowBackground(TrackRowSurface.transparentRowBackground)
         } else {
             if !isSearchingLocal {
                 PlayShuffleButtons(ids: songs.map(\.id), queueName: "Songs")
@@ -1563,7 +1569,7 @@ struct SongsView: View {
         } else if let error = cloudSearch.error, cloudSearch.results.isEmpty {
             cloudErrorView(error: error, ext: ext, cloudSearch: cloudSearch)
                 .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
+                .listRowBackground(TrackRowSurface.transparentRowBackground)
         } else if !cloudSearch.hasSubmitted && cloudSearch.results.isEmpty {
             ContentUnavailableView(
                 L10n.tr("Search %@", ext.name),
@@ -1571,7 +1577,7 @@ struct SongsView: View {
                 description: Text(L10n.tr("Enter a query and press Search to search %@.", ext.name))
             )
             .listRowSeparator(.hidden)
-            .listRowBackground(Color.clear)
+            .listRowBackground(TrackRowSurface.transparentRowBackground)
         } else if cloudSearch.results.isEmpty {
             ContentUnavailableView(
                 L10n.tr("No Results Found"),
@@ -1579,7 +1585,7 @@ struct SongsView: View {
                 description: Text(L10n.tr("Try another keyword or switch search filter."))
             )
             .listRowSeparator(.hidden)
-            .listRowBackground(Color.clear)
+            .listRowBackground(TrackRowSurface.transparentRowBackground)
         } else {
             let loadedTrackResults = cloudSearch.trackResults
             ForEach(cloudSearch.results) { item in
@@ -1605,7 +1611,7 @@ struct SongsView: View {
                 }
                 .padding(.vertical, 12)
                 .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
+                .listRowBackground(TrackRowSurface.transparentRowBackground)
             } else if let loadMoreErr = cloudSearch.loadMoreError {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -1628,7 +1634,7 @@ struct SongsView: View {
                 }
                 .padding(.vertical, 8)
                 .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
+                .listRowBackground(TrackRowSurface.transparentRowBackground)
             } else if cloudSearch.nextCursor != nil {
                 HStack {
                     Spacer()
@@ -1640,7 +1646,7 @@ struct SongsView: View {
                 }
                 .padding(.vertical, 10)
                 .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
+                .listRowBackground(TrackRowSurface.transparentRowBackground)
             }
         }
     }
@@ -1705,6 +1711,8 @@ struct SongsView: View {
                 .fixedSize(horizontal: true, vertical: false)
         }
         .buttonStyle(.borderedProminent)
+        .tint(themeManager.accentColor)
+        .foregroundStyle(themeManager.prominentAccentForegroundColor)
     }
 
     @ViewBuilder

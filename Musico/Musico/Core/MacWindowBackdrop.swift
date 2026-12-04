@@ -58,7 +58,7 @@ struct MacWindowTransparencyApplier: UIViewRepresentable {
             guard let window else { return }
             let clearContainers = isTranslucent || hasCustomSidebarColor
             window.isOpaque = !isTranslucent
-            window.backgroundColor = isTranslucent ? .clear : nil
+            window.backgroundColor = clearContainers ? Self.scrollHitTestableClearColor : nil
             if let rootVC = window.rootViewController {
                 Self.applyContainerTransparency(to: rootVC, clear: clearContainers)
             }
@@ -68,10 +68,15 @@ struct MacWindowTransparencyApplier: UIViewRepresentable {
             Self.ensureDockReopenHandlerInstalled()
         }
 
+        /// Imperceptible non-zero alpha (0.001 * 255 < 0.5, visually identical to `.clear`)
+        /// that preserves Mac Catalyst scroll-wheel hit-testing on transparent view controllers
+        /// and `UICollectionView` lists whose rows also use transparent backgrounds.
+        static let scrollHitTestableClearColor = UIColor(white: 0.5, alpha: 0.001)
+
         private static func applyContainerTransparency(to vc: UIViewController, clear: Bool) {
             if clear {
                 vc.view.isOpaque = false
-                vc.view.backgroundColor = .clear
+                vc.view.backgroundColor = scrollHitTestableClearColor
                 clearStructuralContainerViews(in: vc.view, depth: 0)
             } else {
                 vc.view.isOpaque = true
@@ -82,15 +87,17 @@ struct MacWindowTransparencyApplier: UIViewRepresentable {
         }
 
         private static func clearStructuralContainerViews(in view: UIView, depth: Int) {
-            guard depth < 10 else { return }
-            let typeName = String(describing: type(of: view))
-            if view is UIControl || view is UILabel || view is UIImageView || view is UISlider || view is UISwitch {
+            guard depth < 16 else { return }
+            if view is UIControl || view is UILabel || view is UIImageView || view is UISlider || view is UISwitch
+                || view is UICollectionViewCell || view is UITableViewCell {
                 return
             }
+            let typeName = String(describing: type(of: view))
 
             if view is UICollectionView || view is UITableView {
                 view.isOpaque = false
-                view.backgroundColor = .clear
+                view.backgroundColor = scrollHitTestableClearColor
+                return
             } else if typeName.contains("SplitView")
                         || typeName.contains("Navigation")
                         || typeName.contains("TransitionView")
@@ -100,7 +107,7 @@ struct MacWindowTransparencyApplier: UIViewRepresentable {
                         || typeName.contains("Backdrop") {
                 view.isOpaque = false
                 if view.backgroundColor != nil {
-                    view.backgroundColor = .clear
+                    view.backgroundColor = scrollHitTestableClearColor
                 }
             }
 

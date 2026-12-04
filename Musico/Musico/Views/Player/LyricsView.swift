@@ -232,7 +232,7 @@ struct LyricsView: View {
     }
 
     private var lyricsOptionsMenu: some View {
-        Menu(L10n.tr("Lyrics Options"), systemImage: "ellipsis.circle") {
+        Menu {
             if let source { Text(sourceText(source)) }
             Button(L10n.tr("Search Online…"), systemImage: "magnifyingglass") { showCloudSearch = true }
             Button(L10n.tr("Import from File…"), systemImage: "square.and.arrow.down") { showImporter = true }
@@ -274,7 +274,11 @@ struct LyricsView: View {
                     revision += 1
                 }
             }
+        } label: {
+            ToolbarMenuIcon(title: L10n.tr("Lyrics Options"), systemImage: "ellipsis.circle")
         }
+        .tint(themeManager.toolbarForegroundColor)
+        .help(L10n.tr("Lyrics Options"))
     }
 
     private func sourceText(_ source: LyricsSource) -> String {

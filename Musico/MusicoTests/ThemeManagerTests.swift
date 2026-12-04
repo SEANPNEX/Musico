@@ -425,4 +425,36 @@ final class ThemeManagerTests: XCTestCase {
         let saturated = cache.processedImage(from: source, cacheKey: "unit-hero", blurRadius: 28, saturation: 1.25, maxDimension: 120)
         XCTAssertLessThanOrEqual(max(saturated.size.width, saturated.size.height), 120)
     }
+
+    func testToolbarForegroundColorTracksGlobalTextColor() {
+        let dir = makeTempDir()
+        let manager = ThemeManager(directory: dir)
+
+        // Default theme falls back cleanly to system .primary when no custom/adaptive foreground is active.
+        XCTAssertNil(manager.primaryForegroundColor)
+        XCTAssertEqual(manager.toolbarForegroundColor, Color.primary)
+
+        // Light custom background resolves to dark foreground #141416.
+        manager.setBackgroundPreset(.paper)
+        XCTAssertEqual(manager.resolvedForegroundHex, AppearanceSettings.darkForegroundHex)
+        XCTAssertEqual(
+            UIColor(manager.toolbarForegroundColor).hexString,
+            AppearanceSettings.darkForegroundHex
+        )
+
+        // Dark custom background resolves to light foreground #F5F5F7.
+        manager.setBackgroundPreset(.midnight)
+        XCTAssertEqual(manager.resolvedForegroundHex, AppearanceSettings.lightForegroundHex)
+        XCTAssertEqual(
+            UIColor(manager.toolbarForegroundColor).hexString,
+            AppearanceSettings.lightForegroundHex
+        )
+
+        // Explicit custom global text color overrides adaptive foreground on toolbar menus too.
+        manager.setCustomForegroundHex("#224466")
+        XCTAssertEqual(
+            UIColor(manager.toolbarForegroundColor).hexString,
+            "#224466"
+        )
+    }
 }

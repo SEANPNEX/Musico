@@ -125,14 +125,14 @@ private struct CloudCollectionPreviewContent: View {
                 } else {
                     List {
                         headerSection
-                            .listRowBackground(Color.clear)
+                            .listRowBackground(TrackRowSurface.transparentRowBackground)
                         if previewTracks.isEmpty {
                             ContentUnavailableView(
                                 L10n.tr("No playable tracks found in this collection."),
                                 systemImage: "music.note"
                             )
                             .listRowSeparator(.hidden)
-                            .listRowBackground(Color.clear)
+                            .listRowBackground(TrackRowSurface.transparentRowBackground)
                         } else {
                             ForEach(Array(previewTracks.enumerated()), id: \.element.id) { index, track in
                                 previewTrackRow(track: track, index: index)
@@ -256,6 +256,8 @@ private struct CloudCollectionPreviewContent: View {
             .fixedSize(horizontal: !stretch, vertical: false)
         }
         .buttonStyle(.borderedProminent)
+        .tint(themeManager.accentColor)
+        .foregroundStyle(themeManager.prominentAccentForegroundColor)
         .disabled(!canAddFolder)
     }
 

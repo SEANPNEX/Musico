@@ -59,11 +59,11 @@ struct StatsView: View {
         List {
             totals
                 .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
+                .listRowBackground(TrackRowSurface.transparentRowBackground)
             if history.totalPlays > 0 {
                 insightsCard
                     .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
+                    .listRowBackground(TrackRowSurface.transparentRowBackground)
             }
             if section == .counts {
                 // In the list rather than the bar, so the switcher above keeps the full width.
@@ -76,12 +76,12 @@ struct StatsView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
+                .listRowBackground(TrackRowSurface.transparentRowBackground)
             }
             if tracks.isEmpty {
                 ContentUnavailableView(section.emptyTitle, systemImage: "chart.bar", description: Text(section.emptyText))
                     .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
+                    .listRowBackground(TrackRowSurface.transparentRowBackground)
             } else {
                 PlayShuffleButtons(ids: tracks.map(\.id), queueName: "Stats")
                 TrackRows(tracks: tracks, queueName: "Stats", subtitle: caption)

@@ -770,7 +770,7 @@ struct FolderDetailView: View {
                     }
                 }
                 .padding(.vertical, 4)
-                .listRowBackground(Color.clear)
+                .listRowBackground(TrackRowSurface.transparentRowBackground)
             }
             if let syncProgress {
                 HStack(spacing: 10) {
@@ -785,7 +785,7 @@ struct FolderDetailView: View {
                     .foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 2)
-                .listRowBackground(Color.clear)
+                .listRowBackground(TrackRowSurface.transparentRowBackground)
                 if everything.isEmpty && contents.folders.isEmpty {
                     SkeletonTrackListPlaceholder(count: 6)
                 }
@@ -798,7 +798,7 @@ struct FolderDetailView: View {
                                       ? "Pull to refresh to sync tracks from this cloud source."
                                       : "Songs you add to this folder appear after a rescan."))
                 )
-                .listRowBackground(Color.clear)
+                .listRowBackground(TrackRowSurface.transparentRowBackground)
             } else if !everything.isEmpty {
                 PlayShuffleButtons(ids: everything.map(\.id), queueName: queueName)
             }
@@ -844,7 +844,7 @@ struct FolderDetailView: View {
                         .accessibilityLabel(L10n.tr("Remove Folder"))
                     }
                 }
-                .listRowBackground(Color.clear)
+                .listRowBackground(TrackRowSurface.transparentRowBackground)
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                     Button(L10n.tr("Remove"), systemImage: "trash") {
                         confirmRemoveFolder(rootID: child.root, path: child.path, name: name, root: root)
@@ -993,7 +993,7 @@ struct FolderDetailView: View {
                     }
                     if sizeClass == .compact {
                         if hasCompactSecondaryActions || !editableDirectIDs.isEmpty {
-                            Menu(L10n.tr("More"), systemImage: "ellipsis.circle") {
+                            Menu {
                                 if !editableDirectIDs.isEmpty {
                                     Button(L10n.tr("Select"), systemImage: "checkmark.circle") {
                                         selectedTrackIDs.removeAll()
@@ -1038,15 +1038,23 @@ struct FolderDetailView: View {
                                         )
                                     }
                                 }
+                            } label: {
+                                ToolbarMenuIcon(title: L10n.tr("More"), systemImage: "ellipsis.circle")
                             }
+                            .tint(themeManager.toolbarForegroundColor)
+                            .help(L10n.tr("More"))
                         }
                     } else {
                         if !editableAllIDs.isEmpty {
-                            Menu(L10n.tr("More"), systemImage: "ellipsis.circle") {
+                            Menu {
                                 Button(L10n.tr("Edit All Songs' Tags…"), systemImage: "tag") {
                                     batchEditTarget = BatchTagEditTarget(trackIDs: editableAllIDs)
                                 }
+                            } label: {
+                                ToolbarMenuIcon(title: L10n.tr("More"), systemImage: "ellipsis.circle")
                             }
+                            .tint(themeManager.toolbarForegroundColor)
+                            .help(L10n.tr("More"))
                         }
                         if ref.path.isEmpty, let root, root.kind.isCloud {
                             Button(L10n.tr("Edit Cloud Source…"), systemImage: "link") {
@@ -1195,6 +1203,8 @@ struct FolderDetailView: View {
                 .fixedSize(horizontal: true, vertical: false)
         }
         .buttonStyle(.borderedProminent)
+        .tint(themeManager.accentColor)
+        .foregroundStyle(themeManager.prominentAccentForegroundColor)
         .controlSize(.small)
     }
 
