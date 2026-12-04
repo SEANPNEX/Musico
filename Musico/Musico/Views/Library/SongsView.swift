@@ -266,6 +266,7 @@ struct SongsView: View {
                 }
             }
             .listStyle(.plain)
+            .preventSplitViewLeadingSwipeGap()
             .hiddenScrollBackgroundIfThemed(themeManager)
             #if !targetEnvironment(macCatalyst)
             .scrollDismissesKeyboard(.interactively)

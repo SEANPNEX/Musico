@@ -80,6 +80,7 @@ private struct QueuesContentView: View {
     @Environment(\.languageManager) private var languageManager
     @Environment(\.themeManager) private var themeManager
     @Environment(\.toastManager) private var toastManager
+    @Environment(\.isInSplitViewDetail) private var isInSplitViewDetail
     @State private var renaming: PlayQueue?
     @State private var clearingQueue: PlayQueue?
     @State private var showQueueSwitcher = false
@@ -355,6 +356,8 @@ private struct QueuesContentView: View {
 
     // MARK: - Independently Scrolling Track List
 
+    private static let splitViewTrackRowInsets = EdgeInsets(top: 15, leading: 20, bottom: 15, trailing: 20)
+
     @ViewBuilder
     private func queueTrackList(viewed: PlayQueue) -> some View {
         let isViewingPlayingQueue = viewed.id == queues.playingQueueID
@@ -401,6 +404,7 @@ private struct QueuesContentView: View {
                             }
                         }
                     }
+                    .listRowInsets(isInSplitViewDetail && !embeddedInInspector ? Self.splitViewTrackRowInsets : nil)
                     .contextMenu {
                         let isEphemeral = library.track(id)?.isEphemeral == true || id.hasPrefix(Track.ephemeralIDPrefix)
                         TrackMenuItems(ids: [id], favouriteID: isEphemeral ? nil : id)
@@ -444,6 +448,7 @@ private struct QueuesContentView: View {
                 }
             }
             .listStyle(.plain)
+            .preventSplitViewLeadingSwipeGap()
             .scrollContentBackground(usesTransparentSurface ? .hidden : .automatic)
             .background(containerBackground)
         }

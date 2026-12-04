@@ -187,6 +187,24 @@ enum TrackRowSurface {
     }
 }
 
+/// Prevents SwiftUI plain `List` inside `NavigationSplitView(.balanced)` from
+/// bleeding into the leading sidebar safe area, which triggers a UIKit
+/// `UISwipeActionDynamicPullView` bug where `safeAreaInsets.left` is counted
+/// both in `cell.contentView` and in `openThreshold`.
+struct SplitViewLeadingSwipeFixModifier: ViewModifier {
+    @Environment(\.isInSplitViewDetail) private var isInSplitViewDetail
+
+    func body(content: Content) -> some View {
+        content.padding(.leading, isInSplitViewDetail ? 0.5 : 0)
+    }
+}
+
+extension View {
+    func preventSplitViewLeadingSwipeGap() -> some View {
+        modifier(SplitViewLeadingSwipeFixModifier())
+    }
+}
+
 struct TrackRowPressButtonStyle: ButtonStyle {
     let reduceMotion: Bool
     let onPressedChange: (Bool) -> Void

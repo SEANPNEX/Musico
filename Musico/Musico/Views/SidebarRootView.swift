@@ -201,6 +201,7 @@ struct SidebarRootView: View {
                 detail
                     .background { ThemeBackdropView(role: .mainContent) }
             }
+            .environment(\.isInSplitViewDetail, true)
         }
         .navigationSplitViewStyle(.balanced)
         .inspector(isPresented: Binding(get: { navigation.sidePanel != nil }, set: { show in
@@ -227,6 +228,7 @@ struct SidebarRootView: View {
             .environment(\.lyricsStore, lyricsStore)
             .environment(\.languageManager, languageManager)
             .environment(\.locale, languageManager.effectiveLocale)
+            .environment(\.isInSplitViewDetail, false)
             .applyTheme(themeManager)
             .modifier(SidebarPaneModifier(themeManager: themeManager))
         if let deletePrompt {

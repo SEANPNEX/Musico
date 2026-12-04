@@ -103,3 +103,15 @@ struct StableCardGridLayout: Equatable {
         )
     }
 }
+
+private struct IsInSplitViewDetailKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    /// True for views hosted inside `SidebarRootView`'s `NavigationSplitView` detail column.
+    var isInSplitViewDetail: Bool {
+        get { self[IsInSplitViewDetailKey.self] }
+        set { self[IsInSplitViewDetailKey.self] = newValue }
+    }
+}

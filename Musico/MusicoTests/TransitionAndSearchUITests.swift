@@ -4,6 +4,7 @@ import UIKit
 #if targetEnvironment(macCatalyst)
 import CoreGraphics
 import ObjectiveC.runtime
+import QuartzCore
 #endif
 @testable import Musico
 
@@ -1489,6 +1490,174 @@ final class TransitionAndSearchUITests: XCTestCase {
         if let up = makeMouse(nsEventClass, sel, 2, nsWinPt, 0, ProcessInfo.processInfo.systemUptime, winNum, nil, 102, 1, 0.0) as? NSObject {
             _ = nsWindow.perform(NSSelectorFromString("sendEvent:"), with: up)
         }
+    }
+
+    private func findFirstArtworkLayerWinX(in root: CALayer, windowLayer: CALayer) -> CGFloat? {
+        let size = root.bounds.size
+        if abs(size.width - 44) <= 2 && abs(size.height - 44) <= 2 {
+            return root.convert(root.bounds, to: windowLayer).minX
+        }
+        for sub in root.sublayers ?? [] {
+            if let x = findFirstArtworkLayerWinX(in: sub, windowLayer: windowLayer) {
+                return x
+            }
+        }
+        return nil
+    }
+
+    private func invokeCGFloatGetter(_ obj: AnyObject, selectorName: String) -> CGFloat? {
+        let sel = NSSelectorFromString(selectorName)
+        guard obj.responds(to: sel), let method = class_getInstanceMethod(type(of: obj), sel) else { return nil }
+        typealias GetterIMP = @convention(c) (AnyObject, Selector) -> CGFloat
+        return unsafeBitCast(method_getImplementation(method), to: GetterIMP.self)(obj, sel)
+    }
+
+    func testQueuesLeadingSwipeInSplitViewHasNoSidebarSafeAreaGap() async throws {
+        let stores = try await makeStores(withSampleTrack: true)
+        defer { stores.player.shutdown() }
+        let sampleID = try XCTUnwrap(stores.library.tracks.first?.id)
+        stores.player.play(Array(repeating: sampleID, count: 6), startAt: 0)
+        stores.player.pause()
+
+        let themeManager = ThemeManager(directory: makeTempDir())
+        themeManager.setBackgroundPreset(.paper)
+        themeManager.setSidebarBackgroundPreset(.blossom)
+
+        let nav = AppNavigation()
+        nav.sidebarSelection = .queues
+
+        let window = try hostInWindow(
+            RootView(showPlayer: false, layout: .sidebar)
+                .environment(stores.library)
+                .environment(stores.queues)
+                .environment(stores.player)
+                .environment(stores.history)
+                .environment(\.lyricsStore, LyricsStore(directory: makeTempDir()))
+                .environment(\.appNavigation, nav)
+                .environment(\.downloadManager, DownloadManager())
+                .environment(\.extensionStore, ExtensionStore.shared)
+                .environment(\.languageManager, LanguageManager.shared)
+                .environment(\.locale, LanguageManager.shared.effectiveLocale)
+                .environment(\.toastManager, ToastManager.shared)
+                .environment(\.updateManager, UpdateManager())
+                .applyTheme(themeManager),
+            size: CGSize(width: 1200, height: 760)
+        )
+        defer {
+            tearDownWindow(window)
+            window.windowScene = nil
+        }
+
+        let targetIndexPath = IndexPath(item: 1, section: 0)
+        var queueCollectionView: UICollectionView?
+        try await waitUntil("Queues split-view list should mount with swipe gesture and visible cells") {
+            window.layoutIfNeeded()
+            if let cv = self.collectViews(UICollectionView.self, in: window).first(where: { c in
+                (c.gestureRecognizers ?? []).contains { String(describing: type(of: $0)).contains("SwipeActionPan") }
+                    && c.bounds.width > 500
+                    && c.cellForItem(at: targetIndexPath) != nil
+            }) {
+                queueCollectionView = cv
+                return true
+            }
+            return false
+        }
+
+        let cv = try XCTUnwrap(queueCollectionView)
+        let cell = try XCTUnwrap(cv.cellForItem(at: targetIndexPath))
+
+        XCTAssertEqual(
+            cv.safeAreaInsets.left,
+            0,
+            accuracy: 0.5,
+            "Queues list must not bleed into NavigationSplitView's leading sidebar safe area"
+        )
+        XCTAssertGreaterThanOrEqual(cell.frame.height, 70, "Queue row height should remain compact-pill tall (~74pt)")
+        XCTAssertLessThanOrEqual(cell.frame.height, 78, "Queue row height should remain compact-pill tall (~74pt)")
+
+        let beforeArtX = try XCTUnwrap(
+            findFirstArtworkLayerWinX(in: cell.contentView.layer, windowLayer: window.layer),
+            "Queue row should render a 44x44 artwork layer"
+        )
+        XCTAssertGreaterThanOrEqual(beforeArtX, 240, "Queue row leading margin must stay at ~20pt past the 224pt sidebar")
+        XCTAssertLessThanOrEqual(beforeArtX, 248, "Queue row leading margin must stay at ~20pt past the 224pt sidebar")
+
+        let swipeGR = try XCTUnwrap((cv.gestureRecognizers ?? []).first {
+            String(describing: type(of: $0)).contains("SwipeActionPan")
+        })
+        let handler = try XCTUnwrap(swipeGR.delegate as? NSObject)
+        let controller = try XCTUnwrap(
+            handler.perform(NSSelectorFromString("swipeController"))?.takeUnretainedValue() as? NSObject
+        )
+
+        let dirSel = NSSelectorFromString("_swipeDirectionForLeadingEdge:")
+        let cfgSel = NSSelectorFromString("_swipeActionsConfigurationForSwipeDirection:indexPath:")
+        let swipeSel = NSSelectorFromString("swipeItemAtIndexPath:configuration:direction:animated:completion:")
+        let resetSel = NSSelectorFromString("resetSwipedItemAnimated:completion:")
+
+        typealias DirIMP = @convention(c) (AnyObject, Selector, ObjCBool) -> UInt
+        typealias CfgIMP = @convention(c) (AnyObject, Selector, UInt, NSIndexPath) -> AnyObject?
+        typealias SwipeIMP = @convention(c) (AnyObject, Selector, NSIndexPath, AnyObject?, UInt, ObjCBool, AnyObject?) -> Void
+        typealias ResetIMP = @convention(c) (AnyObject, Selector, ObjCBool, AnyObject?) -> Void
+
+        let dirFn = unsafeBitCast(method_getImplementation(try XCTUnwrap(class_getInstanceMethod(type(of: controller), dirSel))), to: DirIMP.self)
+        let cfgFn = unsafeBitCast(method_getImplementation(try XCTUnwrap(class_getInstanceMethod(type(of: controller), cfgSel))), to: CfgIMP.self)
+        let swipeFn = unsafeBitCast(method_getImplementation(try XCTUnwrap(class_getInstanceMethod(type(of: controller), swipeSel))), to: SwipeIMP.self)
+        let resetFn = unsafeBitCast(method_getImplementation(try XCTUnwrap(class_getInstanceMethod(type(of: controller), resetSel))), to: ResetIMP.self)
+
+        // Leading swipe ("Play Next")
+        let leadingDir = dirFn(controller, dirSel, ObjCBool(true))
+        let leadingCfg = cfgFn(controller, cfgSel, leadingDir, targetIndexPath as NSIndexPath)
+        swipeFn(controller, swipeSel, targetIndexPath as NSIndexPath, leadingCfg, leadingDir, ObjCBool(false), nil)
+        try await Task.sleep(for: .milliseconds(100))
+        window.layoutIfNeeded()
+
+        let swipeViews = collectViews(UIView.self, in: window).filter {
+            String(describing: type(of: $0)).localizedCaseInsensitiveContains("swipe")
+        }
+        let openThreshold: CGFloat = try XCTUnwrap(
+            swipeViews.compactMap { invokeCGFloatGetter($0, selectorName: "openThreshold") }.first,
+            "Leading swipe must create a pull view with an openThreshold"
+        )
+        let buttonView: UIView = try XCTUnwrap(
+            swipeViews.first { String(describing: type(of: $0)).contains("DynamicButtonView") },
+            "Leading swipe must create a dynamic action button view"
+        )
+        let buttonWinFrame = buttonView.convert(buttonView.bounds, to: window)
+        let openContentWin = cell.contentView.convert(cell.contentView.bounds, to: window)
+        let openArtX = try XCTUnwrap(findFirstArtworkLayerWinX(in: cell.contentView.layer, windowLayer: window.layer))
+
+        XCTAssertLessThanOrEqual(openThreshold, 100, "Leading openThreshold must not include the 224pt sidebar width")
+        XCTAssertGreaterThanOrEqual(buttonWinFrame.minX, 228, "Action button should sit cleanly to the right of the 224pt sidebar")
+        XCTAssertLessThanOrEqual(buttonWinFrame.maxX, 310, "Action button should stay compact near the sidebar edge")
+        XCTAssertLessThanOrEqual(
+            openContentWin.minX - buttonWinFrame.maxX,
+            20,
+            "Empty gap between leading swipe button and row content must stay compact (~10pt, not ~234pt)"
+        )
+        XCTAssertLessThanOrEqual(
+            openArtX - beforeArtX,
+            100,
+            "Swiped row artwork shift must match openThreshold (~80pt, not ~304pt)"
+        )
+
+        resetFn(controller, resetSel, ObjCBool(false), nil)
+        try await Task.sleep(for: .milliseconds(50))
+        window.layoutIfNeeded()
+
+        // Trailing swipe ("Remove") must continue working normally.
+        let trailingDir = dirFn(controller, dirSel, ObjCBool(false))
+        let trailingCfg = cfgFn(controller, cfgSel, trailingDir, targetIndexPath as NSIndexPath)
+        swipeFn(controller, swipeSel, targetIndexPath as NSIndexPath, trailingCfg, trailingDir, ObjCBool(false), nil)
+        try await Task.sleep(for: .milliseconds(100))
+        window.layoutIfNeeded()
+
+        let trailingArtX = try XCTUnwrap(findFirstArtworkLayerWinX(in: cell.contentView.layer, windowLayer: window.layer))
+        let trailingShift = trailingArtX - beforeArtX
+        XCTAssertLessThanOrEqual(trailingShift, -60, "Trailing swipe should still shift row left by ~80pt")
+        XCTAssertGreaterThanOrEqual(trailingShift, -100, "Trailing swipe should not over-shift row left")
+
+        resetFn(controller, resetSel, ObjCBool(false), nil)
     }
     #endif
 
