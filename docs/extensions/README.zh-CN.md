@@ -4,9 +4,9 @@
 
 只需编写一份 CommonJS JavaScript 扩展，即可在 **iOS / iPadOS / macOS**（`JavaScriptCore`）、**Android**（`QuickJS`）和 **Windows**（`Jint`）三大平台上零 WebView 原生运行 `(ﾉ◕ヮ◕)ﾉ*:･ﾟ✧`！同一套扩展接口同时驱动三种能力：
 
-1. **自定义云端音源**（`"playlist"`、`"tree"`、`"stream"`）：与内置 YouTube、Bilibili、Google Drive 共用一套 `CloudSourceProvider` 管线，自动获得 **存到本地（Save to Local Folder）**、**从云端更新（Update from Cloud）**、播放列表、离线音频缓存和自定义来源标签。
+1. **自定义云端音源**（`"playlist"`、`"tree"`、`"stream"`）：与内置 **Google Drive** 共用一套 `CloudSourceProvider` 管线，自动获得 **存到本地（Save to Local Folder）**、**从云端更新（Update from Cloud）**、播放列表、离线音频缓存和自定义来源标签。
 2. **扩展专属云端搜索**（`"search"`）：在 **歌曲（Songs）** 页面提供按需开启的 **搜索源切换器**（未启用任何 `"search"` 扩展时完全隐藏），支持临时队列试听（不混入曲库与听歌统计）、单曲 **存到本地**，以及歌单/专辑轻量预览 + 一键 **添加为云端文件夹**。
-3. **自定义云端歌词源**（`"lyrics"`）：直接接入 **在线搜索歌词（Search Online…）** 选择器，与内置的 **LRCLIB**、**网易云音乐** 并列展示！
+3. **自定义云端歌词源**（`"lyrics"`）：直接接入 **在线搜索歌词（Search Online…）** 选择器，与内置的 **LRCLIB** 并列展示！
 
 ---
 
@@ -304,7 +304,7 @@ module.exports = {
 
 ## 4. 云端歌词扩展示例（`"lyrics"` + `searchLyrics`）
 
-想把自己的歌词接口接到 **歌词 → 在线搜索歌词…** 里，和内置的 **LRCLIB**、**网易云音乐** 并肩工作吗？只需声明 `capabilities: ['lyrics']` 并导出 `searchLyrics(ctx, req)`，同样无需填写 `urlPatterns` 或 `canHandle`：
+想把自己的歌词接口接到 **歌词 → 在线搜索歌词…** 里，和内置的 **LRCLIB** 并肩工作吗？只需声明 `capabilities: ['lyrics']` 并导出 `searchLyrics(ctx, req)`，同样无需填写 `urlPatterns` 或 `canHandle`：
 
 ```js
 'use strict';

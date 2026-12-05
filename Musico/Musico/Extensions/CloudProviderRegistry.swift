@@ -1,9 +1,6 @@
 import Foundation
 
 enum BuiltInProviderID {
-    // Legacy IDs kept ONLY for resolving persisted roots/tracks/manifests via compatible JS extensions.
-    static let youtube = "builtin.youtube"
-    static let bilibili = "builtin.bilibili"
     static let googleDrive = "builtin.gdrive"
 }
 
@@ -291,32 +288,12 @@ final class CloudProviderRegistry: @unchecked Sendable {
         self.builtIns = builtIns
     }
 
-    static func isLegacyYouTubeID(_ id: String?) -> Bool {
-        guard let trimmed = id?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+    /// True for legacy persisted `"builtin.*"` provider IDs other than built-in Google Drive.
+    static func isLegacyRemovedBuiltInID(_ id: String?) -> Bool {
+        guard let trimmed = id?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !trimmed.isEmpty else {
             return false
         }
-        return trimmed == BuiltInProviderID.youtube || trimmed == "youtube"
-    }
-
-    static func isLegacyBilibiliID(_ id: String?) -> Bool {
-        guard let trimmed = id?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return false
-        }
-        return trimmed == BuiltInProviderID.bilibili || trimmed == "bilibili"
-    }
-
-    static func isLegacyProviderID(_ id: String?) -> Bool {
-        isLegacyYouTubeID(id) || isLegacyBilibiliID(id)
-    }
-
-    static func legacyFallbackExtensionID(forKind kind: LibraryRoot.Kind?, providerID: String?) -> String? {
-        if kind == .cloudYouTube || isLegacyYouTubeID(providerID) {
-            return "ext.youtube-search"
-        }
-        if kind == .cloudBilibili || isLegacyBilibiliID(providerID) {
-            return "ext.bilibili-search"
-        }
-        return nil
+        return trimmed.hasPrefix("builtin.") && trimmed != BuiltInProviderID.googleDrive
     }
 
     func allProviders() -> [any CloudSourceProvider] {
@@ -342,47 +319,36 @@ final class CloudProviderRegistry: @unchecked Sendable {
 
     func provider(forRoot root: LibraryRoot) -> (any CloudSourceProvider)? {
         let pid = root.effectiveProviderID
-        if root.kind.isLegacyExtensionBacked || Self.isLegacyProviderID(pid) {
-            return resolveLegacyExtensionProvider(
-                kind: root.effectiveCloudKind,
-                providerID: pid,
-                sourceURL: root.sourceURL,
-                trackID: nil
-            )
+        if let pid, !pid.isEmpty, !Self.isLegacyRemovedBuiltInID(pid) {
+            return provider(forID: pid)
         }
-        return provider(forID: pid)
+        if root.effectiveCloudKind == .cloudExtension || Self.isLegacyRemovedBuiltInID(pid) {
+            return resolveExtensionBySourceURL(sourceURL: root.sourceURL, trackID: nil)
+        }
+        return nil
     }
 
     func provider(forTrack track: Track, root: LibraryRoot? = nil) -> (any CloudSourceProvider)? {
         if let cs = track.cloudSource?.trimmingCharacters(in: .whitespacesAndNewlines), !cs.isEmpty {
-            switch cs {
-            case "youtube":
-                return resolveLegacyExtensionProvider(
-                    kind: .cloudYouTube,
-                    providerID: BuiltInProviderID.youtube,
-                    sourceURL: root?.sourceURL,
-                    trackID: track.remoteTrackID ?? track.relativePath
-                )
-            case "bilibili":
-                return resolveLegacyExtensionProvider(
-                    kind: .cloudBilibili,
-                    providerID: BuiltInProviderID.bilibili,
-                    sourceURL: root?.sourceURL,
-                    trackID: track.remoteTrackID ?? track.relativePath
-                )
-            case "gdrive", "googledrive":
+            let lower = cs.lowercased()
+            if lower == "gdrive" || lower == "googledrive" {
                 return provider(forID: BuiltInProviderID.googleDrive)
-            default:
-                if cs.hasPrefix("ext.") {
-                    return provider(forID: cs)
-                }
+            }
+            if cs.hasPrefix("ext.") {
+                return provider(forID: cs)
             }
         }
         if let extID = track.ephemeralExtensionID {
             return provider(forID: "ext.\(extID)")
         }
-        if let root {
-            return provider(forRoot: root)
+        if let root, let resolved = provider(forRoot: root) {
+            return resolved
+        }
+        if let cs = track.cloudSource?.trimmingCharacters(in: .whitespacesAndNewlines), !cs.isEmpty {
+            return resolveExtensionBySourceURL(
+                sourceURL: root?.sourceURL,
+                trackID: track.remoteTrackID ?? track.relativePath
+            )
         }
         return nil
     }
@@ -393,23 +359,17 @@ final class CloudProviderRegistry: @unchecked Sendable {
         sourceURL: String? = nil
     ) -> (any CloudSourceProvider)? {
         if let providerID, !providerID.isEmpty {
-            if Self.isLegacyProviderID(providerID) {
-                return resolveLegacyExtensionProvider(
-                    kind: kind,
-                    providerID: providerID,
-                    sourceURL: sourceURL,
-                    trackID: nil
-                )
+            if !Self.isLegacyRemovedBuiltInID(providerID),
+               let direct = provider(forID: providerID) {
+                return direct
             }
-            return provider(forID: providerID)
+            if Self.isLegacyRemovedBuiltInID(providerID) {
+                return resolveExtensionBySourceURL(sourceURL: sourceURL, trackID: nil)
+            }
+            return nil
         }
-        if let kind, kind.isLegacyExtensionBacked {
-            return resolveLegacyExtensionProvider(
-                kind: kind,
-                providerID: nil,
-                sourceURL: sourceURL,
-                trackID: nil
-            )
+        if kind == .cloudExtension {
+            return resolveExtensionBySourceURL(sourceURL: sourceURL, trackID: nil)
         }
         if let builtInID = kind?.builtInProviderID {
             return provider(forID: builtInID)
@@ -417,9 +377,7 @@ final class CloudProviderRegistry: @unchecked Sendable {
         return nil
     }
 
-    private func resolveLegacyExtensionProvider(
-        kind: LibraryRoot.Kind?,
-        providerID: String?,
+    private func resolveExtensionBySourceURL(
         sourceURL: String?,
         trackID: String?
     ) -> (any CloudSourceProvider)? {
@@ -432,34 +390,10 @@ final class CloudProviderRegistry: @unchecked Sendable {
                 return matched
             }
         }
-
-        let isYouTube = kind == .cloudYouTube || Self.isLegacyYouTubeID(providerID)
-        let isBilibili = kind == .cloudBilibili || Self.isLegacyBilibiliID(providerID)
-
-        if isYouTube {
-            if let preferred = lock.withLock({ extensionsByID["ext.youtube-search"] }) {
-                return preferred
-            }
-            if let trackID = trackID?.trimmingCharacters(in: .whitespacesAndNewlines), !trackID.isEmpty,
-               let matched = exts.first(where: { $0.canHandle(rawText: trackID, extractedURL: trackID) != nil }) {
-                return matched
-            }
-            let probe = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-            return exts.first(where: { $0.canHandle(rawText: probe, extractedURL: probe) != nil })
+        if let trackID = trackID?.trimmingCharacters(in: .whitespacesAndNewlines), !trackID.isEmpty,
+           let matched = exts.first(where: { $0.canHandle(rawText: trackID, extractedURL: trackID) != nil }) {
+            return matched
         }
-
-        if isBilibili {
-            if let preferred = lock.withLock({ extensionsByID["ext.bilibili-search"] }) {
-                return preferred
-            }
-            if let trackID = trackID?.trimmingCharacters(in: .whitespacesAndNewlines), !trackID.isEmpty,
-               let matched = exts.first(where: { $0.canHandle(rawText: trackID, extractedURL: trackID) != nil }) {
-                return matched
-            }
-            let probe = "https://www.bilibili.com/video/BV1xx411c7mD"
-            return exts.first(where: { $0.canHandle(rawText: probe, extractedURL: probe) != nil })
-        }
-
         return nil
     }
 
@@ -506,14 +440,12 @@ final class CloudProviderRegistry: @unchecked Sendable {
 
     static func providerID(for track: Track, root: LibraryRoot?) -> String? {
         if let cs = track.cloudSource?.trimmingCharacters(in: .whitespacesAndNewlines), !cs.isEmpty {
-            switch cs {
-            case "youtube": return BuiltInProviderID.youtube
-            case "bilibili": return BuiltInProviderID.bilibili
-            case "gdrive", "googledrive": return BuiltInProviderID.googleDrive
-            default:
-                if cs.hasPrefix("ext.") {
-                    return cs
-                }
+            let lower = cs.lowercased()
+            if lower == "gdrive" || lower == "googledrive" {
+                return BuiltInProviderID.googleDrive
+            }
+            if cs.hasPrefix("ext.") {
+                return cs
             }
         }
         if let extID = track.ephemeralExtensionID {

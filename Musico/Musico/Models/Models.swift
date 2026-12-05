@@ -21,21 +21,28 @@ struct CloudTrackingInfo: Codable, Equatable, Hashable, Sendable {
 
 struct LibraryRoot: Codable, Hashable, Identifiable, Sendable {
     enum Kind: String, Codable, Sendable {
-        // Legacy `.cloudYouTube` and `.cloudBilibili` cases are retained ONLY for JSON deserialization
-        // compatibility with persisted `library.json` and `.musico-cloud.json` manifests.
-        case picked, appFolder, cloudYouTube, cloudBilibili, cloudGoogleDrive, cloudExtension
+        case picked, appFolder, cloudGoogleDrive, cloudExtension
 
-        var isCloud: Bool {
-            switch self {
-            case .cloudYouTube, .cloudBilibili, .cloudGoogleDrive, .cloudExtension: true
-            case .picked, .appFolder: false
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            let raw = try container.decode(String.self)
+            if let exact = Self(rawValue: raw) {
+                self = exact
+            } else if raw.lowercased().hasPrefix("cloud") {
+                // Gracefully migrate any legacy persisted cloud root kinds to `.cloudExtension`.
+                self = .cloudExtension
+            } else {
+                throw DecodingError.dataCorruptedError(
+                    in: container,
+                    debugDescription: "Unknown LibraryRoot.Kind value: \(raw)"
+                )
             }
         }
 
-        var isLegacyExtensionBacked: Bool {
+        var isCloud: Bool {
             switch self {
-            case .cloudYouTube, .cloudBilibili: true
-            case .picked, .appFolder, .cloudGoogleDrive, .cloudExtension: false
+            case .cloudGoogleDrive, .cloudExtension: true
+            case .picked, .appFolder: false
             }
         }
 
@@ -43,8 +50,6 @@ struct LibraryRoot: Codable, Hashable, Identifiable, Sendable {
 
         var cloudSourceSlug: String? {
             switch self {
-            case .cloudYouTube: "youtube" // Legacy
-            case .cloudBilibili: "bilibili" // Legacy
             case .cloudGoogleDrive: "gdrive"
             case .picked, .appFolder, .cloudExtension: nil
             }
@@ -52,8 +57,6 @@ struct LibraryRoot: Codable, Hashable, Identifiable, Sendable {
 
         var builtInProviderID: String? {
             switch self {
-            case .cloudYouTube: "builtin.youtube" // Legacy
-            case .cloudBilibili: "builtin.bilibili" // Legacy
             case .cloudGoogleDrive: "builtin.gdrive"
             case .picked, .appFolder, .cloudExtension: nil
             }
@@ -90,8 +93,6 @@ struct LibraryRoot: Codable, Hashable, Identifiable, Sendable {
 
     var resolvedProviderID: String? {
         switch kind {
-        case .cloudYouTube: "builtin.youtube"
-        case .cloudBilibili: "builtin.bilibili"
         case .cloudGoogleDrive: "builtin.gdrive"
         case .cloudExtension: providerID
         case .picked, .appFolder: nil

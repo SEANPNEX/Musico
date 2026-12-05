@@ -197,8 +197,8 @@ final class LocalizationTests: XCTestCase {
         XCTAssertEqual(L10n.tr("Apply"), "应用")
         XCTAssertEqual(L10n.tr("Mixed"), "多个值")
         XCTAssertEqual(
-            L10n.tr("Built-in lyrics search uses LRCLIB. Install extensions for additional lyrics providers (such as NetEase Cloud Music or Apple Music)."),
-            "内置歌词搜索使用 LRCLIB。安装扩展即可添加更多歌词来源（如网易云音乐或 Apple Music）。"
+            L10n.tr("Built-in lyrics search uses LRCLIB. Install extensions for additional lyrics providers."),
+            "内置歌词搜索使用 LRCLIB。安装扩展即可添加更多歌词来源。"
         )
         XCTAssertEqual(L10n.tr("Actions"), "操作")
         XCTAssertEqual(L10n.tr("Now Playing"), "正在播放")

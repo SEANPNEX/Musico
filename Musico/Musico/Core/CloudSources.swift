@@ -403,11 +403,8 @@ final class LiveCloudService: CloudPlaylistFetching, CloudProviderPlaylistFetchi
 
         if let preferredProviderID, !preferredProviderID.isEmpty {
             guard let provider = registry.providerForKind(fallbackKind, providerID: preferredProviderID, sourceURL: sourceURL) else {
-                if preferredProviderID.hasPrefix("ext.") {
+                if preferredProviderID.hasPrefix("ext.") || CloudProviderRegistry.isLegacyRemovedBuiltInID(preferredProviderID) {
                     throw CloudSourceError.extensionUnavailable(name: preferredProviderID)
-                }
-                if let fallbackExt = CloudProviderRegistry.legacyFallbackExtensionID(forKind: fallbackKind, providerID: preferredProviderID) {
-                    throw CloudSourceError.extensionUnavailable(name: fallbackExt)
                 }
                 throw LibraryError.invalidCloudURL
             }
@@ -445,11 +442,8 @@ final class LiveCloudService: CloudPlaylistFetching, CloudProviderPlaylistFetchi
         let targetProvider: any CloudSourceProvider
         if let providerIDHint, !providerIDHint.isEmpty {
             guard let resolved = registry.providerForKind(kindHint, providerID: providerIDHint, sourceURL: sourceURL) else {
-                if providerIDHint.hasPrefix("ext.") {
+                if providerIDHint.hasPrefix("ext.") || CloudProviderRegistry.isLegacyRemovedBuiltInID(providerIDHint) {
                     throw CloudSourceError.extensionUnavailable(name: providerIDHint)
-                }
-                if let fallbackExt = CloudProviderRegistry.legacyFallbackExtensionID(forKind: kindHint, providerID: providerIDHint) {
-                    throw CloudSourceError.extensionUnavailable(name: fallbackExt)
                 }
                 throw CloudSourceError.unsupportedSource
             }
@@ -459,10 +453,9 @@ final class LiveCloudService: CloudPlaylistFetching, CloudProviderPlaylistFetchi
             targetProvider = resolved
         } else if let kindHint, kindHint == .cloudGoogleDrive {
             return try await googleDrive.fetchPlaylist(sourceURL: extracted, cookie: cookie, allowBareID: true)
-        } else if let kindHint, kindHint.isLegacyExtensionBacked {
+        } else if let kindHint, kindHint == .cloudExtension {
             guard let resolved = registry.providerForKind(kindHint, providerID: nil, sourceURL: sourceURL) else {
-                let fallbackExt = CloudProviderRegistry.legacyFallbackExtensionID(forKind: kindHint, providerID: nil) ?? "extension"
-                throw CloudSourceError.extensionUnavailable(name: fallbackExt)
+                throw CloudSourceError.extensionUnavailable(name: "Extension")
             }
             targetProvider = resolved
         } else if let match = registry.match(rawText: sourceURL, extractedURL: extracted),
@@ -627,14 +620,12 @@ final class LiveCloudService: CloudPlaylistFetching, CloudProviderPlaylistFetchi
         }
         let pid = CloudProviderRegistry.providerID(for: track, root: root)
         if let pid {
-            if pid.hasPrefix("ext.") {
+            if pid.hasPrefix("ext.") || CloudProviderRegistry.isLegacyRemovedBuiltInID(pid) {
                 let displayName = root?.name ?? ExtensionStore.shared.installedName(forProviderID: pid) ?? pid
                 throw CloudSourceError.extensionUnavailable(name: displayName)
             }
-            if let fallbackExt = CloudProviderRegistry.legacyFallbackExtensionID(forKind: root?.effectiveCloudKind, providerID: pid) {
-                let displayName = ExtensionStore.shared.installedName(forProviderID: fallbackExt) ?? fallbackExt
-                throw CloudSourceError.extensionUnavailable(name: displayName)
-            }
+        } else if root?.effectiveCloudKind == .cloudExtension {
+            throw CloudSourceError.extensionUnavailable(name: root?.name ?? "Extension")
         }
         throw CloudSourceError.unsupportedSource
     }

@@ -361,28 +361,20 @@ final class LibraryStore {
     }
 
     func cloudExtensionAvailability(for root: LibraryRoot) -> CloudExtensionAvailability {
-        if root.kind.isLegacyExtensionBacked {
-            if providerRegistry.provider(forRoot: root) != nil {
-                return .available
-            }
-            let fallbackID = CloudProviderRegistry.legacyFallbackExtensionID(
-                forKind: root.kind,
-                providerID: root.resolvedProviderID
-            ) ?? ""
-            return extensionAvailabilityProvider(fallbackID)
-        }
         guard root.kind == .cloudExtension else { return .available }
-        guard let pid = root.resolvedProviderID, !pid.isEmpty else {
-            return .missing(providerID: "")
-        }
-        if providerRegistry.provider(forID: pid) != nil {
+        if providerRegistry.provider(forRoot: root) != nil {
             return .available
+        }
+        guard let pid = root.resolvedProviderID,
+              !pid.isEmpty,
+              !CloudProviderRegistry.isLegacyRemovedBuiltInID(pid) else {
+            return .missing(providerID: "")
         }
         return extensionAvailabilityProvider(pid)
     }
 
     func isAvailable(_ root: LibraryRoot) -> Bool {
-        if root.kind == .cloudExtension || root.kind.isLegacyExtensionBacked {
+        if root.kind == .cloudExtension {
             return cloudExtensionAvailability(for: root) == .available
         }
         return root.kind.isCloud || rootURLs[root.id] != nil
@@ -1708,7 +1700,7 @@ final class LibraryStore {
                 kept.append(contentsOf: existingTracks)
                 continue
             }
-            if (root.kind == .cloudExtension || root.kind.isLegacyExtensionBacked),
+            if root.kind == .cloudExtension,
                cloudExtensionAvailability(for: root) != .available {
                 // Non-destructive: keep tracks, playlists, stats, and cached audio intact while disabled or missing.
                 cloudSyncErrors[root.id] = nil
@@ -3006,8 +2998,6 @@ final class LibraryStore {
     private func usesFlatCloudListing(root: LibraryRoot, rootTracks: [Track]) -> Bool {
         guard root.kind.isCloud else { return false }
         switch root.kind {
-        case .cloudYouTube, .cloudBilibili:
-            return true
         case .cloudExtension:
             if let provider = provider(for: root), provider.supportsTree {
                 return false

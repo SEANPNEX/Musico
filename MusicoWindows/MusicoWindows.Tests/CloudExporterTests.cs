@@ -145,9 +145,7 @@ public sealed class CloudExporterTests
             Album: album,
             AlbumArtist: source switch
             {
-                CloudSources.Bilibili => "Bilibili",
                 CloudSources.GoogleDrive => "Google Drive",
-                CloudSources.YouTube => "YouTube",
                 _ => "Stub Cloud"
             },
             TrackNumber: trackNumber,
@@ -217,7 +215,7 @@ public sealed class CloudExporterTests
         Assert.NotNull(artKey);
 
         var rootId = Guid.NewGuid();
-        var root = new LibraryRoot(rootId, "My YT Mix", RootKind.CloudYouTube, "https://youtube.com/playlist?list=PL1");
+        var root = new LibraryRoot(rootId, "My Alpha Mix", RootKind.CloudExtension, "https://alpha.example/playlist?list=PL1", ProviderId: "ext.stub");
         var track = MakeCloudTrack(rootId, "vid00000001", "City: Lights?", artist: "Neon Band", album: "Night Drive", trackNumber: 4, artworkKey: artKey);
 
         // Pre-populate CloudAudioCache with a valid minimal MP3 so zero HTTP calls happen.
@@ -372,7 +370,7 @@ public sealed class CloudExporterTests
         string parentDir = TestHelpers.MakeTempDir();
 
         var rootId = Guid.NewGuid();
-        var root = new LibraryRoot(rootId, "Cancel Mix", RootKind.CloudYouTube, "https://youtube.com/playlist?list=PLcancel");
+        var root = new LibraryRoot(rootId, "Cancel Mix", RootKind.CloudExtension, "https://alpha.example/playlist?list=PLcancel", ProviderId: "ext.stub");
         var t1 = MakeCloudTrack(rootId, "vid00000020", "First");
         var t2 = MakeCloudTrack(rootId, "vid00000021", "Second");
         File.WriteAllBytes(Path.Combine(cacheDir, $"{t1.Id}.mp3"), MakeMinimalMp3Bytes());
@@ -538,11 +536,12 @@ public sealed class CloudExporterTests
         CloudExporter.SaveManifest(
             savedDir,
             new CloudFolderManifest(
-                SourceUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
-                RemoteId: "BV1xx411c7mD",
-                CloudKind: RootKind.CloudBilibili.ToString(),
+                SourceUrl: "https://beta.example/video/ITEM12345",
+                RemoteId: "ITEM12345",
+                CloudKind: RootKind.CloudExtension.ToString(),
                 LastSyncedUtc: DateTimeOffset.UtcNow,
-                Tracks: new Dictionary<string, string> { ["BV1xx411c7mD_1"] = "Track.m4a" }));
+                Tracks: new Dictionary<string, string> { ["ITEM12345_1"] = "Track.m4a" },
+                ProviderId: "ext.beta-source"));
 
         var store = new LibraryStore(
             stateDir,
@@ -555,9 +554,9 @@ public sealed class CloudExporterTests
         var added = Assert.Single(store.Roots, r => string.Equals(r.Path, Path.GetFullPath(savedDir), StringComparison.OrdinalIgnoreCase));
         Assert.True(added.IsCloudTrackedLocal);
         Assert.Equal(RootKind.Picked, added.Kind);
-        Assert.Equal(RootKind.CloudBilibili, added.LinkedCloudKind);
-        Assert.Equal("https://www.bilibili.com/video/BV1xx411c7mD", added.SourceUrl);
-        Assert.Equal("BV1xx411c7mD", added.RemoteId);
+        Assert.Equal(RootKind.CloudExtension, added.LinkedCloudKind);
+        Assert.Equal("https://beta.example/video/ITEM12345", added.SourceUrl);
+        Assert.Equal("ITEM12345", added.RemoteId);
         Assert.Null(added.Cookie);
     }
 

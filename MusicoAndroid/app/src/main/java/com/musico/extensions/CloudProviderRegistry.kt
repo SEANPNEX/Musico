@@ -21,11 +21,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
 
 object CloudProviderIds {
-    const val YOUTUBE = "builtin.youtube"
-    const val BILIBILI = "builtin.bilibili"
     const val GOOGLE_DRIVE = "builtin.gdrive"
-    const val YOUTUBE_EXTENSION = "ext.youtube-search"
-    const val BILIBILI_EXTENSION = "ext.bilibili-search"
 
     fun extensionProviderId(extensionId: String): String =
         "ext.$extensionId"
@@ -34,17 +30,14 @@ object CloudProviderIds {
         providerId?.takeIf { it.startsWith("ext.") }?.removePrefix("ext.")?.takeIf { it.isNotEmpty() }
 
     fun isBuiltin(providerId: String?): Boolean =
-        providerId == YOUTUBE || providerId == BILIBILI || providerId == GOOGLE_DRIVE
+        providerId == GOOGLE_DRIVE
 
-    fun legacyExtensionProviderId(providerId: String?): String? = when (fromLegacySlug(providerId)) {
-        YOUTUBE -> YOUTUBE_EXTENSION
-        BILIBILI -> BILIBILI_EXTENSION
-        else -> null
+    fun isLegacyRemovedBuiltin(providerId: String?): Boolean {
+        val trimmed = providerId?.trim()?.lowercase() ?: return false
+        return trimmed.startsWith("builtin.") && trimmed != GOOGLE_DRIVE
     }
 
     fun fromLegacySlug(slug: String?): String? = when (slug?.trim()?.lowercase()) {
-        YOUTUBE, CloudSource.YOUTUBE, "cloud_youtube" -> YOUTUBE
-        BILIBILI, CloudSource.BILIBILI, "cloud_bilibili" -> BILIBILI
         GOOGLE_DRIVE, CloudSource.GOOGLE_DRIVE, "google_drive", "cloud_google_drive" -> GOOGLE_DRIVE
         else -> slug?.trim()?.takeIf { it.startsWith("ext.") }
     }
@@ -259,28 +252,19 @@ class CloudProviderRegistry(
         val resolved = CloudProviderIds.fromLegacySlug(providerId) ?: providerId.trim()
         if (resolved in builtinsById) return CloudProviderAvailability.AVAILABLE
         if (extensionProvidersMap.containsKey(resolved)) return CloudProviderAvailability.AVAILABLE
-        CloudProviderIds.legacyExtensionProviderId(resolved)?.let { legacyExtPid ->
-            return if (extensionProvidersMap.containsKey(legacyExtPid)) {
-                CloudProviderAvailability.AVAILABLE
-            } else {
-                CloudProviderAvailability.MISSING
-            }
-        }
         return extensionStatusLookup?.invoke(resolved) ?: CloudProviderAvailability.MISSING
     }
 
     fun extensionCookieFor(providerId: String?): String? {
         val pid = providerId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val targetPid = CloudProviderIds.legacyExtensionProviderId(pid) ?: pid
-        if (CloudProviderIds.isBuiltin(targetPid)) return null
-        return extensionCookieLookup?.invoke(targetPid)?.trim()?.takeIf { it.isNotEmpty() }
+        if (CloudProviderIds.isBuiltin(pid) || CloudProviderIds.isLegacyRemovedBuiltin(pid)) return null
+        return extensionCookieLookup?.invoke(pid)?.trim()?.takeIf { it.isNotEmpty() }
     }
 
     fun extensionQualityFor(providerId: String?): Pair<String?, String?>? {
         val pid = providerId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val targetPid = CloudProviderIds.legacyExtensionProviderId(pid) ?: pid
-        if (CloudProviderIds.isBuiltin(targetPid)) return null
-        return extensionQualityLookup?.invoke(targetPid)
+        if (CloudProviderIds.isBuiltin(pid) || CloudProviderIds.isLegacyRemovedBuiltin(pid)) return null
+        return extensionQualityLookup?.invoke(pid)
     }
 
     fun compatibleProvidersForUrl(
@@ -305,9 +289,6 @@ class CloudProviderRegistry(
         val resolved = CloudProviderIds.fromLegacySlug(providerId) ?: providerId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         builtinsById[resolved]?.let { return it }
         extensionProvidersMap[resolved]?.let { return it }
-        CloudProviderIds.legacyExtensionProviderId(resolved)?.let { legacyExtPid ->
-            extensionProvidersMap[legacyExtPid]?.let { return it }
-        }
         return null
     }
 
@@ -319,8 +300,9 @@ class CloudProviderRegistry(
 
     fun providerForRoot(root: LibraryRoot?): CloudSourceProvider? {
         if (root == null || !root.kind.isCloud) return null
-        providerForKind(root.kind, root.resolvedProviderId)?.let { return it }
-        if (root.kind == RootKind.CLOUD_YOUTUBE || root.kind == RootKind.CLOUD_BILIBILI) {
+        val pid = root.resolvedProviderId
+        providerForKind(root.kind, pid)?.let { return it }
+        if (root.kind == RootKind.CLOUD_EXTENSION && (pid.isNullOrBlank() || CloudProviderIds.isLegacyRemovedBuiltin(pid))) {
             val url = root.sourceUrl?.trim()?.takeIf { it.isNotEmpty() }
                 ?: root.remoteId?.trim()?.takeIf { it.isNotEmpty() }
             if (url != null) {
@@ -332,8 +314,9 @@ class CloudProviderRegistry(
 
     fun providerForTracking(tracking: CloudTrackingInfo?): CloudSourceProvider? {
         if (tracking == null) return null
-        providerForKind(tracking.cloudKind, tracking.resolvedProviderId)?.let { return it }
-        if (tracking.cloudKind == RootKind.CLOUD_YOUTUBE || tracking.cloudKind == RootKind.CLOUD_BILIBILI) {
+        val pid = tracking.resolvedProviderId
+        providerForKind(tracking.cloudKind, pid)?.let { return it }
+        if (tracking.cloudKind == RootKind.CLOUD_EXTENSION && (pid.isNullOrBlank() || CloudProviderIds.isLegacyRemovedBuiltin(pid))) {
             val url = tracking.sourceUrl.trim().takeIf { it.isNotEmpty() }
                 ?: tracking.remoteId?.trim()?.takeIf { it.isNotEmpty() }
             if (url != null) {
@@ -347,7 +330,7 @@ class CloudProviderRegistry(
         val rootPid = root?.resolvedProviderId
         if (rootPid != null) {
             providerForId(rootPid)?.let { return it }
-            if (root.kind == RootKind.CLOUD_EXTENSION) return null
+            if (root.kind == RootKind.CLOUD_EXTENSION && !CloudProviderIds.isLegacyRemovedBuiltin(rootPid)) return null
         }
         val trackPid = CloudProviderIds.fromLegacySlug(track.cloudSource)
             ?: Track.extensionIdFromEphemeralId(track.id)?.let { CloudProviderIds.extensionProviderId(it) }

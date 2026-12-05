@@ -11,6 +11,7 @@ public static class Persistence
         PropertyNameCaseInsensitive = true,
         Converters =
         {
+            new MusicoWindows.Models.RootKindJsonConverter(),
             new MusicoWindows.Models.TrackMetadataOriginJsonConverter(),
             new JsonStringEnumConverter()
         }

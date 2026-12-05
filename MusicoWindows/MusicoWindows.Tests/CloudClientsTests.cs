@@ -140,21 +140,21 @@ public sealed class CloudClientsTests
     }
 
     [Fact]
-    public void BareAppRejectsYouTubeAndBilibiliWhileExtensionsHandleShareTextAndBareIds()
+    public void BareAppRejectsUnregisteredExternalSourcesWhileExtensionsHandleShareTextAndBareIds()
     {
         string stateDir = TestHelpers.MakeTempDir();
         var bareRegistry = new CloudProviderRegistry();
 
-        // Bare app rejects YouTube & Bilibili URLs and bare IDs cleanly
-        Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("https://music.youtube.com/playlist?list=PL1234567890abcdef"));
-        Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("https://youtu.be/dQw4w9WgXcQ"));
-        Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("https://www.bilibili.com/video/BV1xx411c7mD"));
-        Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("https://b23.tv/abc1234"));
+        // Bare app rejects unregistered external URLs and bare IDs cleanly
+        Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("https://alpha.example/playlist?list=PL1234567890abcdef"));
+        Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("https://a.example/abc12345678"));
+        Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("https://beta.example/video/ITEM12345678"));
+        Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("https://b.example/abc1234"));
         Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("PL1234567890abcdef", bareRegistry));
         Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("RDMM", bareRegistry));
         Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("MPREb_4pQ5x8K9y2Z", bareRegistry));
-        Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("dQw4w9WgXcQ", bareRegistry));
-        Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("BV1xx411c7mD", bareRegistry));
+        Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("abc12345678", bareRegistry));
+        Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("ITEM12345678", bareRegistry));
         Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("av170001", bareRegistry));
         Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("ml555666", bareRegistry));
 
@@ -164,76 +164,76 @@ public sealed class CloudClientsTests
             "drive.google.com/drive/folders/abc1234",
             CloudUrlClassifier.ExtractCloudUrl("Check folder drive.google.com/drive/folders/abc1234。"));
 
-        // Register YouTube & Bilibili JS extensions
+        // Register external JS extensions
         var extRegistry = new CloudProviderRegistry();
         var extStore = new ExtensionStore(stateDir);
         extStore.BindRegistry(extRegistry);
 
-        string ytScript = """
+        string alphaScript = """
             var manifest = {
               apiVersion: 1,
-              id: 'youtube-search',
-              name: 'YouTube',
+              id: 'alpha-source',
+              name: 'Alpha',
               version: '1.0.0',
               capabilities: ['playlist', 'stream'],
               urlPatterns: [
-                '^(https?://)?(www\\.|m\\.|music\\.)?youtube(-nocookie)?\\.com/(watch|playlist|browse|shorts|live|embed|v/)',
-                '^(https?://)?(www\\.)?youtu\\.be/[A-Za-z0-9_-]{11}',
+                '^(https?://)?(www\\.|m\\.|music\\.)?alpha\\.example/(watch|playlist|browse|shorts|live|embed|v/)',
+                '^(https?://)?(www\\.)?a\\.example/[A-Za-z0-9_-]{11}',
                 '^(PL|OLAK5uy_|MPREb_|UU|FL|RD)[A-Za-z0-9_-]{8,}$',
                 '^RDMM$'
               ],
-              permissions: { hosts: ['youtube.com', 'music.youtube.com', 'youtu.be'] }
+              permissions: { hosts: ['alpha.example', 'music.alpha.example', 'a.example'] }
             };
             function canHandle(input) {
-              return { matched: true, normalizedUrl: input.extractedUrl, remoteId: 'yt-1', kind: 'playlist' };
+              return { matched: true, normalizedUrl: input.extractedUrl, remoteId: 'alpha-1', kind: 'playlist' };
             }
-            async function fetchCollection() { return { remoteId: 'yt-1', title: 'YT', tracks: [] }; }
-            async function resolveStream() { return { url: 'https://youtube.com/a.m4a' }; }
+            async function fetchCollection() { return { remoteId: 'alpha-1', title: 'Alpha', tracks: [] }; }
+            async function resolveStream() { return { url: 'https://alpha.example/a.m4a' }; }
             module.exports = { manifest: manifest, canHandle: canHandle, fetchCollection: fetchCollection, resolveStream: resolveStream };
             """;
-        string biliScript = """
+        string betaScript = """
             var manifest = {
               apiVersion: 1,
-              id: 'bilibili-search',
-              name: 'Bilibili',
+              id: 'beta-source',
+              name: 'Beta',
               version: '1.0.0',
               capabilities: ['playlist', 'stream'],
               urlPatterns: [
-                '^(https?://)?(www\\.|m\\.|space\\.)?bilibili\\.com/',
-                '^(https?://)?(www\\.)?b23\\.tv/[A-Za-z0-9]+',
-                '^BV[0-9A-Za-z]{10,}$',
+                '^(https?://)?(www\\.|m\\.|space\\.)?beta\\.example/',
+                '^(https?://)?(www\\.)?b\\.example/[A-Za-z0-9]+',
+                '^ITEM[0-9A-Za-z]{8,}$',
                 '^av[0-9]+$',
                 '^ml[0-9]+$'
               ],
-              permissions: { hosts: ['bilibili.com', 'b23.tv'] }
+              permissions: { hosts: ['beta.example', 'b.example'] }
             };
             function canHandle(input) {
-              return { matched: true, normalizedUrl: input.extractedUrl, remoteId: 'bili-1', kind: 'playlist' };
+              return { matched: true, normalizedUrl: input.extractedUrl, remoteId: 'beta-1', kind: 'playlist' };
             }
-            async function fetchCollection() { return { remoteId: 'bili-1', title: 'Bili', tracks: [] }; }
-            async function resolveStream() { return { url: 'https://bilibili.com/a.m4a' }; }
+            async function fetchCollection() { return { remoteId: 'beta-1', title: 'Beta', tracks: [] }; }
+            async function resolveStream() { return { url: 'https://beta.example/a.m4a' }; }
             module.exports = { manifest: manifest, canHandle: canHandle, fetchCollection: fetchCollection, resolveStream: resolveStream };
             """;
 
-        var ytInst = extStore.StageImportedPackage(ExtensionPackageLoader.LoadSingleFileScript(ytScript));
-        var biliInst = extStore.StageImportedPackage(ExtensionPackageLoader.LoadSingleFileScript(biliScript));
-        extStore.ApproveAndEnable(ytInst.Id);
-        extStore.ApproveAndEnable(biliInst.Id);
+        var alphaInst = extStore.StageImportedPackage(ExtensionPackageLoader.LoadSingleFileScript(alphaScript));
+        var betaInst = extStore.StageImportedPackage(ExtensionPackageLoader.LoadSingleFileScript(betaScript));
+        extStore.ApproveAndEnable(alphaInst.Id);
+        extStore.ApproveAndEnable(betaInst.Id);
 
         Assert.Equal(
-            "https://b23.tv/abc1234",
-            CloudUrlClassifier.ExtractCloudUrl("App: https://example.com/download Link: https://b23.tv/abc1234", extRegistry));
+            "https://b.example/abc1234",
+            CloudUrlClassifier.ExtractCloudUrl("App: https://example.com/download Link: https://b.example/abc1234", extRegistry));
         Assert.Equal(
-            "music.youtube.com/playlist?list=PL1234567890abcdef",
-            CloudUrlClassifier.ExtractCloudUrl("Mix: music.youtube.com/playlist?list=PL1234567890abcdef。", extRegistry));
+            "music.alpha.example/playlist?list=PL1234567890abcdef",
+            CloudUrlClassifier.ExtractCloudUrl("Mix: music.alpha.example/playlist?list=PL1234567890abcdef。", extRegistry));
         Assert.Equal(
-            "b23.tv/abc1234",
-            CloudUrlClassifier.ExtractCloudUrl("【歌单】b23.tv/abc1234)", extRegistry));
+            "b.example/abc1234",
+            CloudUrlClassifier.ExtractCloudUrl("【歌单】b.example/abc1234)", extRegistry));
 
-        Assert.Equal(RootKind.CloudExtension, CloudUrlClassifier.Classify("【YouTube搬运合集】深夜听的歌 https://b23.tv/abc1234】", extRegistry));
-        Assert.Equal(RootKind.CloudExtension, CloudUrlClassifier.Classify("Check out this BV1xx411c7mD cover https://music.youtube.com/playlist?list=PL1234567890abcdef。", extRegistry));
+        Assert.Equal(RootKind.CloudExtension, CloudUrlClassifier.Classify("【Alpha搬运合集】深夜听的歌 https://b.example/abc1234】", extRegistry));
+        Assert.Equal(RootKind.CloudExtension, CloudUrlClassifier.Classify("Check out this ITEM12345678 cover https://music.alpha.example/playlist?list=PL1234567890abcdef。", extRegistry));
         Assert.Equal(RootKind.CloudExtension, CloudUrlClassifier.Classify("PL1234567890abcdef", extRegistry));
-        Assert.Equal(RootKind.CloudExtension, CloudUrlClassifier.Classify("BV1xx411c7mD", extRegistry));
+        Assert.Equal(RootKind.CloudExtension, CloudUrlClassifier.Classify("ITEM12345678", extRegistry));
         Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("https://example.com/foo", extRegistry));
         Assert.Throws<ArgumentException>(() => CloudUrlClassifier.Classify("just some random text", extRegistry));
     }
@@ -248,15 +248,15 @@ public sealed class CloudClientsTests
         var extStore = new ExtensionStore(stateDir);
         extStore.BindRegistry(registry);
 
-        string ytScript = """
+        string alphaScript = """
             var manifest = {
               apiVersion: 1,
-              id: 'youtube-search',
-              name: 'YouTube',
+              id: 'alpha-source',
+              name: 'Alpha',
               version: '1.0.0',
               capabilities: ['playlist', 'stream'],
-              urlPatterns: ['^(https?://)?(www\\.|m\\.|music\\.)?youtube\\.com/'],
-              permissions: { hosts: ['music.youtube.com'] }
+              urlPatterns: ['^(https?://)?(www\\.|m\\.|music\\.)?alpha\\.example/'],
+              permissions: { hosts: ['music.alpha.example'] }
             };
             function canHandle(input) {
               return { matched: true, normalizedUrl: input.extractedUrl, remoteId: 'PLShareTest123', kind: 'playlist' };
@@ -264,47 +264,47 @@ public sealed class CloudClientsTests
             async function fetchCollection() {
               return {
                 remoteId: 'PLShareTest123',
-                title: 'YT Mix',
+                title: 'Alpha Mix',
                 tracks: [
                   { remoteTrackId: 'vid00000001', title: 'Song Alpha', artist: 'Artist A', trackNumber: 1 },
                   { remoteTrackId: 'vid00000002', title: 'Song Beta', artist: 'Artist B', trackNumber: 2 }
                 ]
               };
             }
-            async function resolveStream() { return { url: 'https://music.youtube.com/a.m4a' }; }
+            async function resolveStream() { return { url: 'https://music.alpha.example/a.m4a' }; }
             module.exports = { manifest: manifest, canHandle: canHandle, fetchCollection: fetchCollection, resolveStream: resolveStream };
             """;
-        string biliScript = """
+        string betaScript = """
             var manifest = {
               apiVersion: 1,
-              id: 'bilibili-search',
-              name: 'Bilibili',
+              id: 'beta-source',
+              name: 'Beta',
               version: '1.0.0',
               capabilities: ['playlist', 'stream'],
-              urlPatterns: ['^(https?://)?(www\\.)?b23\\.tv/'],
-              permissions: { hosts: ['b23.tv'] }
+              urlPatterns: ['^(https?://)?(www\\.)?b\\.example/'],
+              permissions: { hosts: ['b.example'] }
             };
             function canHandle(input) {
-              return { matched: true, normalizedUrl: 'https://b23.tv/short123', remoteId: 'BV1xx411c7mD', kind: 'playlist' };
+              return { matched: true, normalizedUrl: 'https://b.example/short123', remoteId: 'ITEM12345678', kind: 'playlist' };
             }
             async function fetchCollection() {
               return {
-                remoteId: 'BV1xx411c7mD',
-                title: 'Bili Concert',
+                remoteId: 'ITEM12345678',
+                title: 'Beta Concert',
                 tracks: [
-                  { remoteTrackId: 'BV1xx411c7mD#1001', title: 'Part One', artist: 'Uploader', trackNumber: 1 },
-                  { remoteTrackId: 'BV1xx411c7mD#1002', title: 'Part Two', artist: 'Uploader', trackNumber: 2 }
+                  { remoteTrackId: 'ITEM12345678#1001', title: 'Part One', artist: 'Uploader', trackNumber: 1 },
+                  { remoteTrackId: 'ITEM12345678#1002', title: 'Part Two', artist: 'Uploader', trackNumber: 2 }
                 ]
               };
             }
-            async function resolveStream() { return { url: 'https://b23.tv/a.m4a' }; }
+            async function resolveStream() { return { url: 'https://b.example/a.m4a' }; }
             module.exports = { manifest: manifest, canHandle: canHandle, fetchCollection: fetchCollection, resolveStream: resolveStream };
             """;
 
-        var ytInst = extStore.StageImportedPackage(ExtensionPackageLoader.LoadSingleFileScript(ytScript));
-        var biliInst = extStore.StageImportedPackage(ExtensionPackageLoader.LoadSingleFileScript(biliScript));
-        extStore.ApproveAndEnable(ytInst.Id);
-        extStore.ApproveAndEnable(biliInst.Id);
+        var alphaInst = extStore.StageImportedPackage(ExtensionPackageLoader.LoadSingleFileScript(alphaScript));
+        var betaInst = extStore.StageImportedPackage(ExtensionPackageLoader.LoadSingleFileScript(betaScript));
+        extStore.ApproveAndEnable(alphaInst.Id);
+        extStore.ApproveAndEnable(betaInst.Id);
 
         var lib = new LibraryStore(
             stateDir,
@@ -313,41 +313,41 @@ public sealed class CloudClientsTests
             new ArtworkCache(Path.Combine(stateDir, "Art")),
             providerRegistry: registry);
 
-        var ytRoot = await lib.AddCloudRootAsync("Check out this mix https://music.youtube.com/playlist?list=PLShareTest123。");
-        Assert.Equal(RootKind.CloudExtension, ytRoot.Kind);
-        Assert.Equal("ext.youtube-search", ytRoot.ProviderId);
-        Assert.Equal("https://music.youtube.com/playlist?list=PLShareTest123", ytRoot.SourceUrl);
+        var alphaRoot = await lib.AddCloudRootAsync("Check out this mix https://music.alpha.example/playlist?list=PLShareTest123。");
+        Assert.Equal(RootKind.CloudExtension, alphaRoot.Kind);
+        Assert.Equal("ext.alpha-source", alphaRoot.ProviderId);
+        Assert.Equal("https://music.alpha.example/playlist?list=PLShareTest123", alphaRoot.SourceUrl);
 
-        var biliRoot = await lib.AddCloudRootAsync("【歌单】深夜听的歌 https://b23.tv/short123)");
-        Assert.Equal(RootKind.CloudExtension, biliRoot.Kind);
-        Assert.Equal("ext.bilibili-search", biliRoot.ProviderId);
-        Assert.Equal("https://b23.tv/short123", biliRoot.SourceUrl);
+        var betaRoot = await lib.AddCloudRootAsync("【歌单】深夜听的歌 https://b.example/short123)");
+        Assert.Equal(RootKind.CloudExtension, betaRoot.Kind);
+        Assert.Equal("ext.beta-source", betaRoot.ProviderId);
+        Assert.Equal("https://b.example/short123", betaRoot.SourceUrl);
 
         // Verify cloud folder custom ordering persists cleanly without losing tracks
         var history = new PlayHistoryStore(stateDir);
-        var initialYt = lib.GetFolderContents(ytRoot.Id, string.Empty, history).Tracks.Select(t => t.Id).ToList();
-        Assert.Equal(2, initialYt.Count);
-        lib.MoveFolderTrack(ytRoot.Id, string.Empty, 1, 0, history);
-        Assert.Equal(TrackSortMode.Custom, lib.GetFolderSortMode(ytRoot.Id, string.Empty));
+        var initialAlpha = lib.GetFolderContents(alphaRoot.Id, string.Empty, history).Tracks.Select(t => t.Id).ToList();
+        Assert.Equal(2, initialAlpha.Count);
+        lib.MoveFolderTrack(alphaRoot.Id, string.Empty, 1, 0, history);
+        Assert.Equal(TrackSortMode.Custom, lib.GetFolderSortMode(alphaRoot.Id, string.Empty));
         Assert.Equal(
-            [initialYt[1], initialYt[0]],
-            lib.GetFolderContents(ytRoot.Id, string.Empty, history).Tracks.Select(t => t.Id));
+            [initialAlpha[1], initialAlpha[0]],
+            lib.GetFolderContents(alphaRoot.Id, string.Empty, history).Tracks.Select(t => t.Id));
 
-        var initialBili = lib.GetFolderContents(biliRoot.Id, string.Empty, history).Tracks.Select(t => t.Id).ToList();
-        Assert.Equal(2, initialBili.Count);
-        lib.MoveFolderTrack(biliRoot.Id, string.Empty, 0, 1, history);
+        var initialBeta = lib.GetFolderContents(betaRoot.Id, string.Empty, history).Tracks.Select(t => t.Id).ToList();
+        Assert.Equal(2, initialBeta.Count);
+        lib.MoveFolderTrack(betaRoot.Id, string.Empty, 0, 1, history);
         Assert.Equal(
-            [initialBili[1], initialBili[0]],
-            lib.GetFolderContents(biliRoot.Id, string.Empty, history).Tracks.Select(t => t.Id));
+            [initialBeta[1], initialBeta[0]],
+            lib.GetFolderContents(betaRoot.Id, string.Empty, history).Tracks.Select(t => t.Id));
 
         // Resync preserves custom order and all tracks
         await lib.RescanAsync();
         Assert.Equal(
-            [initialYt[1], initialYt[0]],
-            lib.GetTracksUnder(ytRoot.Id, string.Empty, history).Select(t => t.Id));
+            [initialAlpha[1], initialAlpha[0]],
+            lib.GetTracksUnder(alphaRoot.Id, string.Empty, history).Select(t => t.Id));
         Assert.Equal(
-            [initialBili[1], initialBili[0]],
-            lib.GetTracksUnder(biliRoot.Id, string.Empty, history).Select(t => t.Id));
+            [initialBeta[1], initialBeta[0]],
+            lib.GetTracksUnder(betaRoot.Id, string.Empty, history).Select(t => t.Id));
     }
 
     [Fact]
@@ -415,8 +415,8 @@ public sealed class CloudClientsTests
         Assert.Equal("1FileId", decoded.FileId);
         Assert.Equal("0-rkVal", decoded.ResourceKey);
 
-        // Share text with Chinese/English wrappers & YouTube/Bilibili decoys in text
-        string share1 = "【YouTube BV1xx411c7mD 备份】https://drive.google.com/drive/folders/1ShareFolderId?usp=sharing】";
+        // Share text with Chinese/English wrappers & decoy tokens in text
+        string share1 = "【Backup ITEM12345678 备份】https://drive.google.com/drive/folders/1ShareFolderId?usp=sharing】";
         Assert.Equal("https://drive.google.com/drive/folders/1ShareFolderId?usp=sharing", CloudUrlClassifier.ExtractCloudUrl(share1));
         Assert.Equal(RootKind.CloudGoogleDrive, CloudUrlClassifier.Classify(share1));
 

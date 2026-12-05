@@ -899,7 +899,7 @@ final class ExtensionRuntimeTests: XCTestCase {
                 return HTTPResponseData(
                     statusCode: 200,
                     headers: ["Content-Type": "application/json"],
-                    data: Data("{\"key\":\"sess-abc\",\"url\":\"https://music.163.com/login?codekey=test-uuid-1234567890\"}".utf8),
+                    data: Data("{\"key\":\"sess-abc\",\"url\":\"https://auth.example.com/login?codekey=test-uuid-1234567890\"}".utf8),
                     finalURL: url
                 )
             }
@@ -951,7 +951,7 @@ final class ExtensionRuntimeTests: XCTestCase {
         let ciImage = try XCTUnwrap(CIImage(image: qrImage))
         let detector = try XCTUnwrap(CIDetector(ofType: CIDetectorTypeQRCode, context: nil, options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]))
         let decodedQR = detector.features(in: ciImage).compactMap { ($0 as? CIQRCodeFeature)?.messageString }.first
-        XCTAssertEqual(decodedQR, "https://music.163.com/login?codekey=test-uuid-1234567890")
+        XCTAssertEqual(decodedQR, "https://auth.example.com/login?codekey=test-uuid-1234567890")
 
         let pending = try await store.pollQRLogin(extensionID: installed.id, sessionID: session.sessionId)
         XCTAssertEqual(pending.status, .pending)
@@ -995,7 +995,7 @@ final class ExtensionRuntimeTests: XCTestCase {
           return { matched: false };
         }
         async function startQrLogin() {
-          return { sessionId: 'sess-lower', qrContent: 'https://music.163.com/login?codekey=lower-1' };
+          return { sessionId: 'sess-lower', qrContent: 'https://auth.example.com/login?codekey=lower-1' };
         }
         async function pollQrLogin(ctx, req) {
           var res = await ctx.http.request({
@@ -1046,7 +1046,7 @@ final class ExtensionRuntimeTests: XCTestCase {
                     statusCode: 200,
                     headers: [
                         "content-type": "application/json",
-                        "set-cookie": "NMTID=n1; Expires=Tue, 25 Nov 2036 12:41:38 GMT; Path=/, MUSIC_U=lower_token_abc; Max-Age=1296000; Expires=Sat, 12 Dec 2026 12:41:38 GMT; Path=/; Domain=.music.163.com; HttpOnly, __csrf=csrf_xyz; Path=/"
+                        "set-cookie": "NMTID=n1; Expires=Tue, 25 Nov 2036 12:41:38 GMT; Path=/, MUSIC_U=lower_token_abc; Max-Age=1296000; Expires=Sat, 12 Dec 2026 12:41:38 GMT; Path=/; Domain=.auth.example.com; HttpOnly, __csrf=csrf_xyz; Path=/"
                     ],
                     data: Data("{\"code\":803}".utf8),
                     finalURL: url
@@ -1573,7 +1573,7 @@ final class ExtensionRuntimeTests: XCTestCase {
         ])
 
         let tempDir = makeTempDir()
-        let packURL = tempDir.appendingPathComponent("musico-plugins-all.zip")
+        let packURL = tempDir.appendingPathComponent("extension-bundle-all.zip")
         try packData.write(to: packURL)
 
         let registry = CloudProviderRegistry()
@@ -1657,7 +1657,7 @@ final class ExtensionRuntimeTests: XCTestCase {
         XCTAssertEqual(single.count, 1)
         XCTAssertEqual(single.first?.state.sourceURL, "https://updates.fixture.test/single.musicoext")
 
-        let multi = try await store.importPackagesFromURL("https://updates.fixture.test/musico-plugins-all.zip")
+        let multi = try await store.importPackagesFromURL("https://updates.fixture.test/extension-bundle-all.zip")
         XCTAssertEqual(multi.count, 2)
         XCTAssertTrue(multi.allSatisfy { $0.state.sourceURL == nil })
     }
@@ -1670,11 +1670,11 @@ final class ExtensionRuntimeTests: XCTestCase {
           "name": "Web Login Ext",
           "version": "1.0.0",
           "capabilities": ["search", "web_login"],
-          "permissions": { "hosts": ["music.youtube.com"] },
+          "permissions": { "hosts": ["music.example.com"] },
           "webLogin": {
-            "loginUrl": "https://accounts.google.com/ServiceLogin",
-            "cookieDomains": [".youtube.com", ".google.com"],
-            "requiredCookies": ["SAPISID"]
+            "loginUrl": "https://accounts.example.com/login",
+            "cookieDomains": [".music.example.com", ".example.com"],
+            "requiredCookies": ["SESSION_ID"]
           }
         }
         """
@@ -1690,7 +1690,7 @@ final class ExtensionRuntimeTests: XCTestCase {
           "name": "Missing",
           "version": "1.0.0",
           "capabilities": ["search", "web_login"],
-          "permissions": { "hosts": ["music.youtube.com"] }
+          "permissions": { "hosts": ["music.example.com"] }
         }
         """.utf8))
         XCTAssertThrowsError(try missingWebLogin.validate())
@@ -1702,10 +1702,10 @@ final class ExtensionRuntimeTests: XCTestCase {
           "name": "Insecure",
           "version": "1.0.0",
           "capabilities": ["search", "web_login"],
-          "permissions": { "hosts": ["music.youtube.com"] },
+          "permissions": { "hosts": ["music.example.com"] },
           "webLogin": {
-            "loginUrl": "http://accounts.google.com/ServiceLogin",
-            "cookieDomains": [".youtube.com"]
+            "loginUrl": "http://accounts.example.com/login",
+            "cookieDomains": [".music.example.com"]
           }
         }
         """.utf8))
@@ -1713,23 +1713,23 @@ final class ExtensionRuntimeTests: XCTestCase {
 
         let netscape = """
         # Netscape HTTP Cookie File
-        #HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1900000000\tSAPISID\tsapisid_val
-        .google.com\tTRUE\t/\tTRUE\t0\tSID\tsid_val
-        .youtube.com\tTRUE\t/\tTRUE\t1000\tEXPIRED\told_val
-        .github.com\tTRUE\t/\tTRUE\t0\tGH_SESS\tdo_not_leak
+        #HttpOnly_.music.example.com\tTRUE\t/\tTRUE\t1900000000\tSESSION_ID\tsession_val
+        .example.com\tTRUE\t/\tTRUE\t0\tSID\tsid_val
+        .music.example.com\tTRUE\t/\tTRUE\t1000\tEXPIRED\told_val
+        .other.invalid\tTRUE\t/\tTRUE\t0\tOTHER_SESS\tdo_not_leak
         """
         let parsed = NetscapeCookieFileParser.parseCookieHeader(
             from: netscape,
-            allowedDomains: [".youtube.com", ".google.com"],
+            allowedDomains: [".music.example.com", ".example.com"],
             nowEpochSec: 1700000000
         )
-        XCTAssertEqual(parsed, "SAPISID=sapisid_val; SID=sid_val")
+        XCTAssertEqual(parsed, "SESSION_ID=session_val; SID=sid_val")
 
         let plainParsed = NetscapeCookieFileParser.parseCookieHeader(
-            from: "Cookie: SESSDATA=abc123; bili_jct=def456; SESSDATA=abc_new",
-            allowedDomains: ["www.bilibili.com"]
+            from: "Cookie: SESSDATA=abc123; csrf_tok=def456; SESSDATA=abc_new",
+            allowedDomains: ["media.example.org"]
         )
-        XCTAssertEqual(plainParsed, "SESSDATA=abc_new; bili_jct=def456")
+        XCTAssertEqual(plainParsed, "SESSDATA=abc_new; csrf_tok=def456")
     }
 
     @MainActor
@@ -1925,7 +1925,7 @@ final class ExtensionRuntimeTests: XCTestCase {
             authLog.withLock { $0.append((url.absoluteString, auth)) }
 
             switch url.absoluteString {
-            case "https://plugins.private.test/musico-plugins-all.zip":
+            case "https://plugins.private.test/extension-bundle-all.zip":
                 guard auth == "Bearer tok_secret_1" else {
                     return HTTPResponseData(statusCode: 401, headers: [:], data: Data(), finalURL: url)
                 }
@@ -1956,7 +1956,7 @@ final class ExtensionRuntimeTests: XCTestCase {
 
         // 1. Passing "Bearer <token>" normalizes away the redundant prefix and propagates to all pack plugins
         let installedPack = try await store.importPackagesFromURL(
-            "https://plugins.private.test/musico-plugins-all.zip",
+            "https://plugins.private.test/extension-bundle-all.zip",
             authToken: "Bearer tok_secret_1"
         )
         XCTAssertEqual(installedPack.count, 2)
@@ -1985,7 +1985,7 @@ final class ExtensionRuntimeTests: XCTestCase {
 
         let captured = authLog.value
         XCTAssertEqual(
-            captured.first(where: { $0.url == "https://plugins.private.test/musico-plugins-all.zip" })?.auth,
+            captured.first(where: { $0.url == "https://plugins.private.test/extension-bundle-all.zip" })?.auth,
             "Bearer tok_secret_1"
         )
         XCTAssertEqual(

@@ -94,8 +94,6 @@ class LocalizationTest {
         val intentionallyIdenticalGetters = setOf(
             "getLanguageEnglish",
             "getLanguageSimplifiedChinese",
-            "getBadgeYouTube",
-            "getBadgeBilibili",
             "getBadgeGoogleDrive",
         )
 
@@ -193,28 +191,28 @@ class LocalizationTest {
             EnStrings.uninstallExtensionConfirmTitle("Demo Ext") to ZhHansStrings.uninstallExtensionConfirmTitle("Demo Ext"),
             EnStrings.detectedProviderHint("Demo Ext") to ZhHansStrings.detectedProviderHint("Demo Ext"),
             EnStrings.extensionLogsCountLabel(12) to ZhHansStrings.extensionLogsCountLabel(12),
-            EnStrings.cloudSearchPlaceholder("NetEase") to ZhHansStrings.cloudSearchPlaceholder("NetEase"),
-            EnStrings.cloudSearchIdleTitle("NetEase") to ZhHansStrings.cloudSearchIdleTitle("NetEase"),
+            EnStrings.cloudSearchPlaceholder("Alpha") to ZhHansStrings.cloudSearchPlaceholder("Alpha"),
+            EnStrings.cloudSearchIdleTitle("Alpha") to ZhHansStrings.cloudSearchIdleTitle("Alpha"),
             EnStrings.addedFolderNotice("Mix") to ZhHansStrings.addedFolderNotice("Mix"),
             EnStrings.albumCount(1) to ZhHansStrings.albumCount(1),
             EnStrings.albumCount(3) to ZhHansStrings.albumCount(3),
             EnStrings.libraryExploredSummary("42%", 5, 12) to ZhHansStrings.libraryExploredSummary("42%", 5, 12),
             EnStrings.cloudUrlSupportingTextFor(emptyList()) to ZhHansStrings.cloudUrlSupportingTextFor(emptyList()),
-            EnStrings.cloudUrlSupportingTextFor(listOf("YouTube Search")) to ZhHansStrings.cloudUrlSupportingTextFor(listOf("YouTube Search")),
-            EnStrings.addYourMusicFoldersDescFor(listOf("YouTube Search", "Bilibili Search")) to ZhHansStrings.addYourMusicFoldersDescFor(listOf("YouTube Search", "Bilibili Search")),
-            EnStrings.foldersFooterHintFor(listOf("YouTube Search")) to ZhHansStrings.foldersFooterHintFor(listOf("YouTube Search")),
+            EnStrings.cloudUrlSupportingTextFor(listOf("Alpha Source")) to ZhHansStrings.cloudUrlSupportingTextFor(listOf("Alpha Source")),
+            EnStrings.addYourMusicFoldersDescFor(listOf("Alpha Source", "Beta Source")) to ZhHansStrings.addYourMusicFoldersDescFor(listOf("Alpha Source", "Beta Source")),
+            EnStrings.foldersFooterHintFor(listOf("Alpha Source")) to ZhHansStrings.foldersFooterHintFor(listOf("Alpha Source")),
             EnStrings.errorUnsupportedCloudUrlFor(emptyList()) to ZhHansStrings.errorUnsupportedCloudUrlFor(emptyList()),
-            EnStrings.errorUnsupportedCloudUrlFor(listOf("YouTube Search")) to ZhHansStrings.errorUnsupportedCloudUrlFor(listOf("YouTube Search")),
+            EnStrings.errorUnsupportedCloudUrlFor(listOf("Alpha Source")) to ZhHansStrings.errorUnsupportedCloudUrlFor(listOf("Alpha Source")),
             EnStrings.selectedCountLabel(3) to ZhHansStrings.selectedCountLabel(3),
             EnStrings.batchTagsUpdatedNotice(1) to ZhHansStrings.batchTagsUpdatedNotice(1),
             EnStrings.batchTagsUpdatedNotice(4) to ZhHansStrings.batchTagsUpdatedNotice(4),
         )
         assertTrue(EnStrings.cloudUrlSupportingTextFor(emptyList()).contains("Google Drive"))
         assertTrue(EnStrings.cloudUrlSupportingTextFor(emptyList()).contains("Extensions"))
-        assertFalse(EnStrings.cloudUrlSupportingTextFor(emptyList()).contains("YouTube"))
-        assertFalse(EnStrings.cloudUrlSupportingTextFor(emptyList()).contains("Bilibili"))
-        assertTrue(EnStrings.cloudUrlSupportingTextFor(listOf("YouTube Search", "Bilibili Search")).contains("YouTube Search"))
-        assertTrue(ZhHansStrings.cloudUrlSupportingTextFor(listOf("YouTube Search")).contains("Google Drive"))
+        assertFalse(EnStrings.cloudUrlSupportingTextFor(emptyList()).contains("Alpha Source"))
+        assertFalse(EnStrings.cloudUrlSupportingTextFor(emptyList()).contains("Beta Source"))
+        assertTrue(EnStrings.cloudUrlSupportingTextFor(listOf("Alpha Source", "Beta Source")).contains("Alpha Source"))
+        assertTrue(ZhHansStrings.cloudUrlSupportingTextFor(listOf("Alpha Source")).contains("Google Drive"))
         formattedPairs.forEach { (en, zh) ->
             assertTrue("EN formatted string blank: $en", en.isNotBlank())
             assertTrue("ZH formatted string blank: $zh", zh.isNotBlank())

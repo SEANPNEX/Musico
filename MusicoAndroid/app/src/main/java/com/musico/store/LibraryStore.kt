@@ -2979,8 +2979,6 @@ class LibraryStore(
         val cloudSource = provider?.cloudSourceSlug
             ?: root.resolvedProviderId
             ?: when (root.kind) {
-                RootKind.CLOUD_YOUTUBE -> CloudSource.YOUTUBE
-                RootKind.CLOUD_BILIBILI -> CloudSource.BILIBILI
                 RootKind.CLOUD_GOOGLE_DRIVE -> CloudSource.GOOGLE_DRIVE
                 else -> root.kind.name.lowercase()
             }
@@ -4406,24 +4404,31 @@ class LibraryStore(
     private fun migrateCloudFolderKeys(roots: List<LibraryRoot>) {
         val cloudRoots = roots.filter { it.kind.isCloud }
         if (cloudRoots.isEmpty()) return
-        val legacySubfolders = listOf(
-            "cloud_youtube",
-            "cloud_bilibili",
+        val knownSubfolders = setOf(
             "cloud_google_drive",
-            "youtube",
-            "bilibili",
             "gdrive",
             "google_drive",
         )
         for (root in cloudRoots) {
             val rootKey = "${root.id}\u001F"
-            for (sub in legacySubfolders) {
-                val legacyKey = "${root.id}\u001F$sub"
+            val matchingOrderKeys = folderTrackOrders.keys.filter { key ->
+                if (!key.startsWith(rootKey)) return@filter false
+                val sub = key.substring(rootKey.length).lowercase()
+                sub in knownSubfolders || (sub.startsWith("cloud_") && !sub.contains('/'))
+            }
+            for (legacyKey in matchingOrderKeys) {
                 folderTrackOrders.remove(legacyKey)?.let { legacyOrder ->
                     if (!folderTrackOrders.containsKey(rootKey)) {
                         folderTrackOrders[rootKey] = legacyOrder
                     }
                 }
+            }
+            val matchingSortKeys = folderSortOrders.keys.filter { key ->
+                if (!key.startsWith(rootKey)) return@filter false
+                val sub = key.substring(rootKey.length).lowercase()
+                sub in knownSubfolders || (sub.startsWith("cloud_") && !sub.contains('/'))
+            }
+            for (legacyKey in matchingSortKeys) {
                 folderSortOrders.remove(legacyKey)?.let { legacySort ->
                     if (!folderSortOrders.containsKey(rootKey)) {
                         folderSortOrders[rootKey] = legacySort
@@ -4471,11 +4476,7 @@ class LibraryStore(
         if (isFlatCloudRoot(root)) {
             if (norm.isEmpty() ||
                 norm.equals(root!!.kind.name, ignoreCase = true) ||
-                norm.equals("cloud_youtube", ignoreCase = true) ||
-                norm.equals("cloud_bilibili", ignoreCase = true) ||
-                norm.equals("cloud_google_drive", ignoreCase = true) ||
-                norm.equals("youtube", ignoreCase = true) ||
-                norm.equals("bilibili", ignoreCase = true) ||
+                (norm.startsWith("cloud_", ignoreCase = true) && !norm.contains('/')) ||
                 norm.equals("gdrive", ignoreCase = true) ||
                 norm.equals("google_drive", ignoreCase = true)
             ) {

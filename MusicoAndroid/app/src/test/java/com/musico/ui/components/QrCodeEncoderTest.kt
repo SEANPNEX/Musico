@@ -35,8 +35,8 @@ class QrCodeEncoderTest {
     }
 
     @Test
-    fun encodesNetEaseQrLoginUrlAndMatchesGoldenHeaderBits() {
-        val url = "https://music.163.com/login?codekey=test-uuid-1234567890"
+    fun encodesQrLoginUrlAndMatchesGoldenHeaderBits() {
+        val url = "https://auth.example.com/login?codekey=test-uuid-1234567890"
         val matrix = QrCodeEncoder.encode(url)
         assertEquals(4, matrix.version)
         assertEquals(33, matrix.size)

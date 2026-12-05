@@ -168,7 +168,7 @@ public sealed class CloudLyricsTests : IDisposable
         Assert.Single(resp.Candidates);
         Assert.Equal(CloudLyricsProviderIds.Lrclib, resp.Candidates[0].ProviderId);
         Assert.Empty(resp.Failures);
-        Assert.DoesNotContain("music.163.com", hostsCalled);
+        Assert.DoesNotContain("lyrics.other.example", hostsCalled);
     }
 
     [Fact]

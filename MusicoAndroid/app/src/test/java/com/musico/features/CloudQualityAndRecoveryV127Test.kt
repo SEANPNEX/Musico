@@ -209,8 +209,9 @@ class CloudQualityAndRecoveryV127Test {
         assertNull(legacyExtState.downloadQualityId)
 
         val legacyRoot = Persistence.json.decodeFromString<LibraryRoot>(
-            """{"id":"r1","name":"Cloud","kind":"CLOUD_YOUTUBE","sourceUrl":"https://youtube.com/playlist?list=PL1"}"""
+            """{"id":"r1","name":"Cloud","kind":"CLOUD_LEGACY","sourceUrl":"https://alpha.example/playlist?list=PL1"}"""
         )
+        assertEquals(RootKind.CLOUD_EXTENSION, legacyRoot.kind)
         assertNull(legacyRoot.streamQualityId)
         assertNull(legacyRoot.downloadQualityId)
     }
@@ -591,7 +592,7 @@ class CloudQualityAndRecoveryV127Test {
 
         var oldExtInstalled = true
         registry.extensionStatusLookup = { pid ->
-            if (pid == "ext.com.old.bili" && oldExtInstalled) {
+            if (pid == "ext.com.old.beta" && oldExtInstalled) {
                 CloudProviderAvailability.AVAILABLE
             } else {
                 CloudProviderAvailability.MISSING
@@ -599,26 +600,26 @@ class CloudQualityAndRecoveryV127Test {
         }
 
         val oldProvider = object : CloudSourceProvider {
-            override val providerId: String = "ext.com.old.bili"
+            override val providerId: String = "ext.com.old.beta"
             override val rootKind: RootKind = RootKind.CLOUD_EXTENSION
             override val cloudSourceSlug: String = providerId
-            override val displayName: String = "Old Bili Ext"
-            override val badgeLabel: String = "OldBili"
+            override val displayName: String = "Old Beta Ext"
+            override val badgeLabel: String = "OldBeta"
             override val isBuiltin: Boolean = false
             override val supportsTree: Boolean = false
             override val supportsCookie: Boolean = true
             override val usesFlatCloudListing: Boolean = true
-            override fun matchesUrlPatternFast(rawInput: String): Boolean = rawInput.contains("bilibili.com")
+            override fun matchesUrlPatternFast(rawInput: String): Boolean = rawInput.contains("beta.example")
             override fun canHandle(rawInput: String): CloudUrlMatch? =
-                if (rawInput.contains("bilibili.com")) CloudUrlMatch(rawInput, remoteId = "fav:42") else null
+                if (rawInput.contains("beta.example")) CloudUrlMatch(rawInput, remoteId = "fav:42") else null
 
             override suspend fun fetchCollection(sourceUrl: String, cookie: String?): CloudPlaylistResult =
                 CloudPlaylistResult(
                     source = providerId,
                     remoteId = "fav:42",
-                    title = "My Bili Fav",
+                    title = "My Beta Fav",
                     tracks = listOf(
-                        CloudTrackMetadata("BV1xx411c7mD", "Track Alpha", "Creator", "My Bili Fav", 120.0),
+                        CloudTrackMetadata("ITEM12345", "Track Alpha", "Creator", "My Beta Fav", 120.0),
                     ),
                 )
 
@@ -632,12 +633,12 @@ class CloudQualityAndRecoveryV127Test {
             ): ResolvedStream = ResolvedStream("https://old.example.com/$remoteTrackId.m4a")
         }
 
-        val newBiliProvider = object : CloudSourceProvider {
-            override val providerId: String = CloudProviderIds.BILIBILI_EXTENSION
+        val newBetaProvider = object : CloudSourceProvider {
+            override val providerId: String = "ext.beta-source"
             override val rootKind: RootKind = RootKind.CLOUD_EXTENSION
             override val cloudSourceSlug: String = providerId
-            override val displayName: String = "Bilibili Search"
-            override val badgeLabel: String = "Bilibili"
+            override val displayName: String = "Beta Source"
+            override val badgeLabel: String = "Beta"
             override val isBuiltin: Boolean = false
             override val supportsTree: Boolean = false
             override val supportsCookie: Boolean = true
@@ -647,17 +648,17 @@ class CloudQualityAndRecoveryV127Test {
                 CloudQualityOption("high", "192k", "192k"),
                 CloudQualityOption("standard", "132k", "132k"),
             )
-            override fun matchesUrlPatternFast(rawInput: String): Boolean = rawInput.contains("bilibili.com")
+            override fun matchesUrlPatternFast(rawInput: String): Boolean = rawInput.contains("beta.example")
             override fun canHandle(rawInput: String): CloudUrlMatch? =
-                if (rawInput.contains("bilibili.com")) CloudUrlMatch(rawInput, remoteId = "fav:42") else null
+                if (rawInput.contains("beta.example")) CloudUrlMatch(rawInput, remoteId = "fav:42") else null
 
             override suspend fun fetchCollection(sourceUrl: String, cookie: String?): CloudPlaylistResult =
                 CloudPlaylistResult(
                     source = providerId,
                     remoteId = "fav:42",
-                    title = "My Bili Fav",
+                    title = "My Beta Fav",
                     tracks = listOf(
-                        CloudTrackMetadata("BV1xx411c7mD", "Track Alpha", "Creator", "My Bili Fav", 120.0),
+                        CloudTrackMetadata("ITEM12345", "Track Alpha", "Creator", "My Beta Fav", 120.0),
                     ),
                 )
 
@@ -674,7 +675,7 @@ class CloudQualityAndRecoveryV127Test {
         val customRegistry = CloudProviderRegistry()
         customRegistry.extensionStatusLookup = registry.extensionStatusLookup
         customRegistry.registerExtensionProvider(oldProvider)
-        customRegistry.registerExtensionProvider(newBiliProvider)
+        customRegistry.registerExtensionProvider(newBetaProvider)
 
         val store = LibraryStore(
             directory = stateDir,
@@ -689,36 +690,36 @@ class CloudQualityAndRecoveryV127Test {
 
         assertTrue(
             store.addCloudRoot(
-                sourceUrl = "https://space.bilibili.com/1/favlist?fid=42",
-                providerIdHint = "ext.com.old.bili",
+                sourceUrl = "https://beta.example/1/favlist?fid=42",
+                providerIdHint = "ext.com.old.beta",
             ).isSuccess,
         )
         val originalRoot = store.state.value.roots.first { it.kind == RootKind.CLOUD_EXTENSION }
         val originalTrack = store.state.value.tracks.first { it.rootId == originalRoot.id }
-        assertEquals("ext.com.old.bili", originalTrack.cloudSource)
+        assertEquals("ext.com.old.beta", originalTrack.cloudSource)
 
-        val playlistId = queueStore.addQueue("Bili Queue")
+        val playlistId = queueStore.addQueue("Beta Queue")
         queueStore.update(playlistId) { it.replace(listOf(originalTrack.id), startAt = 0) }
         val userPlaylistId = store.createPlaylist("Keep Playlist")
         store.addToPlaylist(listOf(originalTrack.id), userPlaylistId)
         store.toggleFavourite(originalTrack.id)
 
-        // Option A: uninstall old extension -> root stays visibly unavailable, compatible Bilibili extension matches URL
+        // Option A: uninstall old extension -> root stays visibly unavailable, compatible Beta extension matches URL
         oldExtInstalled = false
-        customRegistry.unregisterExtensionProvider("ext.com.old.bili")
+        customRegistry.unregisterExtensionProvider("ext.com.old.beta")
         store.refreshAvailability()
 
         assertFalse(store.isAvailable(originalRoot))
         assertEquals(CloudProviderAvailability.MISSING, store.cloudProviderAvailability(originalRoot))
         val compatible = store.compatibleProvidersForRoot(originalRoot)
-        assertTrue(compatible.any { it.providerId == CloudProviderIds.BILIBILI_EXTENSION })
-        assertEquals(CloudProviderIds.BILIBILI_EXTENSION, store.bestCompatibleProviderForRoot(originalRoot)?.providerId)
+        assertTrue(compatible.any { it.providerId == "ext.beta-source" })
+        assertEquals("ext.beta-source", store.bestCompatibleProviderForRoot(originalRoot)?.providerId)
 
-        // Explicit recovery: re-bind to compatible Bilibili extension with quality preferences
+        // Explicit recovery: re-bind to compatible Beta extension with quality preferences
         val rebindRes = store.updateCloudTrackingAddress(
             rootId = originalRoot.id,
-            newSourceUrl = "https://space.bilibili.com/1/favlist?fid=42",
-            providerIdHint = CloudProviderIds.BILIBILI_EXTENSION,
+            newSourceUrl = "https://beta.example/1/favlist?fid=42",
+            providerIdHint = "ext.beta-source",
             streamQualityId = "high",
             downloadQualityId = "highest",
         )
@@ -727,7 +728,7 @@ class CloudQualityAndRecoveryV127Test {
         val reboundRoot = store.state.value.roots.first { it.id == originalRoot.id }
         assertEquals(originalRoot.id, reboundRoot.id)
         assertEquals(RootKind.CLOUD_EXTENSION, reboundRoot.kind)
-        assertEquals(CloudProviderIds.BILIBILI_EXTENSION, reboundRoot.resolvedProviderId)
+        assertEquals("ext.beta-source", reboundRoot.resolvedProviderId)
         assertEquals("high", reboundRoot.streamQualityId)
         assertEquals("highest", reboundRoot.downloadQualityId)
         assertTrue(store.isAvailable(reboundRoot))
@@ -736,8 +737,8 @@ class CloudQualityAndRecoveryV127Test {
         val reboundTracks = store.state.value.tracks.filter { it.rootId == originalRoot.id }
         assertEquals(1, reboundTracks.size)
         val reboundTrack = reboundTracks.single()
-        assertEquals(CloudProviderIds.BILIBILI_EXTENSION, reboundTrack.cloudSource)
-        assertEquals("BV1xx411c7mD", reboundTrack.remoteTrackId)
+        assertEquals("ext.beta-source", reboundTrack.cloudSource)
+        assertEquals("ITEM12345", reboundTrack.remoteTrackId)
         assertNotEquals(originalTrack.id, reboundTrack.id)
         assertEquals(listOf(reboundTrack.id), store.state.value.playlists.first { it.id == userPlaylistId }.trackIds)
         assertTrue(store.isFavourite(reboundTrack.id))
@@ -751,17 +752,17 @@ class CloudQualityAndRecoveryV127Test {
                 id = "src_old",
                 name = "Old",
                 kind = RootKind.CLOUD_EXTENSION,
-                sourceUrl = "https://space.bilibili.com/1/favlist?fid=42",
-                providerId = "ext.com.old.bili",
+                sourceUrl = "https://beta.example/1/favlist?fid=42",
+                providerId = "ext.com.old.beta",
             ),
         )
         assertTrue(addLocal.isSuccess)
         val localRoot = store.state.value.roots.first { it.treeUri?.contains("tracked_local") == true }
         val localRebind = store.updateCloudTrackingAddress(
             rootId = localRoot.id,
-            newSourceUrl = "https://space.bilibili.com/1/favlist?fid=42",
+            newSourceUrl = "https://beta.example/1/favlist?fid=42",
             cookie = "SESSDATA=abc",
-            providerIdHint = CloudProviderIds.BILIBILI_EXTENSION,
+            providerIdHint = "ext.beta-source",
             streamQualityId = "standard",
             downloadQualityId = "highest",
         )
@@ -769,7 +770,7 @@ class CloudQualityAndRecoveryV127Test {
 
         val updatedLocalRoot = store.state.value.roots.first { it.id == localRoot.id }
         assertEquals(RootKind.CLOUD_EXTENSION, updatedLocalRoot.linkedCloudKind)
-        assertEquals(CloudProviderIds.BILIBILI_EXTENSION, updatedLocalRoot.linkedProviderId)
+        assertEquals("ext.beta-source", updatedLocalRoot.linkedProviderId)
         assertEquals("standard", updatedLocalRoot.streamQualityId)
         assertEquals("highest", updatedLocalRoot.downloadQualityId)
         assertEquals("SESSDATA=abc", updatedLocalRoot.cookie)
@@ -777,7 +778,7 @@ class CloudQualityAndRecoveryV127Test {
         val manifest = CloudExporter.loadManifest(localDir)
         assertNotNull(manifest)
         assertEquals(RootKind.CLOUD_EXTENSION.name, manifest!!.cloudKind)
-        assertEquals(CloudProviderIds.BILIBILI_EXTENSION, manifest.providerId)
+        assertEquals("ext.beta-source", manifest.providerId)
         assertEquals("standard", manifest.streamQualityId)
         assertEquals("highest", manifest.downloadQualityId)
     }
@@ -818,17 +819,17 @@ class CloudQualityAndRecoveryV127Test {
                 resolveCalls += 1
                 return if (resolveCalls == 1) {
                     ResolvedStream(
-                        url = "https://pcdn-1.bilivideo.cn/primary.m4s",
+                        url = "https://cdn-1.example.com/primary.m4s",
                         fallbackUrls = listOf(
-                            "https://upos-1.bilivideo.com/fb1.m4s",
-                            "https://upos-2.bilivideo.com/fb2.m4s",
+                            "https://cdn-2.example.com/fb1.m4s",
+                            "https://cdn-3.example.com/fb2.m4s",
                         ),
                         mimeType = "audio/mp4",
                         expiresAtEpochMs = System.currentTimeMillis() + 60_000L,
                     )
                 } else {
                     ResolvedStream(
-                        url = "https://upos-3.bilivideo.com/refreshed.m4s",
+                        url = "https://cdn-4.example.com/refreshed.m4s",
                         fallbackUrls = emptyList(),
                         mimeType = "audio/mp4",
                         expiresAtEpochMs = System.currentTimeMillis() + 60_000L,
@@ -874,23 +875,23 @@ class CloudQualityAndRecoveryV127Test {
             controller.play(listOf(track.id), startAt = 0)
             awaitLoaded()
             assertEquals(1, resolveCalls)
-            assertEquals(listOf("https://pcdn-1.bilivideo.cn/primary.m4s"), engine.loadedStreamUrls)
+            assertEquals(listOf("https://cdn-1.example.com/primary.m4s"), engine.loadedStreamUrls)
 
             // 1st playback error advances to fallbackUrls[0] without re-resolving.
             engine.onPlaybackError?.invoke("HTTP 503")
             assertEquals(1, resolveCalls)
-            assertEquals("https://upos-1.bilivideo.com/fb1.m4s", engine.loadedStreamUrls.last())
+            assertEquals("https://cdn-2.example.com/fb1.m4s", engine.loadedStreamUrls.last())
 
             // 2nd playback error advances to fallbackUrls[1] without re-resolving.
             engine.onPlaybackError?.invoke("HTTP 503")
             assertEquals(1, resolveCalls)
-            assertEquals("https://upos-2.bilivideo.com/fb2.m4s", engine.loadedStreamUrls.last())
+            assertEquals("https://cdn-3.example.com/fb2.m4s", engine.loadedStreamUrls.last())
 
             // 3rd playback error exhausts fallbacks and triggers forceRefresh resolve once.
             engine.onPlaybackError?.invoke("HTTP 503")
             awaitLoaded()
             assertEquals(2, resolveCalls)
-            assertEquals("https://upos-3.bilivideo.com/refreshed.m4s", engine.loadedStreamUrls.last())
+            assertEquals("https://cdn-4.example.com/refreshed.m4s", engine.loadedStreamUrls.last())
         } finally {
             controller.shutdown()
         }

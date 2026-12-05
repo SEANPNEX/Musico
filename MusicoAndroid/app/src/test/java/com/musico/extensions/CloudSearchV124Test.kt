@@ -865,7 +865,7 @@ class CloudSearchV124Test {
             assertTrue(controller.uiState.value.availableSources.isEmpty())
             assertEquals(CloudSearchSource.Local, controller.uiState.value.selectedSource)
 
-            // Built-in providers (YouTube, Bilibili, Google Drive) are NEVER exposed as search sources.
+            // Built-in providers (such as Google Drive) are NEVER exposed as search sources.
             assertTrue(harness.registry.providers.value.any { it.isBuiltin })
             assertTrue(harness.extStore.activeSearchExtensions().isEmpty())
 

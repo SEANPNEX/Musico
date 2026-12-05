@@ -4,31 +4,80 @@ using System.Text.Json.Serialization;
 
 namespace MusicoWindows.Models;
 
+[JsonConverter(typeof(RootKindJsonConverter))]
 public enum RootKind
 {
     Picked,
     AppFolder,
-    CloudYouTube,
-    CloudBilibili,
     CloudGoogleDrive,
     CloudExtension
+}
+
+public sealed class RootKindJsonConverter : JsonConverter<RootKind>
+{
+    public override RootKind Read(ref System.Text.Json.Utf8JsonReader reader, Type typeToConvert, System.Text.Json.JsonSerializerOptions options)
+    {
+        if (reader.TokenType == System.Text.Json.JsonTokenType.String)
+        {
+            string? raw = reader.GetString()?.Trim();
+            if (RootKindExtensions.TryParseCloudOrLegacy(raw, out var parsed))
+            {
+                return parsed;
+            }
+            return RootKind.Picked;
+        }
+        if (reader.TokenType == System.Text.Json.JsonTokenType.Number && reader.TryGetInt32(out int numeric))
+        {
+            return numeric switch
+            {
+                0 => RootKind.Picked,
+                1 => RootKind.AppFolder,
+                2 => RootKind.CloudExtension,
+                3 => RootKind.CloudExtension,
+                4 => RootKind.CloudGoogleDrive,
+                _ => RootKind.CloudExtension
+            };
+        }
+        return RootKind.Picked;
+    }
+
+    public override void Write(System.Text.Json.Utf8JsonWriter writer, RootKind value, System.Text.Json.JsonSerializerOptions options)
+    {
+        writer.WriteStringValue(value.ToString());
+    }
 }
 
 public static class RootKindExtensions
 {
     public static bool IsCloud(this RootKind kind) =>
-        kind is RootKind.CloudYouTube or RootKind.CloudBilibili or RootKind.CloudGoogleDrive or RootKind.CloudExtension;
+        kind is RootKind.CloudGoogleDrive or RootKind.CloudExtension;
 
     public static bool IsLocal(this RootKind kind) =>
         kind is RootKind.Picked or RootKind.AppFolder;
 
     public static string? BuiltinProviderId(this RootKind kind) => kind switch
     {
-        RootKind.CloudYouTube => "builtin.youtube",
-        RootKind.CloudBilibili => "builtin.bilibili",
         RootKind.CloudGoogleDrive => "builtin.gdrive",
         _ => null
     };
+
+    public static bool TryParseCloudOrLegacy(string? raw, out RootKind kind)
+    {
+        kind = RootKind.Picked;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        string trimmed = raw.Trim();
+        if (Enum.TryParse<RootKind>(trimmed, ignoreCase: true, out var parsed))
+        {
+            kind = parsed;
+            return true;
+        }
+        if (trimmed.StartsWith("Cloud", StringComparison.OrdinalIgnoreCase))
+        {
+            kind = RootKind.CloudExtension;
+            return true;
+        }
+        return false;
+    }
 }
 
 public sealed class CloudTrackingInfo

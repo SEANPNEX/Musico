@@ -11,6 +11,9 @@ import com.musico.cloud.CloudStreamPurpose
 import com.musico.cloud.CloudStreamResolver
 import com.musico.cloud.CloudTrackMetadata
 import com.musico.cloud.ResolvedStream
+import com.musico.extensions.CloudProviderRegistry
+import com.musico.extensions.CloudSourceProvider
+import com.musico.extensions.CloudUrlMatch
 import com.musico.model.LibraryRoot
 import com.musico.model.RootKind
 import com.musico.model.Track
@@ -257,6 +260,33 @@ class AudioTagWriterAndSidecarTest {
             }
         }
 
+        val registry = CloudProviderRegistry().apply {
+            registerExtensionProvider(object : CloudSourceProvider {
+                override val providerId: String = "ext.beta-source"
+                override val rootKind: RootKind = RootKind.CLOUD_EXTENSION
+                override val cloudSourceSlug: String = "ext.beta-source"
+                override val displayName: String = "Beta Source"
+                override val badgeLabel: String = "Beta"
+                override val isBuiltin: Boolean = false
+                override val supportsTree: Boolean = false
+                override val supportsCookie: Boolean = true
+                override val usesFlatCloudListing: Boolean = true
+                override fun canHandle(rawInput: String): CloudUrlMatch? =
+                    if (rawInput.contains("beta.example")) CloudUrlMatch(normalizedUrl = rawInput) else null
+                override suspend fun fetchCollection(sourceUrl: String, cookie: String?): CloudPlaylistResult =
+                    CloudPlaylistResult("ext.beta-source", "ITEM12345", "Beta Export", emptyList())
+                override suspend fun resolveStream(
+                    remoteTrackId: String,
+                    relativePath: String?,
+                    cookie: String?,
+                    forceRefresh: Boolean,
+                    quality: String?,
+                    purpose: CloudStreamPurpose,
+                ): ResolvedStream = ResolvedStream("https://cdn.example/$remoteTrackId.flac")
+                override fun artworkHeaders(): Map<String, String> = mapOf("Referer" to "https://beta.example/")
+            })
+        }
+
         val exporter = CloudExporter(
             context = null,
             cloudResolver = resolver,
@@ -264,56 +294,58 @@ class AudioTagWriterAndSidecarTest {
             artworkCache = artworkCache,
             thumbnailCache = thumbnailCache,
             httpClient = httpClient,
+            providerRegistry = registry,
         )
 
-        val biliRoot = LibraryRoot(
-            id = "bili_root",
-            name = "Bili Mix",
-            kind = RootKind.CLOUD_BILIBILI,
-            sourceUrl = "https://www.bilibili.com/video/BV1xx411c7mD",
+        val betaRoot = LibraryRoot(
+            id = "beta_root",
+            name = "Beta Mix",
+            kind = RootKind.CLOUD_EXTENSION,
+            sourceUrl = "https://beta.example/video/ITEM12345",
+            providerId = "ext.beta-source",
         )
         val tracks = listOf(
             Track(
                 id = "t_flac",
-                rootId = biliRoot.id,
-                relativePath = "bili/1",
+                rootId = betaRoot.id,
+                relativePath = "beta/1",
                 title = "Lossless Track",
-                artist = "Bili Artist",
-                album = "Bili Album",
-                albumArtist = "Bili Artist",
+                artist = "Beta Artist",
+                album = "Beta Album",
+                albumArtist = "Beta Artist",
                 durationSec = 120.0,
                 fileSize = 0L,
                 modifiedEpochMs = 0L,
                 dateAddedEpochMs = 1L,
-                cloudSource = CloudSource.BILIBILI,
+                cloudSource = "ext.beta-source",
                 remoteTrackId = "1",
-                remoteArtworkUrl = "https://i0.hdslb.com/bfs/archive/cover.png",
+                remoteArtworkUrl = "https://cdn.example/artwork/cover.png",
             ),
             Track(
                 id = "t_webm",
-                rootId = biliRoot.id,
-                relativePath = "bili/2",
+                rootId = betaRoot.id,
+                relativePath = "beta/2",
                 title = "Opus WebM Track",
-                artist = "Bili Artist",
-                album = "Bili Album",
-                albumArtist = "Bili Artist",
+                artist = "Beta Artist",
+                album = "Beta Album",
+                albumArtist = "Beta Artist",
                 durationSec = 150.0,
                 fileSize = 0L,
                 modifiedEpochMs = 0L,
                 dateAddedEpochMs = 2L,
-                cloudSource = CloudSource.BILIBILI,
+                cloudSource = "ext.beta-source",
                 remoteTrackId = "2",
-                remoteArtworkUrl = "https://i0.hdslb.com/bfs/archive/cover.jpg",
+                remoteArtworkUrl = "https://cdn.example/artwork/cover.jpg",
             ),
         )
 
-        val summary = exporter.exportPlaylist(tracks, biliRoot, exportParent, "Bili Export")
+        val summary = exporter.exportPlaylist(tracks, betaRoot, exportParent, "Beta Export")
         assertEquals(2, summary.savedCount)
         assertEquals(0, summary.failedCount)
 
         val targetDir = summary.targetDir!!
         assertTrue(recordedImageHeaders.isNotEmpty())
-        assertTrue(recordedImageHeaders.all { it["Referer"] == "https://www.bilibili.com/" })
+        assertTrue(recordedImageHeaders.all { it["Referer"] == "https://beta.example/" })
         assertTrue(recordedImageHeaders.all { !it["User-Agent"].isNullOrBlank() })
 
         // Verify FLAC has embedded PNG picture.
@@ -340,17 +372,17 @@ class AudioTagWriterAndSidecarTest {
 
         // Verify updateLocalFolder also tags / writes sidecar for newly added tracks.
         val updateSummary = exporter.updateLocalFolder(
-            root = biliRoot,
+            root = betaRoot,
             targetDir = targetDir,
             fetchPlaylist = { _, _, _ ->
                 CloudPlaylistResult(
-                    source = CloudSource.BILIBILI,
-                    remoteId = "BV1xx411c7mD",
-                    title = "Bili Export",
+                    source = "ext.beta-source",
+                    remoteId = "ITEM12345",
+                    title = "Beta Export",
                     tracks = listOf(
-                        CloudTrackMetadata("1", "Lossless Track", "Bili Artist", "Bili Album", 120.0, artworkUrl = "https://i0.hdslb.com/bfs/archive/cover.png"),
-                        CloudTrackMetadata("2", "Opus WebM Track", "Bili Artist", "Bili Album", 150.0, artworkUrl = "https://i0.hdslb.com/bfs/archive/cover.jpg"),
-                        CloudTrackMetadata("3", "Updated WebM", "Bili Artist", "Bili Album", 180.0, artworkUrl = "https://i0.hdslb.com/bfs/archive/cover.png"),
+                        CloudTrackMetadata("1", "Lossless Track", "Beta Artist", "Beta Album", 120.0, artworkUrl = "https://cdn.example/artwork/cover.png"),
+                        CloudTrackMetadata("2", "Opus WebM Track", "Beta Artist", "Beta Album", 150.0, artworkUrl = "https://cdn.example/artwork/cover.jpg"),
+                        CloudTrackMetadata("3", "Updated WebM", "Beta Artist", "Beta Album", 180.0, artworkUrl = "https://cdn.example/artwork/cover.png"),
                     ),
                 )
             },

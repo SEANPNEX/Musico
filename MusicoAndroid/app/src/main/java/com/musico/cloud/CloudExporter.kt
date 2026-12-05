@@ -224,8 +224,8 @@ class UrlConnectionCloudStreamDownloader(
     ) = withContext(Dispatchers.IO) {
         val meter = if (onBytesProgress != null) TransferSpeedMeter() else null
         val hasAuth = headers.keys.any { it.equals("Authorization", ignoreCase = true) }
-        val isYouTube = headers.keys.any { it.equals("X-YouTube-Client-Name", ignoreCase = true) }
-        if (contentLength != null && contentLength > CHUNK_SIZE_BYTES && (!hasAuth || isYouTube)) {
+        val hasExplicitRange = headers.keys.any { it.equals("Range", ignoreCase = true) }
+        if (contentLength != null && contentLength > CHUNK_SIZE_BYTES && (!hasAuth || hasExplicitRange)) {
             downloadChunked(url, headers, contentLength, output, meter, onBytesProgress)
         } else {
             executeDownloadRequest(
@@ -1659,10 +1659,7 @@ class CloudExporter(
         }
 
         internal fun cloudKindForSource(source: String): RootKind = when {
-            source == CloudSource.YOUTUBE -> RootKind.CLOUD_YOUTUBE
-            source == CloudSource.BILIBILI -> RootKind.CLOUD_BILIBILI
             source == CloudSource.GOOGLE_DRIVE -> RootKind.CLOUD_GOOGLE_DRIVE
-            source.startsWith("ext.") -> RootKind.CLOUD_EXTENSION
             else -> RootKind.CLOUD_EXTENSION
         }
 

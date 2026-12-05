@@ -4,6 +4,7 @@ import com.musico.extensions.CloudProviderIds
 import com.musico.extensions.CloudProviderRegistry
 import com.musico.extensions.CloudSourceProvider
 import com.musico.model.LibraryRoot
+import com.musico.model.RootKind
 import com.musico.model.Track
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -115,11 +116,13 @@ open class CloudStreamResolver(
         val provider = providerRegistry.providerForTrack(track, root)
             ?: run {
                 val pid = root?.resolvedProviderId ?: CloudProviderIds.fromLegacySlug(source)
-                val extPid = CloudProviderIds.legacyExtensionProviderId(pid) ?: pid
-                if (CloudProviderIds.extensionIdFromProviderId(extPid) != null) {
+                if (CloudProviderIds.extensionIdFromProviderId(pid) != null ||
+                    CloudProviderIds.isLegacyRemovedBuiltin(pid) ||
+                    root?.kind == RootKind.CLOUD_EXTENSION
+                ) {
                     throw CloudSourceException(
                         CloudErrorCode.EXTENSION_UNAVAILABLE,
-                        "Extension unavailable for ${track.title} ($extPid)",
+                        "Extension unavailable for ${track.title} (${pid ?: root?.name ?: source})",
                     )
                 }
                 throw IOException("Unsupported cloud source: $source")

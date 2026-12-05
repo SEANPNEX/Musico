@@ -274,7 +274,7 @@ final class CloudFolderRemovalTests: XCTestCase {
             )
         )
         let registry = CloudProviderRegistry()
-        registry.registerExtension(TestYouTubeExtension())
+        registry.registerExtension(TestAlphaExtension())
 
         let seedLibrary = LibraryStore(
             directory: state,
@@ -301,9 +301,9 @@ final class CloudFolderRemovalTests: XCTestCase {
                     artworkURL: nil
                 )
             ],
-            providerID: "ext.youtube-search"
+            providerID: "ext.alpha-source"
         ))
-        try await seedLibrary.addCloudRoot(sourceURL: "https://music.youtube.com/playlist?list=PLext")
+        try await seedLibrary.addCloudRoot(sourceURL: "https://alpha.example/playlist?list=PLext")
 
         let emptyRegistry = CloudProviderRegistry()
         let library = LibraryStore(
@@ -314,7 +314,7 @@ final class CloudFolderRemovalTests: XCTestCase {
             cloudFetcher: sharedFetcher,
             providerRegistry: emptyRegistry,
             extensionAvailability: { pid in
-                pid == "ext.youtube-search" ? .missing(providerID: pid) : .available
+                pid == "ext.alpha-source" ? .missing(providerID: pid) : .available
             },
             artworkDownloader: { _ in nil }
         )
@@ -588,7 +588,7 @@ final class CloudFolderRemovalTests: XCTestCase {
         let docs = makeTempDir()
         let registry = CloudProviderRegistry()
         if registerExtensionInStore {
-            registry.registerExtension(TestYouTubeExtension())
+            registry.registerExtension(TestAlphaExtension())
         }
 
         let paths = customPaths ?? (1...trackCount).map { idx in
@@ -611,7 +611,7 @@ final class CloudFolderRemovalTests: XCTestCase {
             remoteID: kind == .cloudGoogleDrive ? "drive-folder-1" : "PLtest123",
             title: "Cloud Folder",
             tracks: items,
-            providerID: kind == .cloudGoogleDrive ? BuiltInProviderID.googleDrive : "ext.youtube-search"
+            providerID: kind == .cloudGoogleDrive ? BuiltInProviderID.googleDrive : "ext.alpha-source"
         )
         let fetcher = DelayedCloudFetcher(result: result)
         let library = LibraryStore(
@@ -627,7 +627,7 @@ final class CloudFolderRemovalTests: XCTestCase {
         if kind == .cloudGoogleDrive {
             try await library.addCloudRoot(sourceURL: "https://drive.google.com/drive/folders/drive-folder-1")
         } else if registerExtensionInStore {
-            try await library.addCloudRoot(sourceURL: "https://music.youtube.com/playlist?list=PLtest123")
+            try await library.addCloudRoot(sourceURL: "https://alpha.example/playlist?list=PLtest123")
         }
 
         let queues = QueueStore(directory: state)
@@ -795,12 +795,12 @@ private struct ObservedTrackRowsHost: View {
     }
 }
 
-private struct TestYouTubeExtension: CloudSourceProvider {
-    let id = "ext.youtube-search"
-    let displayName = "YouTube Search"
-    let badgeLabel = "YouTube"
+private struct TestAlphaExtension: CloudSourceProvider {
+    let id = "ext.alpha-source"
+    let displayName = "Alpha Source"
+    let badgeLabel = "Alpha"
     let rootKind = LibraryRoot.Kind.cloudExtension
-    let trackCloudSource = "ext.youtube-search"
+    let trackCloudSource = "ext.alpha-source"
     let supportsTree = false
     let supportsCookie = true
     var availableQualities: [CloudQualityOption] { [] }
@@ -810,7 +810,7 @@ private struct TestYouTubeExtension: CloudSourceProvider {
     func canHandle(rawText: String, extractedURL: String) -> CloudMatchResult? {
         let candidate = extractedURL.isEmpty ? rawText : extractedURL
         let lower = candidate.lowercased()
-        guard lower.contains("youtube.com") || lower.contains("youtu.be") else { return nil }
+        guard lower.contains("alpha.example") || lower.contains("a.example") else { return nil }
         return CloudMatchResult(
             providerID: id,
             kind: .cloudExtension,
@@ -822,7 +822,7 @@ private struct TestYouTubeExtension: CloudSourceProvider {
     }
 
     func fetchCollection(sourceURL: String, cookie: String?) async throws -> CloudPlaylistResult {
-        CloudPlaylistResult(kind: .cloudExtension, remoteID: "PLtest123", title: "Test YT", tracks: [], providerID: id)
+        CloudPlaylistResult(kind: .cloudExtension, remoteID: "PLtest123", title: "Test Alpha", tracks: [], providerID: id)
     }
 
     func resolveStream(track: Track, root: LibraryRoot?, forceRefresh: Bool) async throws -> CloudStreamResult {

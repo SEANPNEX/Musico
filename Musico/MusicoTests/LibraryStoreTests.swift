@@ -443,11 +443,11 @@ final class LibraryStoreTests: XCTestCase {
                     artworkURL: nil
                 )
             ],
-            providerID: "ext.youtube-search"
+            providerID: "ext.alpha-source"
         )))
 
         let registry = CloudProviderRegistry()
-        registry.registerExtension(LibraryTestYouTubeExtension())
+        registry.registerExtension(LibraryTestAlphaExtension())
 
         let store = LibraryStore(
             directory: state,
@@ -459,7 +459,7 @@ final class LibraryStoreTests: XCTestCase {
             artworkDownloader: { _ in png }
         )
 
-        try await store.addCloudRoot(sourceURL: "https://music.youtube.com/playlist?list=PLcloud123")
+        try await store.addCloudRoot(sourceURL: "https://alpha.example/playlist?list=PLcloud123")
         XCTAssertEqual(store.roots.count, 2)
         let cloudRoot = try XCTUnwrap(store.roots.last)
         XCTAssertEqual(cloudRoot.kind, .cloudExtension)
@@ -472,7 +472,7 @@ final class LibraryStoreTests: XCTestCase {
 
         // Duplicate cloud root is rejected.
         do {
-            try await store.addCloudRoot(sourceURL: "https://www.youtube.com/playlist?list=PLcloud123")
+            try await store.addCloudRoot(sourceURL: "https://www.alpha.example/playlist?list=PLcloud123")
             XCTFail("Expected duplicateRoot error")
         } catch {}
 
@@ -529,7 +529,7 @@ final class LibraryStoreTests: XCTestCase {
                     artworkURL: nil
                 )
             ],
-            providerID: "ext.youtube-search"
+            providerID: "ext.alpha-source"
         ))
         await relaunched.rescan()
         XCTAssertNil(relaunched.cloudSyncErrors[cloudRoot.id])
@@ -652,11 +652,12 @@ final class LibraryStoreTests: XCTestCase {
         let cloudA = LibraryRoot(
             id: UUID(),
             name: "Cloud A",
-            kind: .cloudYouTube,
+            kind: .cloudExtension,
             bookmark: nil,
-            sourceURL: "https://music.youtube.com/playlist?list=PLchildA",
+            sourceURL: "https://alpha.example/playlist?list=PLchildA",
             remoteID: "PLchildA",
-            cookie: "COOKIE_A"
+            cookie: "COOKIE_A",
+            providerID: "ext.alpha-source"
         )
         store.attachCloudTracking(toFolderURL: childA, from: cloudA)
         store.removeSubfolder(rootID: rootA.id, path: "Excluded")
@@ -691,9 +692,9 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertNil(store.root(rootB.id))
 
         let migratedA = try XCTUnwrap(store.cloudTracking(rootID: parentRoot.id, path: "ChildA"))
-        XCTAssertEqual(migratedA.sourceURL, "https://music.youtube.com/playlist?list=PLchildA")
+        XCTAssertEqual(migratedA.sourceURL, "https://alpha.example/playlist?list=PLchildA")
         XCTAssertEqual(migratedA.cookie, "COOKIE_A")
-        XCTAssertEqual(migratedA.cloudKind, .cloudYouTube)
+        XCTAssertEqual(migratedA.cloudKind, .cloudExtension)
 
         // Excluded subfolder stayed excluded; non-excluded tracks migrated cleanly.
         let paths = Set(store.tracks.map(\.relativePath))
@@ -708,7 +709,7 @@ final class LibraryStoreTests: XCTestCase {
         touch("root.mp3", in: parentDir)
 
         let registry = CloudProviderRegistry()
-        registry.registerExtension(LibraryTestYouTubeExtension())
+        registry.registerExtension(LibraryTestAlphaExtension())
         let fetcher = MutableCloudFetcher(result: .success(CloudPlaylistResult(
             kind: .cloudExtension,
             remoteID: "PLnew",
@@ -716,7 +717,7 @@ final class LibraryStoreTests: XCTestCase {
             tracks: [
                 CloudTrackInfo(remoteTrackID: "v1", relativePath: "v1", title: "Existing", artist: "A", album: "Al", trackNumber: 1, duration: 10, artworkURL: nil)
             ],
-            providerID: "ext.youtube-search"
+            providerID: "ext.alpha-source"
         )))
         let store = LibraryStore(
             directory: state,
@@ -739,11 +740,12 @@ final class LibraryStoreTests: XCTestCase {
         let cloudRoot = LibraryRoot(
             id: UUID(),
             name: "Cloud Mix",
-            kind: .cloudYouTube,
+            kind: .cloudExtension,
             bookmark: nil,
-            sourceURL: "https://music.youtube.com/playlist?list=PLold",
+            sourceURL: "https://alpha.example/playlist?list=PLold",
             remoteID: "PLold",
-            cookie: "C1"
+            cookie: "C1",
+            providerID: "ext.alpha-source"
         )
         var syncedQueues: [(String, [String])] = []
         store.onFolderAdded = { name, ids in syncedQueues.append((name, ids)) }
@@ -755,86 +757,88 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(syncedQueues.last?.0, "OldMix")
         XCTAssertEqual(syncedQueues.last?.1.count, 1)
         let subTracking = try XCTUnwrap(store.cloudTracking(rootID: parentRoot.id, path: "Exports/OldMix"))
-        XCTAssertEqual(subTracking.sourceURL, "https://music.youtube.com/playlist?list=PLold")
+        XCTAssertEqual(subTracking.sourceURL, "https://alpha.example/playlist?list=PLold")
 
         // Write external manifest into another subfolder and verify scanOnce discovers it.
-        let externalSub = parentDir.appendingPathComponent("ExternalBili")
+        let externalSub = parentDir.appendingPathComponent("ExternalBeta")
         try FileManager.default.createDirectory(at: externalSub, withIntermediateDirectories: true)
         let extManifest = CloudFolderManifest(
-            sourceURL: "https://www.bilibili.com/video/BV1xx411c7mD",
-            remoteID: "BV1xx411c7mD",
-            cloudKind: .cloudBilibili,
+            sourceURL: "https://beta.example/video/ITEM12345",
+            remoteID: "ITEM12345",
+            cloudKind: .cloudExtension,
             lastSyncedEpochMs: Int64(Date().timeIntervalSince1970 * 1000),
-            tracks: [:]
+            tracks: [:],
+            providerID: "ext.beta-source"
         )
         try CloudExporter.saveManifest(extManifest, in: externalSub)
         await store.rescan()
-        let discovered = try XCTUnwrap(store.cloudTracking(rootID: parentRoot.id, path: "ExternalBili"))
-        XCTAssertEqual(discovered.cloudKind, .cloudBilibili)
+        let discovered = try XCTUnwrap(store.cloudTracking(rootID: parentRoot.id, path: "ExternalBeta"))
+        XCTAssertEqual(discovered.cloudKind, .cloudExtension)
 
         // Update cloud tracking address (rejects invalid URL, accepts valid URL, persists store & manifest).
         XCTAssertThrowsError(try store.updateCloudTrackingAddress(
             rootID: parentRoot.id,
-            path: "ExternalBili",
+            path: "ExternalBeta",
             sourceURL: "not-a-cloud-url",
             cookie: nil
         ))
         try store.updateCloudTrackingAddress(
             rootID: parentRoot.id,
-            path: "ExternalBili",
-            sourceURL: "https://music.youtube.com/playlist?list=PLedited123",
+            path: "ExternalBeta",
+            sourceURL: "https://alpha.example/playlist?list=PLedited123",
             cookie: "SID=new"
         )
-        let editedTracking = try XCTUnwrap(store.cloudTracking(rootID: parentRoot.id, path: "ExternalBili"))
-        XCTAssertEqual(editedTracking.sourceURL, "https://music.youtube.com/playlist?list=PLedited123")
+        let editedTracking = try XCTUnwrap(store.cloudTracking(rootID: parentRoot.id, path: "ExternalBeta"))
+        XCTAssertEqual(editedTracking.sourceURL, "https://alpha.example/playlist?list=PLedited123")
         XCTAssertEqual(editedTracking.cloudKind, .cloudExtension)
-        XCTAssertEqual(editedTracking.resolvedProviderID, "ext.youtube-search")
+        XCTAssertEqual(editedTracking.resolvedProviderID, "ext.alpha-source")
         XCTAssertEqual(editedTracking.cookie, "SID=new")
 
         let diskManifestAfterEdit = try XCTUnwrap(CloudExporter.loadManifest(in: externalSub))
-        XCTAssertEqual(diskManifestAfterEdit.sourceURL, "https://music.youtube.com/playlist?list=PLedited123")
+        XCTAssertEqual(diskManifestAfterEdit.sourceURL, "https://alpha.example/playlist?list=PLedited123")
         XCTAssertEqual(diskManifestAfterEdit.cloudKind, .cloudExtension)
 
-        // Write a stale manifest with OLD URL & timestamp in ExternalBili and verify rescan preserves newer edited store tracking AND updateTrackedLocalRoot prefers edited tracking.
+        // Write a stale manifest with OLD URL & timestamp in ExternalBeta and verify rescan preserves newer edited store tracking AND updateTrackedLocalRoot prefers edited tracking.
         let staleManifest = CloudFolderManifest(
-            sourceURL: "https://www.bilibili.com/video/BV1stale",
-            remoteID: "BV1stale",
-            cloudKind: .cloudBilibili,
+            sourceURL: "https://beta.example/video/ITEMstale",
+            remoteID: "ITEMstale",
+            cloudKind: .cloudExtension,
             lastSyncedEpochMs: 1_000,
-            tracks: ["v1": "Existing.m4a"]
+            tracks: ["v1": "Existing.m4a"],
+            providerID: "ext.beta-source"
         )
         touch("Existing.m4a", in: externalSub)
         try CloudExporter.saveManifest(staleManifest, in: externalSub)
         await store.rescan()
-        XCTAssertEqual(store.cloudTracking(rootID: parentRoot.id, path: "ExternalBili")?.sourceURL, "https://music.youtube.com/playlist?list=PLedited123")
+        XCTAssertEqual(store.cloudTracking(rootID: parentRoot.id, path: "ExternalBeta")?.sourceURL, "https://alpha.example/playlist?list=PLedited123")
 
-        let update = try await store.updateTrackedLocalRoot(parentRoot.id, path: "ExternalBili")
-        XCTAssertEqual(fetcher.recordedSources.last, "https://music.youtube.com/playlist?list=PLedited123")
+        let update = try await store.updateTrackedLocalRoot(parentRoot.id, path: "ExternalBeta")
+        XCTAssertEqual(fetcher.recordedSources.last, "https://alpha.example/playlist?list=PLedited123")
         XCTAssertEqual(fetcher.recordedCookies.last ?? nil, "SID=new")
         XCTAssertEqual(update.skippedCount, 1)
-        XCTAssertEqual(CloudExporter.loadManifest(in: externalSub)?.sourceURL, "https://music.youtube.com/playlist?list=PLedited123")
+        XCTAssertEqual(CloudExporter.loadManifest(in: externalSub)?.sourceURL, "https://alpha.example/playlist?list=PLedited123")
 
-        // Delete ExternalBili folder from disk -> rescan prunes its trackedSubfolders entry.
+        // Delete ExternalBeta folder from disk -> rescan prunes its trackedSubfolders entry.
         try FileManager.default.removeItem(at: externalSub)
         await store.rescan()
-        XCTAssertNil(store.cloudTracking(rootID: parentRoot.id, path: "ExternalBili"))
+        XCTAssertNil(store.cloudTracking(rootID: parentRoot.id, path: "ExternalBeta"))
     }
 
     func testCloudFolderSafeRebindingAndOptionAOrphanedRecovery() async throws {
         let dir = makeTempDir()
         let docs = makeTempDir()
         let registry = CloudProviderRegistry()
-        registry.registerExtension(LibraryTestYouTubeExtension())
+        registry.registerExtension(LibraryTestAlphaExtension())
 
         // Backward-compatible LibraryRoot decoding without streamQualityID/downloadQualityID
         let legacyRootJSON = """
         {
           "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-          "name": "Orphaned YT",
+          "name": "Orphaned Alpha",
           "kind": "cloudExtension",
-          "sourceURL": "https://music.youtube.com/playlist?list=PLorphan1",
+          "sourceURL": "https://alpha.example/playlist?list=PLorphan1",
           "remoteID": "PLorphan1",
-          "providerID": "ext.missing-yt"
+          "providerID": "ext.missing-alpha"
         }
         """
         let decodedRoot = try JSONDecoder().decode(LibraryRoot.self, from: Data(legacyRootJSON.utf8))
@@ -858,7 +862,7 @@ final class LibraryStoreTests: XCTestCase {
             modified: Date(),
             hasEmbeddedLyrics: false,
             dateAdded: Date(),
-            cloudSource: "ext.missing-yt",
+            cloudSource: "ext.missing-alpha",
             remoteTrackID: "vid-1"
         )
         try Persistence.save(SavedLib(roots: [decodedRoot], tracks: [orphanTrack]), to: dir.appendingPathComponent("library.json"))
@@ -866,7 +870,7 @@ final class LibraryStoreTests: XCTestCase {
         let fetcher = MutableCloudFetcher(result: .success(CloudPlaylistResult(
             kind: .cloudExtension,
             remoteID: "PLorphan1",
-            title: "Recovered YT",
+            title: "Recovered Alpha",
             tracks: [
                 CloudTrackInfo(
                     remoteTrackID: "vid-1",
@@ -879,7 +883,7 @@ final class LibraryStoreTests: XCTestCase {
                     artworkURL: nil
                 )
             ],
-            providerID: "ext.youtube-search"
+            providerID: "ext.alpha-source"
         )))
 
         let store = LibraryStore(
@@ -894,23 +898,23 @@ final class LibraryStoreTests: XCTestCase {
         )
 
         let orphanRoot = try XCTUnwrap(store.root(decodedRoot.id))
-        XCTAssertEqual(store.cloudExtensionAvailability(for: orphanRoot), .missing(providerID: "ext.missing-yt"))
+        XCTAssertEqual(store.cloudExtensionAvailability(for: orphanRoot), .missing(providerID: "ext.missing-alpha"))
         XCTAssertFalse(store.isAvailable(orphanRoot))
 
-        // Option A: compatibleProviders finds installed YouTube extension matching sourceURL
+        // Option A: compatibleProviders finds installed Alpha extension matching sourceURL
         let compatible = store.compatibleProviders(for: orphanRoot)
-        XCTAssertEqual(compatible.map(\.id), ["ext.youtube-search"])
+        XCTAssertEqual(compatible.map(\.id), ["ext.alpha-source"])
 
         let playlistID = store.createPlaylist(name: "Saved Mix")
         store.add([orphanTrack.id], toPlaylist: playlistID)
         store.toggleFavourite(orphanTrack.id)
 
-        // Safe re-binding to ext.youtube-search keeps root.id, updates kind/provider/qualities, and triggers clean re-sync
+        // Safe re-binding to ext.alpha-source keeps root.id, updates kind/provider/qualities, and triggers clean re-sync
         try await store.rebindCloudRoot(
             orphanRoot.id,
-            sourceURL: "https://music.youtube.com/playlist?list=PLorphan1",
+            sourceURL: "https://alpha.example/playlist?list=PLorphan1",
             cookie: "CONSENT=YES",
-            preferredProviderID: "ext.youtube-search",
+            preferredProviderID: "ext.alpha-source",
             streamQualityID: "high",
             downloadQualityID: "highest"
         )
@@ -918,14 +922,14 @@ final class LibraryStoreTests: XCTestCase {
         let rebound = try XCTUnwrap(store.root(orphanRoot.id))
         XCTAssertEqual(rebound.id, orphanRoot.id)
         XCTAssertEqual(rebound.kind, .cloudExtension)
-        XCTAssertEqual(rebound.resolvedProviderID, "ext.youtube-search")
+        XCTAssertEqual(rebound.resolvedProviderID, "ext.alpha-source")
         XCTAssertEqual(rebound.cookie, "CONSENT=YES")
         XCTAssertEqual(rebound.streamQualityID, "high")
         XCTAssertEqual(rebound.downloadQualityID, "highest")
         XCTAssertTrue(store.isAvailable(rebound))
 
         let syncedTrack = try XCTUnwrap(store.tracks.first { $0.rootID == orphanRoot.id })
-        XCTAssertEqual(syncedTrack.cloudSource, "ext.youtube-search")
+        XCTAssertEqual(syncedTrack.cloudSource, "ext.alpha-source")
         XCTAssertEqual(syncedTrack.remoteTrackID, "vid-1")
         XCTAssertEqual(syncedTrack.title, "Recovered Song")
         XCTAssertEqual(store.playlists.first { $0.id == playlistID }?.trackIDs, [syncedTrack.id])
@@ -1013,7 +1017,7 @@ final class LibraryStoreTests: XCTestCase {
 
     func testMergeCloudRootIntoStandaloneLocalFolderPreservesPositionAndRemapsAllUserState() async throws {
         let registry = CloudProviderRegistry()
-        registry.registerExtension(LibraryTestYouTubeExtension())
+        registry.registerExtension(LibraryTestAlphaExtension())
 
         let fetcher = StubCloudFetcher(result: .success(CloudPlaylistResult(
             kind: .cloudExtension,
@@ -1023,7 +1027,7 @@ final class LibraryStoreTests: XCTestCase {
                 CloudTrackInfo(remoteTrackID: "r1", relativePath: "r1", title: "Alpha Song", artist: "Art A", album: "Alb", trackNumber: 1, duration: 120, artworkURL: nil),
                 CloudTrackInfo(remoteTrackID: "r2", relativePath: "r2", title: "Beta Song", artist: "Art B", album: "Alb", trackNumber: 2, duration: 140, artworkURL: nil)
             ],
-            providerID: "ext.youtube-search"
+            providerID: "ext.alpha-source"
         )))
         let store = LibraryStore(
             directory: state,
@@ -1035,7 +1039,7 @@ final class LibraryStoreTests: XCTestCase {
             artworkDownloader: { _ in nil }
         )
 
-        try await store.addCloudRoot(sourceURL: "https://music.youtube.com/playlist?list=PLmergeA")
+        try await store.addCloudRoot(sourceURL: "https://alpha.example/playlist?list=PLmergeA")
         let cloudA = try XCTUnwrap(store.roots.last)
 
         fetcher.result = .success(CloudPlaylistResult(
@@ -1084,7 +1088,7 @@ final class LibraryStoreTests: XCTestCase {
         touch("Alpha Song.m4a", in: standaloneDest)
         touch("Beta Song.m4a", in: standaloneDest)
         let manifest = CloudFolderManifest(
-            sourceURL: "https://music.youtube.com/playlist?list=PLmergeA",
+            sourceURL: "https://alpha.example/playlist?list=PLmergeA",
             remoteID: "PLmergeA",
             cloudKind: .cloudExtension,
             lastSyncedEpochMs: 1_700_000_200_000,
@@ -1092,7 +1096,7 @@ final class LibraryStoreTests: XCTestCase {
                 "r1": "Alpha Song.m4a",
                 "r2": "Beta Song.m4a"
             ],
-            providerID: "ext.youtube-search"
+            providerID: "ext.alpha-source"
         )
         try CloudExporter.saveManifest(manifest, in: standaloneDest)
 
@@ -1104,8 +1108,8 @@ final class LibraryStoreTests: XCTestCase {
         let mergedLocalRoot = store.roots[1]
         XCTAssertEqual(mergedLocalRoot.kind, .picked)
         XCTAssertEqual(store.roots[2].id, cloudB.id)
-        XCTAssertEqual(mergedLocalRoot.linkedProviderID, "ext.youtube-search")
-        XCTAssertEqual(mergedLocalRoot.sourceURL, "https://music.youtube.com/playlist?list=PLmergeA")
+        XCTAssertEqual(mergedLocalRoot.linkedProviderID, "ext.alpha-source")
+        XCTAssertEqual(mergedLocalRoot.sourceURL, "https://alpha.example/playlist?list=PLmergeA")
         XCTAssertEqual(store.mergedFolderRedirects[cloudA.id], FolderRef(root: mergedLocalRoot.id, path: ""))
 
         let local1 = try XCTUnwrap(store.tracks.first { $0.rootID == mergedLocalRoot.id && $0.relativePath == "Alpha Song.m4a" })
@@ -1134,7 +1138,7 @@ final class LibraryStoreTests: XCTestCase {
         let sampleData = try Data(contentsOf: fixture)
 
         let registry = CloudProviderRegistry()
-        registry.registerExtension(LibraryTestYouTubeExtension())
+        registry.registerExtension(LibraryTestAlphaExtension())
 
         let fetcher = StubCloudFetcher(result: .success(CloudPlaylistResult(
             kind: .cloudExtension,
@@ -1144,7 +1148,7 @@ final class LibraryStoreTests: XCTestCase {
                 CloudTrackInfo(remoteTrackID: "r1", relativePath: "r1", title: "Alpha Song", artist: "Art A", album: "Partial Mix", trackNumber: 1, duration: 58, artworkURL: nil),
                 CloudTrackInfo(remoteTrackID: "r2", relativePath: "r2", title: "Beta Song", artist: "Art B", album: "Partial Mix", trackNumber: 2, duration: 58, artworkURL: nil)
             ],
-            providerID: "ext.youtube-search"
+            providerID: "ext.alpha-source"
         )))
         let store = LibraryStore(
             directory: state,
@@ -1159,7 +1163,7 @@ final class LibraryStoreTests: XCTestCase {
         var removedIDs = Set<String>()
         store.onTracksRemoved = { removedIDs.formUnion($0) }
 
-        try await store.addCloudRoot(sourceURL: "https://music.youtube.com/playlist?list=PLpartialMerge")
+        try await store.addCloudRoot(sourceURL: "https://alpha.example/playlist?list=PLpartialMerge")
         let cloudRoot = try XCTUnwrap(store.roots.last)
         let c1 = try XCTUnwrap(store.tracks.first { $0.rootID == cloudRoot.id && $0.remoteTrackID == "r1" })
         let c2 = try XCTUnwrap(store.tracks.first { $0.rootID == cloudRoot.id && $0.remoteTrackID == "r2" })
@@ -1478,7 +1482,7 @@ final class LibraryStoreTests: XCTestCase {
         let origMp3Art = try XCTUnwrap(origMp3Meta.artwork)
 
         let registry = CloudProviderRegistry()
-        registry.registerExtension(LibraryTestYouTubeExtension())
+        registry.registerExtension(LibraryTestAlphaExtension())
         let fetcher = StubCloudFetcher(result: .success(CloudPlaylistResult(
             kind: .cloudExtension,
             remoteID: "PLbatch",
@@ -1486,7 +1490,7 @@ final class LibraryStoreTests: XCTestCase {
             tracks: [
                 CloudTrackInfo(remoteTrackID: "c1", relativePath: "c1", title: "Cloud Song", artist: "Old Cloud Artist", album: "Old Cloud Album", trackNumber: 1, duration: 150, artworkURL: nil)
             ],
-            providerID: "ext.youtube-search"
+            providerID: "ext.alpha-source"
         )))
 
         let artworkCache = ArtworkCache(directory: state.appendingPathComponent("Artwork"))
@@ -1500,7 +1504,7 @@ final class LibraryStoreTests: XCTestCase {
             artworkDownloader: { _ in nil }
         )
         await store.rescan()
-        try await store.addCloudRoot(sourceURL: "https://music.youtube.com/playlist?list=PLbatch")
+        try await store.addCloudRoot(sourceURL: "https://alpha.example/playlist?list=PLbatch")
 
         let tFlac = try XCTUnwrap(store.tracks.first { $0.relativePath == "batch1.flac" })
         let tMp3 = try XCTUnwrap(store.tracks.first { $0.relativePath == "batch2.mp3" })
@@ -1521,7 +1525,7 @@ final class LibraryStoreTests: XCTestCase {
 
         // Ephemeral track IDs must be ignored cleanly.
         let ephemeralTrack = Track.makeEphemeral(
-            extensionID: "youtube-search",
+            extensionID: "alpha-source",
             info: CloudTrackInfo(remoteTrackID: "eph-1", relativePath: "eph-1", title: "Eph", artist: "EphArt", album: "EphAlb", trackNumber: nil, duration: 60, artworkURL: nil)
         )
         store.registerEphemeralTracks([ephemeralTrack])
@@ -1610,12 +1614,12 @@ final class LibraryStoreTests: XCTestCase {
     }
 }
 
-private struct LibraryTestYouTubeExtension: CloudSourceProvider {
-    let id = "ext.youtube-search"
-    let displayName = "YouTube Search"
-    let badgeLabel = "YouTube"
+private struct LibraryTestAlphaExtension: CloudSourceProvider {
+    let id = "ext.alpha-source"
+    let displayName = "Alpha Source"
+    let badgeLabel = "Alpha"
     let rootKind = LibraryRoot.Kind.cloudExtension
-    let trackCloudSource = "ext.youtube-search"
+    let trackCloudSource = "ext.alpha-source"
     let supportsTree = false
     let supportsCookie = true
     var availableQualities: [CloudQualityOption] {
@@ -1631,7 +1635,7 @@ private struct LibraryTestYouTubeExtension: CloudSourceProvider {
     func canHandle(rawText: String, extractedURL: String) -> CloudMatchResult? {
         let candidate = extractedURL.isEmpty ? rawText : extractedURL
         let lower = candidate.lowercased()
-        guard lower.contains("youtube.com") || lower.contains("youtu.be") else { return nil }
+        guard lower.contains("alpha.example") || lower.contains("a.example") else { return nil }
         return CloudMatchResult(
             providerID: id,
             kind: .cloudExtension,
@@ -1643,11 +1647,11 @@ private struct LibraryTestYouTubeExtension: CloudSourceProvider {
     }
 
     func fetchCollection(sourceURL: String, cookie: String?) async throws -> CloudPlaylistResult {
-        CloudPlaylistResult(kind: .cloudExtension, remoteID: "PLedited123", title: "YT", tracks: [], providerID: id)
+        CloudPlaylistResult(kind: .cloudExtension, remoteID: "PLedited123", title: "Alpha", tracks: [], providerID: id)
     }
 
     func resolveStream(track: Track, root: LibraryRoot?, forceRefresh: Bool) async throws -> CloudStreamResult {
-        CloudStreamResult(url: URL(string: "https://cdn.example/yt.m4a")!, headers: [:], fileExtension: "m4a", expiresAt: Date().addingTimeInterval(600))
+        CloudStreamResult(url: URL(string: "https://cdn.example/alpha.m4a")!, headers: [:], fileExtension: "m4a", expiresAt: Date().addingTimeInterval(600))
     }
 }
 

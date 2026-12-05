@@ -230,11 +230,11 @@ class PlayHistoryStoreTest {
     @Test
     fun remapTracksMergesCountsTakesMaxTimestampIgnoresEphemeralAndPersists() {
         val store = PlayHistoryStore(dir)
-        val cloudA = Track.makeId("cloud_root", "youtube/vid1")
-        val cloudB = Track.makeId("cloud_root", "youtube/vid2")
+        val cloudA = Track.makeId("cloud_root", "ext.alpha-source/vid1")
+        val cloudB = Track.makeId("cloud_root", "ext.alpha-source/vid2")
         val localA = Track.makeId("local_root", "Song 1.m4a")
         val localB = Track.makeId("local_root", "Song 2.m4a")
-        val ephId = Track.makeEphemeralId("youtube-search", "vid1")
+        val ephId = Track.makeEphemeralId("alpha-source", "vid1")
 
         store.recordPlay(cloudA, now - 5 * day)
         store.recordPlay(cloudA, now - 2 * day) // count=2, last=now-2d

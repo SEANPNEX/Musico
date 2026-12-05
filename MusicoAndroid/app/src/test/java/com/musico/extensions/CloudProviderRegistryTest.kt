@@ -117,22 +117,22 @@ class CloudProviderRegistryTest {
     }
 
     @Test
-    fun v1113LibraryJsonCompatibilityMapsBuiltinProvidersImplicitly() {
+    fun v1113LibraryJsonCompatibilityMapsLegacyCloudKindsGenerically() {
         val v1113Json = """
             {
               "roots": [
                 {
-                  "id": "yt-root",
-                  "name": "My YouTube Mix",
-                  "kind": "CLOUD_YOUTUBE",
-                  "sourceUrl": "https://music.youtube.com/playlist?list=PL123",
+                  "id": "alpha-root",
+                  "name": "My Alpha Mix",
+                  "kind": "CLOUD_LEGACY_ALPHA",
+                  "sourceUrl": "https://alpha.example/playlist?list=PL123",
                   "remoteId": "PL123"
                 },
                 {
-                  "id": "bili-root",
-                  "name": "Bili Fav",
-                  "kind": "CLOUD_BILIBILI",
-                  "sourceUrl": "https://space.bilibili.com/1/favlist?fid=42",
+                  "id": "beta-root",
+                  "name": "Beta Fav",
+                  "kind": "CLOUD_LEGACY_BETA",
+                  "sourceUrl": "https://beta.example/1/favlist?fid=42",
                   "remoteId": "fav:42"
                 },
                 {
@@ -147,13 +147,13 @@ class CloudProviderRegistryTest {
                   "name": "Saved Local",
                   "kind": "PICKED",
                   "treeUri": "file:///tmp/music",
-                  "sourceUrl": "https://music.youtube.com/playlist?list=PL999",
-                  "linkedCloudKind": "CLOUD_YOUTUBE",
+                  "sourceUrl": "https://alpha.example/playlist?list=PL999",
+                  "linkedCloudKind": "CLOUD_LEGACY_ALPHA",
                   "trackedSubfolders": {
                     "Sub": {
-                      "sourceUrl": "https://www.bilibili.com/video/BV1xx411c7mD",
-                      "remoteId": "BV1xx411c7mD",
-                      "cloudKind": "CLOUD_BILIBILI"
+                      "sourceUrl": "https://beta.example/video/ITEM12345",
+                      "remoteId": "ITEM12345",
+                      "cloudKind": "CLOUD_LEGACY_BETA"
                     }
                   }
                 }
@@ -175,60 +175,62 @@ class CloudProviderRegistryTest {
         )
 
         val roots = store.state.value.roots.associateBy { it.id }
-        val yt = roots.getValue("yt-root")
-        val bili = roots.getValue("bili-root")
+        val alpha = roots.getValue("alpha-root")
+        val beta = roots.getValue("beta-root")
         val drive = roots.getValue("drive-root")
         val localLinked = roots.getValue("local-linked")
 
-        assertTrue(yt.isCloud)
-        assertEquals(CloudProviderIds.YOUTUBE, yt.resolvedProviderId)
-        assertNull(yt.resolvedLinkedProviderId)
-        assertTrue(yt.hasCloudMetadata)
+        assertTrue(alpha.isCloud)
+        assertEquals(RootKind.CLOUD_EXTENSION, alpha.kind)
+        assertNull(alpha.resolvedProviderId)
+        assertNull(alpha.resolvedLinkedProviderId)
+        assertTrue(alpha.hasCloudMetadata)
 
-        assertEquals(CloudProviderIds.BILIBILI, bili.resolvedProviderId)
+        assertEquals(RootKind.CLOUD_EXTENSION, beta.kind)
+        assertNull(beta.resolvedProviderId)
         assertEquals(CloudProviderIds.GOOGLE_DRIVE, drive.resolvedProviderId)
 
         assertFalse(localLinked.isCloud)
         assertTrue(localLinked.isCloudLinked)
         assertTrue(localLinked.hasCloudMetadata)
-        assertEquals(CloudProviderIds.YOUTUBE, localLinked.resolvedLinkedProviderId)
-        assertEquals(CloudProviderIds.BILIBILI, localLinked.trackingFor("Sub")?.resolvedProviderId)
+        assertEquals(RootKind.CLOUD_EXTENSION, localLinked.linkedCloudKind)
+        assertEquals(RootKind.CLOUD_EXTENSION, localLinked.trackingFor("Sub")?.cloudKind)
 
         val legacyManifestJson = """
             {
-              "sourceURL": "https://music.youtube.com/playlist?list=PL123",
+              "sourceURL": "https://alpha.example/playlist?list=PL123",
               "remoteID": "PL123",
-              "cloudKind": "CLOUD_YOUTUBE",
+              "cloudKind": "CLOUD_LEGACY_ALPHA",
               "lastSyncedEpochMs": 1000,
               "tracks": { "v1": "01.m4a" }
             }
         """.trimIndent()
         val decodedManifest = Persistence.json.decodeFromString<CloudFolderManifest>(legacyManifestJson)
         assertNull(decodedManifest.providerId)
-        assertEquals("CLOUD_YOUTUBE", decodedManifest.cloudKind)
+        assertEquals("CLOUD_LEGACY_ALPHA", decodedManifest.cloudKind)
     }
 
     @Test
     fun registryClassifiesBuiltinsExtensionsAndManualHints() {
         val registry = CloudProviderRegistry()
-        // Bare app rejects YouTube & Bilibili URLs/IDs while Google Drive remains built-in
-        assertNull(registry.classifyUrl("https://music.youtube.com/playlist?list=PL1234567890"))
-        assertNull(registry.classifyUrl("https://www.bilibili.com/video/BV1xx411c7mD"))
+        // Bare app rejects unregistered external URLs/IDs while Google Drive remains built-in
+        assertNull(registry.classifyUrl("https://alpha.example/playlist?list=PL1234567890"))
+        assertNull(registry.classifyUrl("https://beta.example/video/ITEM12345"))
         assertNull(registry.classifyUrl("PL1234567890"))
-        assertNull(registry.classifyUrl("BV1xx411c7mD"))
-        assertNull(registry.previewProvider("https://youtu.be/dQw4w9WgXcQ"))
-        assertNull(registry.previewProvider("https://b23.tv/abc123"))
+        assertNull(registry.classifyUrl("ITEM12345"))
+        assertNull(registry.previewProvider("https://a.example/abc12345"))
+        assertNull(registry.previewProvider("https://b.example/abc123"))
         assertEquals(CloudProviderIds.GOOGLE_DRIVE, registry.classifyUrl("https://drive.google.com/drive/folders/1DriveRoot")?.provider?.providerId)
         assertEquals(1, registry.builtinProviders().size)
 
         val extA = FakeProvider("ext.com.example.a", "Alpha Source", "Alpha", "https://alpha.test/")
         val extB = FakeProvider("ext.com.example.b", "Beta Source", "Beta", "https://beta.test/")
-        val ytExt = FakeProvider("ext.youtube-search", "YouTube Search", "YouTube", "https://music.youtube.com/")
-        val biliExt = FakeProvider("ext.bilibili-search", "Bilibili Search", "Bilibili", "https://www.bilibili.com/")
-        registry.setExtensionProviders(listOf(extA, extB, ytExt, biliExt))
+        val alphaExt = FakeProvider("ext.alpha-source", "Alpha Ext", "Alpha", "https://alpha.example/")
+        val betaExt = FakeProvider("ext.beta-source", "Beta Ext", "Beta", "https://beta.example/")
+        registry.setExtensionProviders(listOf(extA, extB, alphaExt, betaExt))
 
-        assertEquals("ext.youtube-search", registry.classifyUrl("https://music.youtube.com/playlist?list=PL1234567890")?.provider?.providerId)
-        assertEquals("ext.bilibili-search", registry.classifyUrl("https://www.bilibili.com/video/BV1xx411c7mD")?.provider?.providerId)
+        assertEquals("ext.alpha-source", registry.classifyUrl("https://alpha.example/playlist?list=PL1234567890")?.provider?.providerId)
+        assertEquals("ext.beta-source", registry.classifyUrl("https://beta.example/video/ITEM12345")?.provider?.providerId)
         assertEquals(CloudProviderIds.GOOGLE_DRIVE, registry.classifyUrl("https://drive.google.com/drive/folders/1DriveRoot")?.provider?.providerId)
         assertEquals("ext.com.example.a", registry.classifyUrl("https://alpha.test/list/1")?.provider?.providerId)
         assertEquals("ext.com.example.b", registry.classifyUrl("https://beta.test/list/2", providerIdHint = "ext.com.example.b")?.provider?.providerId)
@@ -243,95 +245,97 @@ class CloudProviderRegistryTest {
     }
 
     @Test
-    fun legacyYouTubeAndBilibiliHandoffResolvesToEnabledExtensionsAndReturnsMissingWithoutPlugins() {
+    fun legacyCloudHandoffResolvesToMatchingExtensionsByUrlAndReturnsMissingWithoutPlugins() {
         val registry = CloudProviderRegistry()
-        val ytRoot = LibraryRoot(
-            id = "legacy-yt",
-            name = "YT",
-            kind = RootKind.CLOUD_YOUTUBE,
-            sourceUrl = "https://music.youtube.com/playlist?list=PL123",
+        val legacyAlphaRoot = LibraryRoot(
+            id = "legacy-alpha",
+            name = "Legacy Alpha",
+            kind = RootKind.CLOUD_EXTENSION,
+            sourceUrl = "https://alpha.example/playlist?list=PL123",
             remoteId = "PL123",
+            providerId = "builtin.legacy_alpha",
         )
-        val biliRoot = LibraryRoot(
-            id = "legacy-bili",
-            name = "Bili",
-            kind = RootKind.CLOUD_BILIBILI,
-            sourceUrl = "https://www.bilibili.com/video/BV1xx411c7mD",
-            remoteId = "BV1xx411c7mD",
+        val legacyBetaRoot = LibraryRoot(
+            id = "legacy-beta",
+            name = "Legacy Beta",
+            kind = RootKind.CLOUD_EXTENSION,
+            sourceUrl = "https://beta.example/video/ITEM12345",
+            remoteId = "ITEM12345",
+            providerId = null,
         )
-        val ytTracking = CloudTrackingInfo(
-            sourceUrl = "https://music.youtube.com/playlist?list=PL123",
+        val alphaTracking = CloudTrackingInfo(
+            sourceUrl = "https://alpha.example/playlist?list=PL123",
             remoteId = "PL123",
-            cloudKind = RootKind.CLOUD_YOUTUBE,
+            cloudKind = RootKind.CLOUD_EXTENSION,
+            providerId = "builtin.legacy_alpha",
         )
-        val biliTracking = CloudTrackingInfo(
-            sourceUrl = "https://www.bilibili.com/video/BV1xx411c7mD",
-            remoteId = "BV1xx411c7mD",
-            cloudKind = RootKind.CLOUD_BILIBILI,
+        val betaTracking = CloudTrackingInfo(
+            sourceUrl = "https://beta.example/video/ITEM12345",
+            remoteId = "ITEM12345",
+            cloudKind = RootKind.CLOUD_EXTENSION,
+            providerId = null,
         )
-        val ytTrack = Track(
-            id = "yt_t1",
-            rootId = ytRoot.id,
-            relativePath = "youtube/vid1",
-            title = "YT Song",
+        val alphaTrack = Track(
+            id = "alpha_t1",
+            rootId = legacyAlphaRoot.id,
+            relativePath = "legacy_alpha/vid1",
+            title = "Alpha Song",
             artist = "Artist",
-            album = "YT",
+            album = "Alpha",
             albumArtist = "Artist",
             durationSec = 100.0,
             fileSize = 0L,
             modifiedEpochMs = 0L,
             dateAddedEpochMs = 1L,
-            cloudSource = CloudSource.YOUTUBE,
+            cloudSource = "legacy_alpha",
             remoteTrackId = "vid1",
         )
-        val biliTrack = Track(
-            id = "bili_t1",
-            rootId = biliRoot.id,
-            relativePath = "bilibili/BV1xx411c7mD",
-            title = "Bili Song",
-            artist = "UP",
-            album = "Bili",
-            albumArtist = "UP",
+        val betaTrack = Track(
+            id = "beta_t1",
+            rootId = legacyBetaRoot.id,
+            relativePath = "legacy_beta/ITEM12345",
+            title = "Beta Song",
+            artist = "Creator",
+            album = "Beta",
+            albumArtist = "Creator",
             durationSec = 100.0,
             fileSize = 0L,
             modifiedEpochMs = 0L,
             dateAddedEpochMs = 1L,
-            cloudSource = CloudSource.BILIBILI,
-            remoteTrackId = "BV1xx411c7mD",
+            cloudSource = "legacy_beta",
+            remoteTrackId = "ITEM12345",
         )
 
-        // Without plugins installed, legacy YouTube & Bilibili resolve to null / MISSING
-        assertEquals(CloudProviderAvailability.MISSING, registry.availabilityFor(CloudProviderIds.YOUTUBE))
-        assertEquals(CloudProviderAvailability.MISSING, registry.availabilityFor(CloudProviderIds.BILIBILI))
+        // Without plugins installed, legacy cloud roots resolve to null / MISSING
+        assertEquals(CloudProviderAvailability.MISSING, registry.availabilityFor("builtin.legacy_alpha"))
         assertEquals(CloudProviderAvailability.AVAILABLE, registry.availabilityFor(CloudProviderIds.GOOGLE_DRIVE))
-        assertNull(registry.providerForRoot(ytRoot))
-        assertNull(registry.providerForRoot(biliRoot))
-        assertNull(registry.providerForTracking(ytTracking))
-        assertNull(registry.providerForTracking(biliTracking))
-        assertNull(registry.providerForTrack(ytTrack, ytRoot))
-        assertNull(registry.providerForTrack(biliTrack, biliRoot))
+        assertNull(registry.providerForRoot(legacyAlphaRoot))
+        assertNull(registry.providerForRoot(legacyBetaRoot))
+        assertNull(registry.providerForTracking(alphaTracking))
+        assertNull(registry.providerForTracking(betaTracking))
+        assertNull(registry.providerForTrack(alphaTrack, legacyAlphaRoot))
+        assertNull(registry.providerForTrack(betaTrack, legacyBetaRoot))
 
-        // Register official extension IDs -> legacy roots/tracks/tracking resolve to them
-        val ytExt = FakeProvider(CloudProviderIds.YOUTUBE_EXTENSION, "YouTube Search", "YouTube", "https://music.youtube.com/")
-        val biliExt = FakeProvider(CloudProviderIds.BILIBILI_EXTENSION, "Bilibili Search", "Bilibili", "https://www.bilibili.com/")
-        registry.setExtensionProviders(listOf(ytExt, biliExt))
+        // Register URL-compatible extensions -> legacy roots/tracks/tracking resolve cleanly by sourceUrl
+        val alphaExt = FakeProvider("ext.alpha-source", "Alpha Source", "Alpha", "https://alpha.example/")
+        val betaExt = FakeProvider("ext.beta-source", "Beta Source", "Beta", "https://beta.example/")
+        registry.setExtensionProviders(listOf(alphaExt, betaExt))
 
-        assertEquals(CloudProviderAvailability.AVAILABLE, registry.availabilityFor(CloudProviderIds.YOUTUBE))
-        assertEquals(CloudProviderAvailability.AVAILABLE, registry.availabilityFor(CloudProviderIds.BILIBILI))
-        assertEquals(ytExt, registry.providerForRoot(ytRoot))
-        assertEquals(biliExt, registry.providerForRoot(biliRoot))
-        assertEquals(ytExt, registry.providerForTracking(ytTracking))
-        assertEquals(biliExt, registry.providerForTracking(biliTracking))
-        assertEquals(ytExt, registry.providerForTrack(ytTrack, ytRoot))
-        assertEquals(biliExt, registry.providerForTrack(biliTrack, biliRoot))
+        assertEquals(CloudProviderAvailability.AVAILABLE, registry.availabilityFor("ext.alpha-source"))
+        assertEquals(CloudProviderAvailability.AVAILABLE, registry.availabilityFor("ext.beta-source"))
+        assertEquals(alphaExt, registry.providerForRoot(legacyAlphaRoot))
+        assertEquals(betaExt, registry.providerForRoot(legacyBetaRoot))
+        assertEquals(alphaExt, registry.providerForTracking(alphaTracking))
+        assertEquals(betaExt, registry.providerForTracking(betaTracking))
+        assertEquals(alphaExt, registry.providerForTrack(alphaTrack, legacyAlphaRoot))
+        assertEquals(betaExt, registry.providerForTrack(betaTrack, legacyBetaRoot))
 
         // Alternate compatible extension matching sourceUrl also resolves providerForRoot / providerForTracking / providerForTrack
-        val customBili = FakeProvider("ext.custom-bili", "Custom Bili", "Bili", "https://www.bilibili.com/")
-        registry.setExtensionProviders(listOf(customBili))
-        assertEquals(CloudProviderAvailability.MISSING, registry.availabilityFor(CloudProviderIds.BILIBILI))
-        assertEquals(customBili, registry.providerForRoot(biliRoot))
-        assertEquals(customBili, registry.providerForTracking(biliTracking))
-        assertEquals(customBili, registry.providerForTrack(biliTrack, biliRoot))
+        val customBeta = FakeProvider("ext.custom-beta", "Custom Beta", "Beta", "https://beta.example/")
+        registry.setExtensionProviders(listOf(customBeta))
+        assertEquals(customBeta, registry.providerForRoot(legacyBetaRoot))
+        assertEquals(customBeta, registry.providerForTracking(betaTracking))
+        assertEquals(customBeta, registry.providerForTrack(betaTrack, legacyBetaRoot))
     }
 
     @Test
@@ -348,42 +352,42 @@ class CloudProviderRegistryTest {
             'use strict';
             var manifest = {
               apiVersion: 1,
-              id: 'bili-case-test',
-              name: 'Bili Case Test',
+              id: 'beta-case-test',
+              name: 'Beta Case Test',
               version: '1.0.0',
               capabilities: ['playlist', 'stream'],
-              urlPatterns: ['^https?://(www\\.|m\\.|space\\.)?bilibili\\.com/', '^BV[0-9A-Za-z]{10}$'],
-              permissions: { hosts: ['www.bilibili.com'] }
+              urlPatterns: ['^https?://(www\\.|m\\.|space\\.)?beta\\.example/', '^ITEM[0-9A-Za-z]{8}$'],
+              permissions: { hosts: ['www.beta.example'] }
             };
             function canHandle(input) {
-              return { matched: true, normalizedUrl: input.extractedUrl, remoteId: 'BV1xx411c7mD' };
+              return { matched: true, normalizedUrl: input.extractedUrl, remoteId: 'ITEM12345678' };
             }
             async function fetchCollection(ctx, req) {
-              return { remoteId: 'BV1xx411c7mD', title: 'Test', tracks: [] };
+              return { remoteId: 'ITEM12345678', title: 'Test', tracks: [] };
             }
             async function resolveStream(ctx, req) {
-              return { url: 'https://www.bilibili.com/audio.m4a', expiresAtMs: Date.now() + 60000 };
+              return { url: 'https://www.beta.example/audio.m4a', expiresAtMs: Date.now() + 60000 };
             }
             module.exports = { manifest: manifest, canHandle: canHandle, fetchCollection: fetchCollection, resolveStream: resolveStream };
         """.trimIndent()
-        val staged = extStore.stageFromBytes(script.toByteArray(Charsets.UTF_8), "bili-case.musico.js").getOrThrow()
+        val staged = extStore.stageFromBytes(script.toByteArray(Charsets.UTF_8), "beta-case.musico.js").getOrThrow()
         extStore.installStaged(staged, enableImmediately = true)
 
-        // Lowercase "bv..." matches "^BV[0-9A-Za-z]{10}$" case-insensitively
-        val lowerBv = registry.classifyUrl("bv1xx411c7md")
-        assertNotNull(lowerBv)
-        assertEquals("ext.bili-case-test", lowerBv!!.provider.providerId)
+        // Lowercase "item..." matches "^ITEM[0-9A-Za-z]{8}$" case-insensitively
+        val lowerItem = registry.classifyUrl("item12345678")
+        assertNotNull(lowerItem)
+        assertEquals("ext.beta-case-test", lowerItem!!.provider.providerId)
 
         // Uppercase domain matches case-insensitively
-        val upperUrl = registry.classifyUrl("HTTPS://WWW.BILIBILI.COM/video/BV1xx411c7mD")
+        val upperUrl = registry.classifyUrl("HTTPS://WWW.BETA.EXAMPLE/video/ITEM12345678")
         assertNotNull(upperUrl)
-        assertEquals("ext.bili-case-test", upperUrl!!.provider.providerId)
+        assertEquals("ext.beta-case-test", upperUrl!!.provider.providerId)
 
         // Multi-URL share text where first URL is unrelated still resolves to extension
-        val multiShare = "Promo https://example.com/post check https://www.bilibili.com/video/BV1xx411c7mD。"
-        assertEquals("ext.bili-case-test", registry.previewProvider(multiShare)?.providerId)
-        assertEquals("https://www.bilibili.com/video/BV1xx411c7mD", registry.classifyUrl(multiShare)?.normalizedUrl)
-        assertEquals(listOf("ext.bili-case-test"), registry.compatibleProvidersForUrl(multiShare).map { it.providerId })
+        val multiShare = "Promo https://example.com/post check https://www.beta.example/video/ITEM12345678。"
+        assertEquals("ext.beta-case-test", registry.previewProvider(multiShare)?.providerId)
+        assertEquals("https://www.beta.example/video/ITEM12345678", registry.classifyUrl(multiShare)?.normalizedUrl)
+        assertEquals(listOf("ext.beta-case-test"), registry.compatibleProvidersForUrl(multiShare).map { it.providerId })
     }
 
     @Test

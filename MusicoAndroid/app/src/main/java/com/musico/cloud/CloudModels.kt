@@ -21,8 +21,6 @@ import java.net.URL
 import java.util.Base64
 
 object CloudSource {
-    const val YOUTUBE = "youtube"
-    const val BILIBILI = "bilibili"
     const val GOOGLE_DRIVE = "gdrive"
 }
 

@@ -90,10 +90,8 @@ final class CloudSourcesTests: XCTestCase {
     }
 
     func testCloudKindProperties() {
-        XCTAssertTrue(LibraryRoot.Kind.cloudYouTube.isCloud)
-        XCTAssertFalse(LibraryRoot.Kind.cloudYouTube.isLocal)
-        XCTAssertTrue(LibraryRoot.Kind.cloudBilibili.isCloud)
-        XCTAssertFalse(LibraryRoot.Kind.cloudBilibili.isLocal)
+        XCTAssertTrue(LibraryRoot.Kind.cloudExtension.isCloud)
+        XCTAssertFalse(LibraryRoot.Kind.cloudExtension.isLocal)
         XCTAssertTrue(LibraryRoot.Kind.cloudGoogleDrive.isCloud)
         XCTAssertFalse(LibraryRoot.Kind.cloudGoogleDrive.isLocal)
         XCTAssertFalse(LibraryRoot.Kind.picked.isCloud)
@@ -104,49 +102,53 @@ final class CloudSourcesTests: XCTestCase {
 
     // MARK: - Bare App vs Extension Cloud Source Resolution
 
-    func testBareAppRejectsYouTubeAndBilibiliWhileKeepingGoogleDriveAndResolvingViaExtensions() async throws {
+    func testBareAppRejectsUnregisteredExternalSourcesWhileKeepingGoogleDriveAndResolvingViaExtensions() async throws {
         let bareRegistry = CloudProviderRegistry()
         let bareService = LiveCloudService(registry: bareRegistry)
 
-        // Bare app rejects YouTube & Bilibili URLs/IDs, while Google Drive still classifies.
-        XCTAssertNil(CloudSourceInput.classify("https://music.youtube.com/playlist?list=PL123456", registry: bareRegistry))
-        XCTAssertNil(CloudSourceInput.classify("https://www.youtube.com/watch?v=dQw4w9WgXcQ", registry: bareRegistry))
-        XCTAssertNil(CloudSourceInput.classify("https://www.bilibili.com/video/BV1xx411c7mD", registry: bareRegistry))
-        XCTAssertNil(CloudSourceInput.classify("https://b23.tv/abcXYZ", registry: bareRegistry))
+        // Bare app rejects unregistered external URLs/IDs, while Google Drive still classifies.
+        XCTAssertNil(CloudSourceInput.classify("https://alpha.example/playlist?list=PL123456", registry: bareRegistry))
+        XCTAssertNil(CloudSourceInput.classify("https://alpha.example/watch?v=abc12345678", registry: bareRegistry))
+        XCTAssertNil(CloudSourceInput.classify("https://beta.example/video/ITEM12345", registry: bareRegistry))
+        XCTAssertNil(CloudSourceInput.classify("https://b.example/abcXYZ", registry: bareRegistry))
         XCTAssertNil(CloudSourceInput.classify("PL1234567890ABCDEF", registry: bareRegistry))
-        XCTAssertNil(CloudSourceInput.classify("BV1xx411c7mD", registry: bareRegistry))
+        XCTAssertNil(CloudSourceInput.classify("ITEM12345", registry: bareRegistry))
         XCTAssertEqual(
             CloudSourceInput.classify("https://drive.google.com/drive/folders/1AbCdEfGhIjK", registry: bareRegistry),
             .cloudGoogleDrive
         )
 
-        XCTAssertThrowsError(try LiveCloudService.classifySource("https://music.youtube.com/playlist?list=PL123", registry: bareRegistry))
-        XCTAssertThrowsError(try LiveCloudService.classifySource("https://www.bilibili.com/video/BV1xx411c7mD", registry: bareRegistry))
+        XCTAssertThrowsError(try LiveCloudService.classifySource("https://alpha.example/playlist?list=PL123", registry: bareRegistry))
+        XCTAssertThrowsError(try LiveCloudService.classifySource("https://beta.example/video/ITEM12345", registry: bareRegistry))
         let driveClassified = try LiveCloudService.classifySource("https://drive.google.com/drive/folders/1AbCdEfGhIjK", registry: bareRegistry)
         XCTAssertEqual(driveClassified.kind, .cloudGoogleDrive)
         XCTAssertEqual(driveClassified.providerID, BuiltInProviderID.googleDrive)
 
         do {
-            _ = try await bareService.fetchPlaylist(sourceURL: "https://music.youtube.com/playlist?list=PL123", cookie: nil)
-            XCTFail("Expected bare app to reject YouTube playlist fetch")
+            _ = try await bareService.fetchPlaylist(sourceURL: "https://alpha.example/playlist?list=PL123", cookie: nil)
+            XCTFail("Expected bare app to reject unregistered external playlist fetch")
         } catch let error as CloudSourceError {
             XCTAssertEqual(error, .unsupportedSource)
         }
 
         // Legacy roots/tracks resolve to unavailable extension errors when no plugin is installed.
-        let legacyYTRoot = LibraryRoot(
-            id: UUID(),
-            name: "Legacy YT",
-            kind: .cloudYouTube,
-            bookmark: nil,
-            sourceURL: "https://music.youtube.com/playlist?list=PLlegacy",
-            remoteID: "PLlegacy"
-        )
-        let legacyYTTrack = Track(
-            id: "yt-legacy",
-            rootID: legacyYTRoot.id,
+        let legacyRootJSON = """
+        {
+          "id": "11111111-1111-1111-1111-111111111111",
+          "name": "Legacy Alpha",
+          "kind": "cloudLegacyAlpha",
+          "sourceURL": "https://alpha.example/playlist?list=PLlegacy",
+          "remoteID": "PLlegacy",
+          "providerID": "builtin.legacy"
+        }
+        """
+        let legacyRoot = try JSONDecoder().decode(LibraryRoot.self, from: Data(legacyRootJSON.utf8))
+        XCTAssertEqual(legacyRoot.kind, .cloudExtension)
+        let legacyTrack = Track(
+            id: "alpha-legacy",
+            rootID: legacyRoot.id,
             relativePath: "vid1",
-            title: "Legacy YT Track",
+            title: "Legacy Track",
             artist: "Art",
             album: "Alb",
             albumArtist: "Art",
@@ -155,62 +157,62 @@ final class CloudSourcesTests: XCTestCase {
             modified: Date(),
             hasEmbeddedLyrics: false,
             dateAdded: Date(),
-            cloudSource: "youtube",
+            cloudSource: "legacy_alpha",
             remoteTrackID: "vid1"
         )
         do {
-            _ = try await bareService.fetchPlaylist(sourceURL: legacyYTRoot.sourceURL!, cookie: nil, kindHint: .cloudYouTube, providerIDHint: BuiltInProviderID.youtube)
-            XCTFail("Expected extensionUnavailable for legacy YT root")
+            _ = try await bareService.fetchPlaylist(sourceURL: legacyRoot.sourceURL!, cookie: nil, kindHint: .cloudExtension, providerIDHint: "builtin.legacy")
+            XCTFail("Expected extensionUnavailable for legacy root")
         } catch let error as CloudSourceError {
-            XCTAssertEqual(error, .extensionUnavailable(name: "ext.youtube-search"))
+            XCTAssertEqual(error, .extensionUnavailable(name: "builtin.legacy"))
         }
         do {
-            _ = try await bareService.resolveStream(track: legacyYTTrack, root: legacyYTRoot)
-            XCTFail("Expected extensionUnavailable for legacy YT track")
+            _ = try await bareService.resolveStream(track: legacyTrack, root: legacyRoot)
+            XCTFail("Expected extensionUnavailable for legacy track")
         } catch let error as CloudSourceError {
-            XCTAssertEqual(error, .extensionUnavailable(name: "ext.youtube-search"))
+            XCTAssertEqual(error, .extensionUnavailable(name: "Legacy Alpha"))
         }
 
-        // Installing YouTube & Bilibili JS extensions enables link parsing, fetching, and legacy resolution.
+        // Installing external JS extensions enables link parsing, fetching, and legacy URL-based resolution.
         let extRegistry = CloudProviderRegistry()
-        let ytExt = CloudSourceTestExtensionProvider(
-            id: "ext.youtube-search",
-            displayName: "YouTube Search",
-            hosts: ["youtube.com", "youtu.be"],
-            barePrefixes: ["PL", "yt:"]
+        let alphaExt = CloudSourceTestExtensionProvider(
+            id: "ext.alpha-source",
+            displayName: "Alpha Source",
+            hosts: ["alpha.example", "a.example"],
+            barePrefixes: ["PL", "alpha:"]
         )
-        let biliExt = CloudSourceTestExtensionProvider(
-            id: "ext.bilibili-search",
-            displayName: "Bilibili Search",
-            hosts: ["bilibili.com", "b23.tv"],
-            barePrefixes: ["BV", "bili:"]
+        let betaExt = CloudSourceTestExtensionProvider(
+            id: "ext.beta-source",
+            displayName: "Beta Source",
+            hosts: ["beta.example", "b.example"],
+            barePrefixes: ["ITEM", "beta:"]
         )
-        extRegistry.registerExtension(ytExt)
-        extRegistry.registerExtension(biliExt)
+        extRegistry.registerExtension(alphaExt)
+        extRegistry.registerExtension(betaExt)
         let extService = LiveCloudService(registry: extRegistry)
 
         XCTAssertEqual(
-            CloudSourceInput.classify("Check out this playlist! https://music.youtube.com/playlist?list=PL1234567890。", registry: extRegistry),
+            CloudSourceInput.classify("Check out this playlist! https://alpha.example/playlist?list=PL1234567890。", registry: extRegistry),
             .cloudExtension
         )
         XCTAssertEqual(
-            CloudSourceInput.classify("【歌单】深夜听的歌 https://b23.tv/abc1234", registry: extRegistry),
+            CloudSourceInput.classify("【歌单】深夜听的歌 https://b.example/abc1234", registry: extRegistry),
             .cloudExtension
         )
 
-        let ytClassified = try LiveCloudService.classifySource("https://music.youtube.com/playlist?list=PL123", registry: extRegistry)
-        XCTAssertEqual(ytClassified.kind, .cloudExtension)
-        XCTAssertEqual(ytClassified.providerID, "ext.youtube-search")
+        let alphaClassified = try LiveCloudService.classifySource("https://alpha.example/playlist?list=PL123", registry: extRegistry)
+        XCTAssertEqual(alphaClassified.kind, .cloudExtension)
+        XCTAssertEqual(alphaClassified.providerID, "ext.alpha-source")
 
         let legacyFetched = try await extService.fetchPlaylist(
-            sourceURL: legacyYTRoot.sourceURL!,
+            sourceURL: legacyRoot.sourceURL!,
             cookie: nil,
-            kindHint: .cloudYouTube,
-            providerIDHint: BuiltInProviderID.youtube
+            kindHint: .cloudExtension,
+            providerIDHint: "builtin.legacy"
         )
-        XCTAssertEqual(legacyFetched.providerID, "ext.youtube-search")
-        let legacyStream = try await extService.resolveStream(track: legacyYTTrack, root: legacyYTRoot)
-        XCTAssertEqual(legacyStream.url.absoluteString, "https://cdn.example/ext.youtube-search/vid1.m4a")
+        XCTAssertEqual(legacyFetched.providerID, "ext.alpha-source")
+        let legacyStream = try await extService.resolveStream(track: legacyTrack, root: legacyRoot)
+        XCTAssertEqual(legacyStream.url.absoluteString, "https://cdn.example/ext.alpha-source/vid1.m4a")
     }
 
     // MARK: - CloudAudioCache LRU & Fetch
@@ -244,7 +246,7 @@ final class CloudSourcesTests: XCTestCase {
         let resolver = MockStreamResolver { _, _, _ in
             CloudStreamResult(
                 url: URL(string: "https://cdn.example/audio.m4a")!,
-                headers: ["Referer": "https://www.bilibili.com/"],
+                headers: ["Referer": "https://beta.example/"],
                 fileExtension: "m4a",
                 expiresAt: Date().addingTimeInterval(600)
             )
@@ -256,7 +258,7 @@ final class CloudSourcesTests: XCTestCase {
             resolver: resolver,
             downloader: { url, headers in
                 XCTAssertEqual(url.absoluteString, "https://cdn.example/audio.m4a")
-                XCTAssertEqual(headers["Referer"], "https://www.bilibili.com/")
+                XCTAssertEqual(headers["Referer"], "https://beta.example/")
                 downloadCount.withLock { downloads += 1 }
                 let tmp = makeTempDir().appendingPathComponent("dl.bin")
                 try Data(repeating: 0xAB, count: 32).write(to: tmp)
@@ -277,8 +279,8 @@ final class CloudSourcesTests: XCTestCase {
             modified: Date(),
             hasEmbeddedLyrics: false,
             dateAdded: Date(),
-            cloudSource: "bilibili",
-            remoteTrackID: "BV1#1"
+            cloudSource: "ext.beta-source",
+            remoteTrackID: "ITEM1#1"
         )
 
         let first = try await cache.resolveAndCache(track: track, root: nil)
@@ -1266,18 +1268,19 @@ final class CloudSourcesTests: XCTestCase {
         let rootID = UUID()
         let root = LibraryRoot(
             id: rootID,
-            name: "Bili Mix",
-            kind: .cloudBilibili,
+            name: "Beta Mix",
+            kind: .cloudExtension,
             bookmark: nil,
-            sourceURL: "https://www.bilibili.com/video/BV1xx411c7mD",
-            remoteID: "BV1xx411c7mD",
+            sourceURL: "https://beta.example/video/ITEM12345",
+            remoteID: "ITEM12345",
+            providerID: "ext.beta-source",
             streamQualityID: "standard",
             downloadQualityID: "highest"
         )
         let track = Track(
             id: "track-partition-1",
             rootID: rootID,
-            relativePath: "BV1",
+            relativePath: "ITEM1",
             title: "Partition Song",
             artist: "Art",
             album: "Alb",
@@ -1287,8 +1290,8 @@ final class CloudSourcesTests: XCTestCase {
             modified: Date(),
             hasEmbeddedLyrics: false,
             dateAdded: Date(),
-            cloudSource: "bilibili",
-            remoteTrackID: "BV1#1"
+            cloudSource: "ext.beta-source",
+            remoteTrackID: "ITEM1#1"
         )
 
         // Stream uses standard -> <trackID>__standard.m4a
@@ -1446,8 +1449,8 @@ private final class ChunkLoaderStubURLProtocol: URLProtocol, @unchecked Sendable
 
 extension CloudSourcesTests {
     func testChunkedCloudResourceLoaderFailsOverToFallbackURLAndPromotesWorkingHost() async throws {
-        let primaryURL = URL(string: "https://pcdn-broken.bilivideo.cn/chunked.m4s")!
-        let fallbackURL = URL(string: "https://upos-ok.bilivideo.com/chunked.m4s")!
+        let primaryURL = URL(string: "https://cdn-broken.example/chunked.m4s")!
+        let fallbackURL = URL(string: "https://cdn-ok.example/chunked.m4s")!
         let totalSize: Int64 = ChunkedCloudResourceLoader.chunkSize + 1024
         let chunk0Payload = Data(repeating: 0xAB, count: Int(ChunkedCloudResourceLoader.chunkSize))
         let chunk1Payload = Data(repeating: 0xCD, count: 1024)
@@ -1487,7 +1490,7 @@ extension CloudSourcesTests {
         defer { session.invalidateAndCancel() }
 
         let loader = ChunkedCloudResourceLoader(
-            headers: ["Referer": "https://www.bilibili.com/video/BV1test"],
+            headers: ["Referer": "https://beta.example/video/ITEMtest"],
             contentLength: totalSize,
             fileExtension: "m4a",
             fallbackURLs: [fallbackURL],

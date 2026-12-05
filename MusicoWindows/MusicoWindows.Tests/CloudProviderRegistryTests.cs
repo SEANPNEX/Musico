@@ -97,10 +97,10 @@ public sealed class CloudProviderRegistryTests
         var gd = Assert.Single(registry.AllProviders);
         Assert.Equal(CloudProviderRegistry.BuiltinGoogleDriveId, gd.ProviderId);
 
-        Assert.Null(registry.GetById(CloudProviderRegistry.BuiltinYouTubeId));
-        Assert.Null(registry.GetById(CloudProviderRegistry.BuiltinBilibiliId));
-        Assert.Null(registry.GetBySourceOrProviderId(CloudSources.YouTube));
-        Assert.Null(registry.GetBySourceOrProviderId(CloudSources.Bilibili));
+        Assert.Null(registry.GetById("builtin.legacy_alpha"));
+        Assert.Null(registry.GetById("builtin.legacy_beta"));
+        Assert.Null(registry.GetBySourceOrProviderId("legacy_alpha"));
+        Assert.Null(registry.GetBySourceOrProviderId("legacy_beta"));
 
         Assert.False(gd.UsesFlatCloudListing);
         Assert.True(gd.SupportsProgressiveTree);
@@ -110,76 +110,75 @@ public sealed class CloudProviderRegistryTests
     }
 
     [Fact]
-    public void LegacyYouTubeAndBilibiliRootsResolveToEnabledExtensionsAndNullWhenMissingOrDisabled()
+    public void LegacyCloudRootsResolveToEnabledExtensionsByUrlAndNullWhenMissingOrDisabled()
     {
         string stateDir = TestHelpers.MakeTempDir();
         var registry = new CloudProviderRegistry();
         var extStore = new ExtensionStore(stateDir);
         extStore.BindRegistry(registry);
 
-        var ytRoot = new LibraryRoot(
+        var alphaRoot = new LibraryRoot(
             Guid.NewGuid(),
-            "Legacy YT",
-            RootKind.CloudYouTube,
-            "https://www.youtube.com/playlist?list=PLlegacy",
-            SourceUrl: "https://www.youtube.com/playlist?list=PLlegacy",
-            RemoteId: "PLlegacy");
-        var biliRoot = new LibraryRoot(
+            "Legacy Alpha",
+            RootKind.CloudExtension,
+            "https://alpha.example/playlist?list=PLlegacy",
+            SourceUrl: "https://alpha.example/playlist?list=PLlegacy",
+            RemoteId: "PLlegacy",
+            ProviderId: "builtin.legacy_alpha");
+        var betaRoot = new LibraryRoot(
             Guid.NewGuid(),
-            "Legacy Bili",
-            RootKind.CloudBilibili,
-            "https://www.bilibili.com/video/BV1xx411c7mD",
-            SourceUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
-            RemoteId: "BV1xx411c7mD");
-        var biliTracking = new CloudTrackingInfo(
-            "https://www.bilibili.com/video/BV1xx411c7mD",
-            "BV1xx411c7mD",
-            RootKind.CloudBilibili);
+            "Legacy Beta",
+            RootKind.CloudExtension,
+            "https://beta.example/video/ITEM12345",
+            SourceUrl: "https://beta.example/video/ITEM12345",
+            RemoteId: "ITEM12345",
+            ProviderId: null);
+        var betaTracking = new CloudTrackingInfo(
+            "https://beta.example/video/ITEM12345",
+            "ITEM12345",
+            RootKind.CloudExtension,
+            providerId: "builtin.legacy_beta");
 
-        // Bare app without extensions returns null for legacy YouTube/Bilibili
-        Assert.Null(registry.GetProvider(ytRoot));
-        Assert.Null(registry.GetProvider(biliRoot));
-        Assert.Null(registry.GetProvider(biliTracking));
-        Assert.Null(registry.GetById(CloudProviderRegistry.BuiltinYouTubeId));
-        Assert.Null(registry.GetBySourceOrProviderId(CloudSources.Bilibili));
+        // Bare app without extensions returns null for legacy cloud roots
+        Assert.Null(registry.GetProvider(alphaRoot));
+        Assert.Null(registry.GetProvider(betaRoot));
+        Assert.Null(registry.GetProvider(betaTracking));
+        Assert.Null(registry.GetById("builtin.legacy_alpha"));
+        Assert.Null(registry.GetBySourceOrProviderId("legacy_beta"));
 
-        // Register compatible extensions (matching official IDs)
-        string ytScript = BuildSampleExtensionScript("youtube-search", "www.youtube.com", @"^https?://(www\.)?youtube\.com/", "YouTube");
-        string biliScript = BuildSampleExtensionScript("bilibili-search", "www.bilibili.com", @"^https?://(www\.)?bilibili\.com/", "Bilibili");
-        var ytExt = extStore.StageImportedPackage(ExtensionPackageLoader.LoadSingleFileScript(ytScript));
-        var biliExt = extStore.StageImportedPackage(ExtensionPackageLoader.LoadSingleFileScript(biliScript));
-        extStore.ApproveAndEnable(ytExt.Id);
-        extStore.ApproveAndEnable(biliExt.Id);
+        // Register compatible extensions matching source URLs
+        string alphaScript = BuildSampleExtensionScript("alpha-source", "alpha.example", @"^https?://(www\.)?alpha\.example/", "Alpha");
+        string betaScript = BuildSampleExtensionScript("beta-source", "beta.example", @"^https?://(www\.)?beta\.example/", "Beta");
+        var alphaExt = extStore.StageImportedPackage(ExtensionPackageLoader.LoadSingleFileScript(alphaScript));
+        var betaExt = extStore.StageImportedPackage(ExtensionPackageLoader.LoadSingleFileScript(betaScript));
+        extStore.ApproveAndEnable(alphaExt.Id);
+        extStore.ApproveAndEnable(betaExt.Id);
 
-        Assert.Equal("ext.youtube-search", registry.GetProvider(ytRoot)?.ProviderId);
-        Assert.Equal("ext.bilibili-search", registry.GetProvider(biliRoot)?.ProviderId);
-        Assert.Equal("ext.bilibili-search", registry.GetProvider(biliTracking)?.ProviderId);
-        Assert.Equal("ext.youtube-search", registry.GetBySourceOrProviderId(CloudSources.YouTube)?.ProviderId);
-        Assert.Equal("ext.bilibili-search", registry.GetBySourceOrProviderId(CloudSources.Bilibili)?.ProviderId);
+        Assert.Equal("ext.alpha-source", registry.GetProvider(alphaRoot)?.ProviderId);
+        Assert.Equal("ext.beta-source", registry.GetProvider(betaRoot)?.ProviderId);
+        Assert.Equal("ext.beta-source", registry.GetProvider(betaTracking)?.ProviderId);
 
-        // Disabling extension returns null again for legacy roots/sources
-        extStore.SetEnabled(ytExt.Id, false);
-        extStore.SetEnabled(biliExt.Id, false);
-        Assert.Null(registry.GetProvider(ytRoot));
-        Assert.Null(registry.GetProvider(biliRoot));
-        Assert.Null(registry.GetProvider(biliTracking));
-        Assert.Null(registry.GetById(CloudProviderRegistry.BuiltinYouTubeId));
-        Assert.Null(registry.GetBySourceOrProviderId(CloudSources.Bilibili));
+        // Disabling extension returns null again for legacy roots
+        extStore.SetEnabled(alphaExt.Id, false);
+        extStore.SetEnabled(betaExt.Id, false);
+        Assert.Null(registry.GetProvider(alphaRoot));
+        Assert.Null(registry.GetProvider(betaRoot));
+        Assert.Null(registry.GetProvider(betaTracking));
     }
 
     [Fact]
-    public void V1113LibraryAndManifestJsonDeserializeWithResolvedProviderIds()
+    public void V1113LibraryAndManifestJsonDeserializeLegacyCloudKindsGenerically()
     {
-        // v1.1.13 library.json without providerId or linkedProviderId
+        // Legacy library.json with unrecognized Cloud* kind names and no providerId
         const string legacyLibraryJson = """
         {
           "roots": [
             {
               "id": "11111111-1111-1111-1111-111111111111",
-              "name": "Legacy YT",
-              "kind": "CloudYouTube",
-              "path": "https://youtube.com/playlist?list=PLlegacy",
-              "sourceUrl": "https://youtube.com/playlist?list=PLlegacy",
+              "name": "Legacy Alpha",
+              "kind": "CloudLegacyAlpha",
+              "path": "https://alpha.example/playlist?list=PLlegacy",
+              "sourceUrl": "https://alpha.example/playlist?list=PLlegacy",
               "remoteId": "PLlegacy"
             },
             {
@@ -187,9 +186,9 @@ public sealed class CloudProviderRegistryTests
               "name": "Legacy Local Tracked",
               "kind": "Picked",
               "path": "C:\\Music\\Tracked",
-              "sourceUrl": "https://space.bilibili.com/1/favlist?fid=99",
+              "sourceUrl": "https://beta.example/1/favlist?fid=99",
               "remoteId": "99",
-              "linkedCloudKind": "CloudBilibili",
+              "linkedCloudKind": "CloudLegacyBeta",
               "trackedSubfolders": {
                 "DriveSub": {
                   "sourceUrl": "https://drive.google.com/drive/folders/abc",
@@ -210,20 +209,21 @@ public sealed class CloudProviderRegistryTests
 
         Assert.Equal(2, roots.Count);
         Assert.True(roots[0].IsCloud);
-        Assert.Equal(CloudProviderRegistry.BuiltinYouTubeId, roots[0].ResolvedProviderId);
-        Assert.Equal(CloudProviderRegistry.BuiltinYouTubeId, roots[0].EffectiveProviderId);
+        Assert.Equal(RootKind.CloudExtension, roots[0].Kind);
+        Assert.Null(roots[0].ResolvedProviderId);
+        Assert.Null(roots[0].EffectiveProviderId);
 
         Assert.True(roots[1].IsCloudTrackedLocal);
-        Assert.Equal(CloudProviderRegistry.BuiltinBilibiliId, roots[1].ResolvedLinkedProviderId);
-        Assert.Equal(CloudProviderRegistry.BuiltinBilibiliId, roots[1].EffectiveProviderId);
+        Assert.Equal(RootKind.CloudExtension, roots[1].LinkedCloudKind);
+        Assert.Null(roots[1].ResolvedLinkedProviderId);
         Assert.Equal(CloudProviderRegistry.BuiltinGoogleDriveId, roots[1].TrackedSubfolders!["DriveSub"].ResolvedProviderId);
 
-        // v1.1.13 .musico-cloud.json without providerId
+        // Legacy .musico-cloud.json without providerId
         const string legacyManifestJson = """
         {
-          "sourceUrl": "https://youtube.com/playlist?list=PLold",
+          "sourceUrl": "https://alpha.example/playlist?list=PLold",
           "remoteId": "PLold",
-          "cloudKind": "CloudYouTube",
+          "cloudKind": "CloudLegacyAlpha",
           "lastSyncedUtc": "2026-01-01T00:00:00Z",
           "tracks": { "v1": "01.mp3" }
         }
@@ -231,7 +231,7 @@ public sealed class CloudProviderRegistryTests
         var manifest = JsonSerializer.Deserialize<CloudFolderManifest>(legacyManifestJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
         Assert.NotNull(manifest);
         Assert.Null(manifest!.ProviderId);
-        Assert.Equal("CloudYouTube", manifest.CloudKind);
+        Assert.Equal("CloudLegacyAlpha", manifest.CloudKind);
 
         // CloudExtension root round-trips cleanly
         var extRoot = new LibraryRoot(
@@ -366,7 +366,7 @@ public sealed class CloudProviderRegistryTests
         await Assert.ThrowsAsync<CloudServiceException>(() =>
             CloudUrlClassifier.ClassifyAsync("https://a.test/item/42", registry, preferredProviderId: "ext.does.not.exist"));
         var removedBuiltinEx = await Assert.ThrowsAsync<CloudServiceException>(() =>
-            CloudUrlClassifier.ClassifyAsync("https://a.test/item/42", registry, preferredProviderId: CloudProviderRegistry.BuiltinYouTubeId));
+            CloudUrlClassifier.ClassifyAsync("https://a.test/item/42", registry, preferredProviderId: "builtin.legacy_removed"));
         Assert.Equal(CloudErrorCode.ExtensionUnavailable, removedBuiltinEx.Code);
 
         // Manual override to wrong provider throws InvalidUrl

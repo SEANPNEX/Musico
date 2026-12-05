@@ -125,7 +125,7 @@ public sealed class CloudMetadataParsingTests
         Assert.Equal(TrackMetadataOrigin.EmbeddedTags, enrichedGdrive.EffectiveMetadataOrigin);
 
         // Other cloud source infers ProviderListing; local track infers EmbeddedTags.
-        var otherCloud = baseTrack with { CloudSource = CloudSources.Bilibili, Artist = "Some Uploader" };
+        var otherCloud = baseTrack with { CloudSource = "ext.beta-source", Artist = "Some Uploader" };
         Assert.Equal(TrackMetadataOrigin.ProviderListing, otherCloud.EffectiveMetadataOrigin);
 
         var localTrack = baseTrack with { CloudSource = null, Artist = "Local Artist" };

@@ -113,18 +113,8 @@ class CloudThumbnailCache(
         private const val MAX_IMAGE_BYTES = 8 * 1024 * 1024
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
 
-        fun defaultArtworkHeadersForUrl(url: String): Map<String, String> {
-            val host = runCatching { URL(url).host.lowercase() }.getOrNull().orEmpty()
-            val headers = linkedMapOf("User-Agent" to DEFAULT_USER_AGENT)
-            if (host.endsWith("hdslb.com") ||
-                host.endsWith("bilivideo.com") ||
-                host.endsWith("bilibili.com") ||
-                host.endsWith("biliapi.net")
-            ) {
-                headers["Referer"] = "https://www.bilibili.com/"
-            }
-            return headers
-        }
+        fun defaultArtworkHeadersForUrl(url: String): Map<String, String> =
+            linkedMapOf("User-Agent" to DEFAULT_USER_AGENT)
 
         fun mergeArtworkHeaders(url: String, callerHeaders: Map<String, String>): Map<String, String> {
             val defaults = defaultArtworkHeadersForUrl(url)

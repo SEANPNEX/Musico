@@ -363,11 +363,11 @@ public sealed class V127FeaturesTests : IDisposable
             };
             """;
         byte[] zip = MakeExtensionZipBytes(
-            "bilibili-search",
+            "beta-source",
             "1.0.0",
             ["playlist", "stream"],
             ["cdn.example.test"],
-            urlPatterns: ["^https?://(www\\.)?bilibili\\.com/"],
+            urlPatterns: ["^https?://(www\\.)?beta\\.example/"],
             qualities:
             [
                 new { id = "highest", label = "Highest (FLAC)", badge = "FLAC", lossless = true },
@@ -382,7 +382,7 @@ public sealed class V127FeaturesTests : IDisposable
         extStore.BindRegistry(registry);
         InstallAndEnable(extStore, zip);
 
-        var root = new LibraryRoot(Guid.NewGuid(), "Bili", RootKind.CloudBilibili, "https://www.bilibili.com/video/BV1xx411c7mD");
+        var root = new LibraryRoot(Guid.NewGuid(), "Beta", RootKind.CloudExtension, "https://beta.example/video/ITEM12345", SourceUrl: "https://beta.example/video/ITEM12345", ProviderId: "ext.beta-source");
         var track = new Track(
             Id: Track.MakeId(root.Id, "song.m4a"),
             RootId: root.Id,
@@ -390,7 +390,7 @@ public sealed class V127FeaturesTests : IDisposable
             Title: "Song",
             Artist: "Art",
             Album: "Alb",
-            AlbumArtist: "Bili",
+            AlbumArtist: "Beta",
             TrackNumber: 1,
             DiscNumber: 1,
             DurationSeconds: 60,
@@ -398,8 +398,8 @@ public sealed class V127FeaturesTests : IDisposable
             ModifiedUtc: DateTimeOffset.UnixEpoch,
             HasEmbeddedLyrics: false,
             DateAddedUtc: DateTimeOffset.UnixEpoch,
-            CloudSource: CloudSources.Bilibili,
-            RemoteTrackId: "BV1xx411c7mD#1001");
+            CloudSource: "ext.beta-source",
+            RemoteTrackId: "ITEM12345#1001");
 
         var rStd1 = await CloudStreamResolver.ResolveAsync(registry, track, root, extStore, qualityOverride: "standard");
         var rStd2 = await CloudStreamResolver.ResolveAsync(registry, track, root, extStore, qualityOverride: "standard");
@@ -439,7 +439,7 @@ public sealed class V127FeaturesTests : IDisposable
     [Fact]
     public void LegacyLibraryRootAndExtensionStateJsonDeserializeWithNullQualityFieldsAndRoundTrip()
     {
-        const string legacyRootJson = """{"Id":"11111111-1111-1111-1111-111111111111","Name":"Old Cloud","Kind":1,"SourceUrl":"https://youtube.com/playlist?list=PL1"}""";
+        const string legacyRootJson = """{"Id":"11111111-1111-1111-1111-111111111111","Name":"Old Cloud","Kind":1,"SourceUrl":"https://alpha.example/playlist?list=PL1"}""";
         var root = JsonSerializer.Deserialize<LibraryRoot>(legacyRootJson);
         Assert.NotNull(root);
         Assert.Null(root!.StreamQualityId);

@@ -216,7 +216,7 @@ class CloudMetadataParsingTest {
 
         val legacyOtherCloud = track.copy(
             metadataOrigin = null,
-            cloudSource = CloudSource.YOUTUBE,
+            cloudSource = "ext.alpha-source",
         )
         assertEquals(TrackMetadataOrigin.PROVIDER_LISTING, legacyOtherCloud.effectiveMetadataOrigin())
 

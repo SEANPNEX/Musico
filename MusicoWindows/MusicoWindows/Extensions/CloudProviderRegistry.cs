@@ -255,11 +255,15 @@ internal sealed class GoogleDriveCloudProvider : ICloudSourceProvider
 
 public sealed class CloudProviderRegistry
 {
-    public const string BuiltinYouTubeId = "builtin.youtube";
-    public const string BuiltinBilibiliId = "builtin.bilibili";
     public const string BuiltinGoogleDriveId = "builtin.gdrive";
-    public const string LegacyYouTubeExtensionId = "ext.youtube-search";
-    public const string LegacyBilibiliExtensionId = "ext.bilibili-search";
+
+    public static bool IsLegacyRemovedBuiltinId(string? providerId)
+    {
+        if (string.IsNullOrWhiteSpace(providerId)) return false;
+        string trimmed = providerId.Trim();
+        return trimmed.StartsWith("builtin.", StringComparison.OrdinalIgnoreCase) &&
+               !string.Equals(trimmed, BuiltinGoogleDriveId, StringComparison.OrdinalIgnoreCase);
+    }
 
     private readonly object _lock = new();
     private readonly List<ICloudSourceProvider> _builtIns;
@@ -336,23 +340,6 @@ public sealed class CloudProviderRegistry
                     return p;
                 }
             }
-
-            string? legacyExtId = target.ToLowerInvariant() switch
-            {
-                BuiltinYouTubeId => LegacyYouTubeExtensionId,
-                BuiltinBilibiliId => LegacyBilibiliExtensionId,
-                _ => null
-            };
-            if (legacyExtId is not null)
-            {
-                foreach (var p in _extensions)
-                {
-                    if (p.IsAvailable && string.Equals(p.ProviderId, legacyExtId, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return p;
-                    }
-                }
-            }
         }
         return null;
     }
@@ -363,8 +350,6 @@ public sealed class CloudProviderRegistry
         string trimmed = sourceOrProviderId.Trim();
         string mapped = trimmed.ToLowerInvariant() switch
         {
-            CloudSources.YouTube => BuiltinYouTubeId,
-            CloudSources.Bilibili => BuiltinBilibiliId,
             CloudSources.GoogleDrive => BuiltinGoogleDriveId,
             _ => trimmed
         };
@@ -399,9 +384,8 @@ public sealed class CloudProviderRegistry
         ArgumentNullException.ThrowIfNull(root);
         var provider = GetById(root.EffectiveProviderId);
         if (provider is null &&
-            (root.EffectiveCloudKind is RootKind.CloudYouTube or RootKind.CloudBilibili ||
-             string.Equals(root.EffectiveProviderId, BuiltinYouTubeId, StringComparison.OrdinalIgnoreCase) ||
-             string.Equals(root.EffectiveProviderId, BuiltinBilibiliId, StringComparison.OrdinalIgnoreCase)) &&
+            root.EffectiveCloudKind == RootKind.CloudExtension &&
+            (string.IsNullOrWhiteSpace(root.EffectiveProviderId) || IsLegacyRemovedBuiltinId(root.EffectiveProviderId)) &&
             !string.IsNullOrWhiteSpace(root.SourceUrl))
         {
             provider = GetBestCompatibleProvider(root.SourceUrl);
@@ -414,7 +398,8 @@ public sealed class CloudProviderRegistry
         ArgumentNullException.ThrowIfNull(tracking);
         var provider = GetById(tracking.ResolvedProviderId);
         if (provider is null &&
-            tracking.CloudKind is RootKind.CloudYouTube or RootKind.CloudBilibili &&
+            tracking.CloudKind == RootKind.CloudExtension &&
+            (string.IsNullOrWhiteSpace(tracking.ResolvedProviderId) || IsLegacyRemovedBuiltinId(tracking.ResolvedProviderId)) &&
             !string.IsNullOrWhiteSpace(tracking.SourceUrl))
         {
             provider = GetBestCompatibleProvider(tracking.SourceUrl);
@@ -524,12 +509,15 @@ public sealed class CloudProviderRegistry
 
             string? builtinName = providerId.Trim().ToLowerInvariant() switch
             {
-                BuiltinYouTubeId => "YouTube",
-                BuiltinBilibiliId => "Bilibili",
                 BuiltinGoogleDriveId => "Google Drive",
                 _ => null
             };
             if (builtinName is not null) return builtinName;
+
+            if (IsLegacyRemovedBuiltinId(providerId))
+            {
+                return "Extension";
+            }
 
             if (providerId.StartsWith("ext.", StringComparison.OrdinalIgnoreCase) && providerId.Length > 4)
             {
@@ -540,9 +528,7 @@ public sealed class CloudProviderRegistry
 
         return fallbackKind switch
         {
-            RootKind.CloudBilibili => "Bilibili",
             RootKind.CloudGoogleDrive => "Google Drive",
-            RootKind.CloudYouTube => "YouTube",
             _ => "Extension"
         };
     }

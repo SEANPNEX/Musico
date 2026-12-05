@@ -120,11 +120,7 @@ interface AppStrings {
     val addYourMusicFoldersTitle: String
     val addYourMusicFoldersDesc: String
     val foldersFooterHint: String
-    val badgeYouTube: String
-    val badgeBilibili: String
     val badgeGoogleDrive: String
-    val badgeYouTubeLocal: String
-    val badgeBilibiliLocal: String
     val badgeGoogleDriveLocal: String
     val badgeCloudLocal: String
     val folderUnavailable: String
@@ -878,11 +874,7 @@ object EnStrings : AppStrings {
     override val addYourMusicFoldersTitle = "Add Your Music Folders"
     override val addYourMusicFoldersDesc = "Pick folders on your device, add a Google Drive link (more sources can be added in Extensions), or copy songs into the Musico Folder and pull down to rescan."
     override val foldersFooterHint = "Add local folders, link Google Drive folders (more sources can be added in Extensions), or copy music into the Musico Folder and pull down to rescan."
-    override val badgeYouTube = "YouTube"
-    override val badgeBilibili = "Bilibili"
     override val badgeGoogleDrive = "Google Drive"
-    override val badgeYouTubeLocal = "YouTube · Local"
-    override val badgeBilibiliLocal = "Bilibili · Local"
     override val badgeGoogleDriveLocal = "Google Drive · Local"
     override val badgeCloudLocal = "Cloud · Local"
     override val folderUnavailable = "Unavailable — folder moved or disconnected"
@@ -1210,7 +1202,7 @@ object EnStrings : AppStrings {
     override val selectResultToPreview = "Select a result to preview"
     override val partialSourcesFailedHint = "Some sources could not be reached."
     override val builtInLyricsSourceHint =
-        "Built-in search uses LRCLIB. Additional sources (e.g. NetEase Cloud Music, Apple Music) can be added via Extensions."
+        "Built-in search uses LRCLIB. Additional sources can be added via Extensions."
     override val couldNotSaveLyricsTitle = "Couldn’t Save Lyrics"
     override val couldNotSearchLyricsTitle = "Couldn’t Search Lyrics"
 
@@ -1637,11 +1629,7 @@ object ZhHansStrings : AppStrings {
     override val addYourMusicFoldersTitle = "添加你的音乐文件夹"
     override val addYourMusicFoldersDesc = "选择设备上的本地文件夹、添加 Google Drive 链接（可在扩展管理中添加更多来源），或将歌曲复制到 Musico 文件夹后下拉重新扫描。"
     override val foldersFooterHint = "添加本地文件夹、关联 Google Drive 文件夹（可在扩展管理中添加更多来源），或将音乐复制到 Musico 文件夹后下拉重新扫描。"
-    override val badgeYouTube = "YouTube"
-    override val badgeBilibili = "Bilibili"
     override val badgeGoogleDrive = "Google Drive"
-    override val badgeYouTubeLocal = "YouTube · 本地"
-    override val badgeBilibiliLocal = "Bilibili · 本地"
     override val badgeGoogleDriveLocal = "Google Drive · 本地"
     override val badgeCloudLocal = "云端 · 本地"
     override val folderUnavailable = "不可用 — 文件夹已移动或断开连接"
@@ -1969,7 +1957,7 @@ object ZhHansStrings : AppStrings {
     override val selectResultToPreview = "选择一条结果以预览"
     override val partialSourcesFailedHint = "部分来源暂时无法访问。"
     override val builtInLyricsSourceHint =
-        "内置搜索使用 LRCLIB；如需网易云音乐、Apple Music 等更多歌词来源，可在扩展中添加。"
+        "内置搜索使用 LRCLIB，可在扩展中添加更多歌词来源。"
     override val couldNotSaveLyricsTitle = "无法保存歌词"
     override val couldNotSearchLyricsTitle = "无法搜索歌词"
 

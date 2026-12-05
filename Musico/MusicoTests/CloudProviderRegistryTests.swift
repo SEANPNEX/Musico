@@ -130,23 +130,23 @@ private final class LocalRedirectHTTPServer: @unchecked Sendable {
 
 final class CloudProviderRegistryTests: XCTestCase {
 
-    func testBackwardsCompatibleV1113JSONDecodingAndProviderIDMapping() throws {
-        let v1113LibraryJSON = """
+    func testBackwardsCompatibleLegacyJSONDecodingAndProviderIDMapping() throws {
+        let legacyLibraryJSON = """
         {
           "roots": [
             {
               "id": "11111111-1111-1111-1111-111111111111",
-              "name": "YT Mix",
-              "kind": "cloudYouTube",
-              "sourceURL": "https://music.youtube.com/playlist?list=PL123",
+              "name": "Legacy Mix A",
+              "kind": "cloudLegacyAlpha",
+              "sourceURL": "https://music.alpha.example/playlist?list=PL123",
               "remoteID": "PL123"
             },
             {
               "id": "22222222-2222-2222-2222-222222222222",
-              "name": "Bili Mix",
-              "kind": "cloudBilibili",
-              "sourceURL": "https://www.bilibili.com/video/BV1xx411c7mD",
-              "remoteID": "BV1xx411c7mD"
+              "name": "Legacy Mix B",
+              "kind": "cloudLegacyBeta",
+              "sourceURL": "https://media.beta.example/collection/COL123",
+              "remoteID": "COL123"
             },
             {
               "id": "33333333-3333-3333-3333-333333333333",
@@ -159,14 +159,14 @@ final class CloudProviderRegistryTests: XCTestCase {
               "id": "44444444-4444-4444-4444-444444444444",
               "name": "Tracked Local",
               "kind": "picked",
-              "sourceURL": "https://music.youtube.com/playlist?list=PL999",
+              "sourceURL": "https://music.alpha.example/playlist?list=PL999",
               "remoteID": "PL999",
-              "linkedCloudKind": "cloudYouTube",
+              "linkedCloudKind": "cloudLegacyAlpha",
               "trackedSubfolders": {
                 "Sub": {
-                  "sourceURL": "https://www.bilibili.com/video/BV1sub",
-                  "remoteID": "BV1sub",
-                  "cloudKind": "cloudBilibili"
+                  "sourceURL": "https://media.beta.example/collection/COLsub",
+                  "remoteID": "COLsub",
+                  "cloudKind": "cloudLegacyBeta"
                 }
               }
             }
@@ -179,15 +179,17 @@ final class CloudProviderRegistryTests: XCTestCase {
             var roots: [LibraryRoot]
             var tracks: [Track]
         }
-        let decoded = try JSONDecoder().decode(LegacyLib.self, from: Data(v1113LibraryJSON.utf8))
+        let decoded = try JSONDecoder().decode(LegacyLib.self, from: Data(legacyLibraryJSON.utf8))
         XCTAssertEqual(decoded.roots.count, 4)
+        XCTAssertEqual(decoded.roots[0].kind, .cloudExtension)
+        XCTAssertEqual(decoded.roots[1].kind, .cloudExtension)
         XCTAssertNil(decoded.roots[0].providerID)
-        XCTAssertEqual(decoded.roots[0].resolvedProviderID, BuiltInProviderID.youtube)
-        XCTAssertEqual(decoded.roots[1].resolvedProviderID, BuiltInProviderID.bilibili)
+        XCTAssertNil(decoded.roots[0].resolvedProviderID)
+        XCTAssertNil(decoded.roots[1].resolvedProviderID)
         XCTAssertEqual(decoded.roots[2].resolvedProviderID, BuiltInProviderID.googleDrive)
         XCTAssertNil(decoded.roots[3].resolvedProviderID)
-        XCTAssertEqual(decoded.roots[3].effectiveProviderID, BuiltInProviderID.youtube)
-        XCTAssertEqual(decoded.roots[3].normalizedTrackedSubfolders["Sub"]?.resolvedProviderID, BuiltInProviderID.bilibili)
+        XCTAssertEqual(decoded.roots[3].linkedCloudKind, .cloudExtension)
+        XCTAssertEqual(decoded.roots[3].normalizedTrackedSubfolders["Sub"]?.cloudKind, .cloudExtension)
 
         // CloudFolderManifest from v1.1.13 without providerID decodes cleanly
         let v1113ManifestJSON = """
@@ -435,28 +437,29 @@ final class CloudProviderRegistryTests: XCTestCase {
         XCTAssertTrue(store.isAvailable(alphaRoot))
     }
 
-    func testBareRegistryExcludesYouTubeAndBilibiliAndResolvesLegacyRootsViaExtensions() async throws {
+    func testBareRegistryHasOnlyGoogleDriveAndResolvesMigratedRootsViaExtensions() async throws {
         let registry = CloudProviderRegistry()
         XCTAssertEqual(registry.allProviders().map(\.id), [BuiltInProviderID.googleDrive])
-        XCTAssertNil(registry.provider(forID: BuiltInProviderID.youtube))
-        XCTAssertNil(registry.provider(forID: BuiltInProviderID.bilibili))
+        XCTAssertNil(registry.provider(forID: "builtin.legacyA"))
+        XCTAssertNil(registry.provider(forID: "builtin.legacyB"))
         XCTAssertNotNil(registry.provider(forID: BuiltInProviderID.googleDrive))
 
-        let ytRoot = LibraryRoot(
+        let alphaRoot = LibraryRoot(
             id: UUID(),
-            name: "Legacy YT",
-            kind: .cloudYouTube,
+            name: "Legacy Alpha",
+            kind: .cloudExtension,
             bookmark: nil,
-            sourceURL: "https://music.youtube.com/playlist?list=PLlegacy",
-            remoteID: "PLlegacy"
+            sourceURL: "https://music.alpha.example/playlist?list=PLlegacy",
+            remoteID: "PLlegacy",
+            providerID: "builtin.legacyA"
         )
-        let biliRoot = LibraryRoot(
+        let betaRoot = LibraryRoot(
             id: UUID(),
-            name: "Legacy Bili",
-            kind: .cloudBilibili,
+            name: "Legacy Beta",
+            kind: .cloudExtension,
             bookmark: nil,
-            sourceURL: "https://www.bilibili.com/video/BV1xx411c7mD",
-            remoteID: "BV1xx411c7mD"
+            sourceURL: "https://media.beta.example/collection/COL123",
+            remoteID: "COL123"
         )
         let driveRoot = LibraryRoot(
             id: UUID(),
@@ -466,11 +469,11 @@ final class CloudProviderRegistryTests: XCTestCase {
             sourceURL: "https://drive.google.com/drive/folders/fld1",
             remoteID: "fld1"
         )
-        let ytTrack = Track(
-            id: "yt-1",
-            rootID: ytRoot.id,
+        let alphaTrack = Track(
+            id: "alpha-1",
+            rootID: alphaRoot.id,
             relativePath: "vid1",
-            title: "YT",
+            title: "Alpha",
             artist: "Art",
             album: "Alb",
             albumArtist: "Art",
@@ -479,14 +482,14 @@ final class CloudProviderRegistryTests: XCTestCase {
             modified: Date(),
             hasEmbeddedLyrics: false,
             dateAdded: Date(),
-            cloudSource: "youtube",
+            cloudSource: "legacy_alpha",
             remoteTrackID: "vid1"
         )
-        let biliTrack = Track(
-            id: "bili-1",
-            rootID: biliRoot.id,
-            relativePath: "BV1xx411c7mD",
-            title: "Bili",
+        let betaTrack = Track(
+            id: "beta-1",
+            rootID: betaRoot.id,
+            relativePath: "COL123",
+            title: "Beta",
             artist: "Art",
             album: "Alb",
             albumArtist: "Art",
@@ -495,39 +498,39 @@ final class CloudProviderRegistryTests: XCTestCase {
             modified: Date(),
             hasEmbeddedLyrics: false,
             dateAdded: Date(),
-            cloudSource: "bilibili",
-            remoteTrackID: "BV1xx411c7mD#1"
+            cloudSource: "legacy_beta",
+            remoteTrackID: "COL123#1"
         )
 
-        // Without installed plugins, legacy YouTube/Bilibili resolve to nil while Google Drive still resolves.
-        XCTAssertNil(registry.provider(forRoot: ytRoot))
-        XCTAssertNil(registry.provider(forRoot: biliRoot))
-        XCTAssertNil(registry.provider(forTrack: ytTrack, root: ytRoot))
-        XCTAssertNil(registry.provider(forTrack: biliTrack, root: biliRoot))
-        XCTAssertNil(registry.providerForKind(.cloudYouTube, providerID: BuiltInProviderID.youtube, sourceURL: ytRoot.sourceURL))
-        XCTAssertNil(registry.providerForKind(.cloudBilibili, providerID: BuiltInProviderID.bilibili, sourceURL: biliRoot.sourceURL))
+        // Without installed extensions, migrated legacy roots resolve to nil while Google Drive still resolves.
+        XCTAssertNil(registry.provider(forRoot: alphaRoot))
+        XCTAssertNil(registry.provider(forRoot: betaRoot))
+        XCTAssertNil(registry.provider(forTrack: alphaTrack, root: alphaRoot))
+        XCTAssertNil(registry.provider(forTrack: betaTrack, root: betaRoot))
+        XCTAssertNil(registry.providerForKind(.cloudExtension, providerID: "builtin.legacyA", sourceURL: alphaRoot.sourceURL))
+        XCTAssertNil(registry.providerForKind(.cloudExtension, providerID: nil, sourceURL: betaRoot.sourceURL))
         XCTAssertEqual(registry.provider(forRoot: driveRoot)?.id, BuiltInProviderID.googleDrive)
 
-        // Installing YouTube and Bilibili JS extensions seamlessly backs legacy roots and tracks.
-        let ytExt = StubExtensionProvider(
-            id: "ext.youtube-search",
-            displayName: "YouTube Search",
-            urlPrefix: "youtube.com"
+        // Installing matching JS extensions seamlessly resolves migrated roots and tracks by source URL.
+        let alphaExt = StubExtensionProvider(
+            id: "ext.alpha-source",
+            displayName: "Alpha Source",
+            urlPrefix: "alpha.example"
         )
-        let biliExt = StubExtensionProvider(
-            id: "ext.bilibili-search",
-            displayName: "Bilibili Search",
-            urlPrefix: "bilibili.com"
+        let betaExt = StubExtensionProvider(
+            id: "ext.beta-source",
+            displayName: "Beta Source",
+            urlPrefix: "beta.example"
         )
-        registry.registerExtension(ytExt)
-        registry.registerExtension(biliExt)
+        registry.registerExtension(alphaExt)
+        registry.registerExtension(betaExt)
 
-        XCTAssertEqual(registry.provider(forRoot: ytRoot)?.id, "ext.youtube-search")
-        XCTAssertEqual(registry.provider(forRoot: biliRoot)?.id, "ext.bilibili-search")
-        XCTAssertEqual(registry.provider(forTrack: ytTrack, root: ytRoot)?.id, "ext.youtube-search")
-        XCTAssertEqual(registry.provider(forTrack: biliTrack, root: biliRoot)?.id, "ext.bilibili-search")
-        XCTAssertEqual(registry.providerForKind(.cloudYouTube, providerID: nil, sourceURL: ytRoot.sourceURL)?.id, "ext.youtube-search")
-        XCTAssertEqual(registry.providerForKind(.cloudBilibili, providerID: BuiltInProviderID.bilibili, sourceURL: nil)?.id, "ext.bilibili-search")
+        XCTAssertEqual(registry.provider(forRoot: alphaRoot)?.id, "ext.alpha-source")
+        XCTAssertEqual(registry.provider(forRoot: betaRoot)?.id, "ext.beta-source")
+        XCTAssertEqual(registry.provider(forTrack: alphaTrack, root: alphaRoot)?.id, "ext.alpha-source")
+        XCTAssertEqual(registry.provider(forTrack: betaTrack, root: betaRoot)?.id, "ext.beta-source")
+        XCTAssertEqual(registry.providerForKind(.cloudExtension, providerID: nil, sourceURL: alphaRoot.sourceURL)?.id, "ext.alpha-source")
+        XCTAssertEqual(registry.providerForKind(.cloudExtension, providerID: "builtin.legacyB", sourceURL: betaRoot.sourceURL)?.id, "ext.beta-source")
     }
 }
 

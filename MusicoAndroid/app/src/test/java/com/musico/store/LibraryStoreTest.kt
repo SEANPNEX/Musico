@@ -313,12 +313,12 @@ class LibraryStoreTest {
             override suspend fun probeRange(url: String, headers: Map<String, String>): Int = 206
         }
 
-        val ytExtProvider = object : CloudSourceProvider {
-            override val providerId: String = CloudProviderIds.YOUTUBE_EXTENSION
+        val alphaExtProvider = object : CloudSourceProvider {
+            override val providerId: String = "ext.alpha-source"
             override val rootKind: RootKind = RootKind.CLOUD_EXTENSION
-            override val cloudSourceSlug: String = CloudSource.YOUTUBE
-            override val displayName: String = "YouTube Search"
-            override val badgeLabel: String = "YouTube"
+            override val cloudSourceSlug: String = "ext.alpha-source"
+            override val displayName: String = "Alpha Source"
+            override val badgeLabel: String = "Alpha"
             override val isBuiltin: Boolean = false
             override val supportsTree: Boolean = false
             override val supportsCookie: Boolean = true
@@ -328,7 +328,7 @@ class LibraryStoreTest {
                 val match = Regex("list=([A-Za-z0-9_-]+)").find(rawInput) ?: return null
                 val id = match.groupValues[1]
                 return CloudUrlMatch(
-                    normalizedUrl = "https://www.youtube.com/playlist?list=$id",
+                    normalizedUrl = "https://alpha.example/playlist?list=$id",
                     remoteId = id,
                 )
             }
@@ -360,7 +360,7 @@ class LibraryStoreTest {
                     }
                 }
                 return CloudPlaylistResult(
-                    source = CloudSource.YOUTUBE,
+                    source = "ext.alpha-source",
                     remoteId = "PLcloud123456",
                     title = playlistTitle,
                     tracks = tracks,
@@ -380,7 +380,7 @@ class LibraryStoreTest {
         fun makeCloudStore(withExtension: Boolean = true): LibraryStore {
             val registry = CloudProviderRegistry(GoogleDriveClient(fakeHttp))
             if (withExtension) {
-                registry.registerExtensionProvider(ytExtProvider)
+                registry.registerExtensionProvider(alphaExtProvider)
             }
             return LibraryStore(
                 directory = stateDir,
@@ -393,25 +393,25 @@ class LibraryStoreTest {
             )
         }
 
-        // Bare app without YouTube extension must reject YouTube URL.
+        // Bare app without external extension must reject external URL.
         val bareStore = makeCloudStore(withExtension = false)
-        assertTrue(bareStore.addCloudRoot("https://music.youtube.com/playlist?list=PLcloud123456").isFailure)
+        assertTrue(bareStore.addCloudRoot("https://alpha.example/playlist?list=PLcloud123456").isFailure)
 
         val store = makeCloudStore(withExtension = true)
-        val added = store.addCloudRoot("https://music.youtube.com/playlist?list=PLcloud123456")
+        val added = store.addCloudRoot("https://alpha.example/playlist?list=PLcloud123456")
         assertTrue(added.isSuccess)
 
-        val dup = store.addCloudRoot("https://www.youtube.com/playlist?list=PLcloud123456")
+        val dup = store.addCloudRoot("https://www.alpha.example/playlist?list=PLcloud123456")
         assertTrue(dup.isFailure)
 
         val cloudRoot = store.state.value.roots.first { it.kind == RootKind.CLOUD_EXTENSION }
         assertEquals("Cloud Mix", cloudRoot.name)
-        assertEquals(CloudProviderIds.YOUTUBE_EXTENSION, cloudRoot.providerId)
+        assertEquals("ext.alpha-source", cloudRoot.providerId)
         assertTrue(store.isAvailable(cloudRoot))
         assertEquals(1, store.state.value.tracks.size)
         val firstTrack = store.state.value.tracks.first()
         assertTrue(firstTrack.isCloud)
-        assertEquals(CloudSource.YOUTUBE, firstTrack.cloudSource)
+        assertEquals("ext.alpha-source", firstTrack.cloudSource)
         assertTrue(store.isAvailable(firstTrack))
         val originalAddedMs = firstTrack.dateAddedEpochMs
 
@@ -704,38 +704,38 @@ class LibraryStoreTest {
     }
 
     @Test
-    fun cloudFolderReorderingWorksForYouTubeAndBilibiliExtensionsAndSurvivesSyncAndReload() = runBlocking {
-        var includeNewYtTrack = false
-        var includeNewBiliTrack = false
+    fun cloudFolderReorderingWorksForExtensionsAndSurvivesSyncAndReload() = runBlocking {
+        var includeNewAlphaTrack = false
+        var includeNewBetaTrack = false
         val registry = CloudProviderRegistry()
         registry.registerExtensionProvider(
             object : CloudSourceProvider {
-                override val providerId: String = CloudProviderIds.YOUTUBE_EXTENSION
+                override val providerId: String = "ext.alpha-source"
                 override val rootKind: RootKind = RootKind.CLOUD_EXTENSION
                 override val cloudSourceSlug: String = providerId
-                override val displayName: String = "YouTube Search"
-                override val badgeLabel: String = "YouTube"
+                override val displayName: String = "Alpha Source"
+                override val badgeLabel: String = "Alpha"
                 override val isBuiltin: Boolean = false
                 override val supportsTree: Boolean = false
                 override val supportsCookie: Boolean = true
                 override val usesFlatCloudListing: Boolean = true
                 override fun canHandle(rawInput: String): CloudUrlMatch? {
-                    val idx = rawInput.indexOf("https://music.youtube.com/")
+                    val idx = rawInput.indexOf("https://alpha.example/")
                     if (idx < 0) return null
                     val url = rawInput.substring(idx).trimEnd('。')
-                    return CloudUrlMatch(url, "PLcloudyt1234")
+                    return CloudUrlMatch(url, "PLalpha1234")
                 }
 
                 override suspend fun fetchCollection(sourceUrl: String, cookie: String?): CloudPlaylistResult {
                     val tracks = buildList {
-                        add(CloudTrackMetadata("yt_vid_0001", "YT One", "Art 1", "YT Mix", 180.0))
-                        add(CloudTrackMetadata("yt_vid_0002", "YT Two", "Art 2", "YT Mix", 190.0))
-                        add(CloudTrackMetadata("yt_vid_0003", "YT Three", "Art 3", "YT Mix", 200.0))
-                        if (includeNewYtTrack) {
-                            add(CloudTrackMetadata("yt_vid_0004", "YT Four", "Art 4", "YT Mix", 240.0))
+                        add(CloudTrackMetadata("alpha_0001", "Alpha One", "Art 1", "Alpha Mix", 180.0))
+                        add(CloudTrackMetadata("alpha_0002", "Alpha Two", "Art 2", "Alpha Mix", 190.0))
+                        add(CloudTrackMetadata("alpha_0003", "Alpha Three", "Art 3", "Alpha Mix", 200.0))
+                        if (includeNewAlphaTrack) {
+                            add(CloudTrackMetadata("alpha_0004", "Alpha Four", "Art 4", "Alpha Mix", 240.0))
                         }
                     }
-                    return CloudPlaylistResult(providerId, "PLcloudyt1234", "YT Mix", tracks)
+                    return CloudPlaylistResult(providerId, "PLalpha1234", "Alpha Mix", tracks)
                 }
 
                 override suspend fun resolveStream(
@@ -750,17 +750,17 @@ class LibraryStoreTest {
         )
         registry.registerExtensionProvider(
             object : CloudSourceProvider {
-                override val providerId: String = CloudProviderIds.BILIBILI_EXTENSION
+                override val providerId: String = "ext.beta-source"
                 override val rootKind: RootKind = RootKind.CLOUD_EXTENSION
                 override val cloudSourceSlug: String = providerId
-                override val displayName: String = "Bilibili Search"
-                override val badgeLabel: String = "Bilibili"
+                override val displayName: String = "Beta Source"
+                override val badgeLabel: String = "Beta"
                 override val isBuiltin: Boolean = false
                 override val supportsTree: Boolean = false
                 override val supportsCookie: Boolean = true
                 override val usesFlatCloudListing: Boolean = true
                 override fun canHandle(rawInput: String): CloudUrlMatch? {
-                    val idx = rawInput.indexOf("https://space.bilibili.com/")
+                    val idx = rawInput.indexOf("https://beta.example/")
                     if (idx < 0) return null
                     val url = rawInput.substring(idx).trim()
                     return CloudUrlMatch(url, "fav:987654")
@@ -768,14 +768,14 @@ class LibraryStoreTest {
 
                 override suspend fun fetchCollection(sourceUrl: String, cookie: String?): CloudPlaylistResult {
                     val tracks = buildList {
-                        add(CloudTrackMetadata("BV1111111111", "Bili One", "UP1", "Bili Fav", 100.0))
-                        add(CloudTrackMetadata("BV2222222222", "Bili Two", "UP2", "Bili Fav", 120.0))
-                        add(CloudTrackMetadata("BV3333333333", "Bili Three", "UP3", "Bili Fav", 140.0))
-                        if (includeNewBiliTrack) {
-                            add(CloudTrackMetadata("BV4444444444", "Bili Four", "UP4", "Bili Fav", 210.0))
+                        add(CloudTrackMetadata("ITEM11111111", "Beta One", "Creator1", "Beta Fav", 100.0))
+                        add(CloudTrackMetadata("ITEM22222222", "Beta Two", "Creator2", "Beta Fav", 120.0))
+                        add(CloudTrackMetadata("ITEM33333333", "Beta Three", "Creator3", "Beta Fav", 140.0))
+                        if (includeNewBetaTrack) {
+                            add(CloudTrackMetadata("ITEM44444444", "Beta Four", "Creator4", "Beta Fav", 210.0))
                         }
                     }
-                    return CloudPlaylistResult(providerId, "fav:987654", "Bili Fav", tracks)
+                    return CloudPlaylistResult(providerId, "fav:987654", "Beta Fav", tracks)
                 }
 
                 override suspend fun resolveStream(
@@ -799,67 +799,67 @@ class LibraryStoreTest {
         )
 
         val store = makeCloudStore()
-        assertTrue(store.addCloudRoot("My Mix https://music.youtube.com/playlist?list=PLcloudyt1234。").isSuccess)
-        assertTrue(store.addCloudRoot("【歌单】深夜听的歌 https://space.bilibili.com/12/favlist?fid=987654").isSuccess)
+        assertTrue(store.addCloudRoot("My Mix https://alpha.example/playlist?list=PLalpha1234。").isSuccess)
+        assertTrue(store.addCloudRoot("【歌单】深夜听的歌 https://beta.example/12/favlist?fid=987654").isSuccess)
 
-        val ytRoot = store.state.value.roots.first { it.resolvedProviderId == CloudProviderIds.YOUTUBE_EXTENSION }
-        val biliRoot = store.state.value.roots.first { it.resolvedProviderId == CloudProviderIds.BILIBILI_EXTENSION }
-        assertEquals("https://music.youtube.com/playlist?list=PLcloudyt1234", ytRoot.sourceUrl)
-        assertEquals("https://space.bilibili.com/12/favlist?fid=987654", biliRoot.sourceUrl)
+        val alphaRoot = store.state.value.roots.first { it.resolvedProviderId == "ext.alpha-source" }
+        val betaRoot = store.state.value.roots.first { it.resolvedProviderId == "ext.beta-source" }
+        assertEquals("https://alpha.example/playlist?list=PLalpha1234", alphaRoot.sourceUrl)
+        assertEquals("https://beta.example/12/favlist?fid=987654", betaRoot.sourceUrl)
 
         // Cloud folders expose tracks directly at root without synthetic subfolders.
-        val (ytFolders, ytInitial) = store.folderContents(ytRoot.id, "")
-        assertTrue(ytFolders.isEmpty())
-        assertEquals(listOf("YT One", "YT Two", "YT Three"), ytInitial.map { it.title })
+        val (alphaFolders, alphaInitial) = store.folderContents(alphaRoot.id, "")
+        assertTrue(alphaFolders.isEmpty())
+        assertEquals(listOf("Alpha One", "Alpha Two", "Alpha Three"), alphaInitial.map { it.title })
 
-        val (biliFolders, biliInitial) = store.folderContents(biliRoot.id, "")
-        assertTrue(biliFolders.isEmpty())
-        assertEquals(listOf("Bili One", "Bili Two", "Bili Three"), biliInitial.map { it.title })
+        val (betaFolders, betaInitial) = store.folderContents(betaRoot.id, "")
+        assertTrue(betaFolders.isEmpty())
+        assertEquals(listOf("Beta One", "Beta Two", "Beta Three"), betaInitial.map { it.title })
 
         // Reorder via setFolderTrackOrder at root and verify both folderContents & tracksUnder match.
-        val ytReorderedIds = listOf(ytInitial[2].id, ytInitial[0].id, ytInitial[1].id)
-        store.setFolderTrackOrder(ytRoot.id, "", ytReorderedIds)
-        assertEquals(TrackSortOrder.CUSTOM, store.folderSortOrder(ytRoot.id, ""))
-        assertEquals(listOf("YT Three", "YT One", "YT Two"), store.folderContents(ytRoot.id, "").second.map { it.title })
-        assertEquals(listOf("YT Three", "YT One", "YT Two"), store.tracksUnder(ytRoot.id, "").map { it.title })
+        val alphaReorderedIds = listOf(alphaInitial[2].id, alphaInitial[0].id, alphaInitial[1].id)
+        store.setFolderTrackOrder(alphaRoot.id, "", alphaReorderedIds)
+        assertEquals(TrackSortOrder.CUSTOM, store.folderSortOrder(alphaRoot.id, ""))
+        assertEquals(listOf("Alpha Three", "Alpha One", "Alpha Two"), store.folderContents(alphaRoot.id, "").second.map { it.title })
+        assertEquals(listOf("Alpha Three", "Alpha One", "Alpha Two"), store.tracksUnder(alphaRoot.id, "").map { it.title })
 
-        // Also works if called with legacy subfolder path (e.g. "cloud_bilibili" / "bilibili").
-        val biliReorderedIds = listOf(biliInitial[1].id, biliInitial[2].id, biliInitial[0].id)
-        store.setFolderTrackOrder(biliRoot.id, "cloud_bilibili", biliReorderedIds)
-        assertEquals(TrackSortOrder.CUSTOM, store.folderSortOrder(biliRoot.id, ""))
-        assertEquals(listOf("Bili Two", "Bili Three", "Bili One"), store.folderContents(biliRoot.id, "").second.map { it.title })
-        assertEquals(listOf("Bili Two", "Bili Three", "Bili One"), store.tracksUnder(biliRoot.id, "").map { it.title })
+        // Also works if called with legacy subfolder path (e.g. "cloud_legacy").
+        val betaReorderedIds = listOf(betaInitial[1].id, betaInitial[2].id, betaInitial[0].id)
+        store.setFolderTrackOrder(betaRoot.id, "cloud_legacy", betaReorderedIds)
+        assertEquals(TrackSortOrder.CUSTOM, store.folderSortOrder(betaRoot.id, ""))
+        assertEquals(listOf("Beta Two", "Beta Three", "Beta One"), store.folderContents(betaRoot.id, "").second.map { it.title })
+        assertEquals(listOf("Beta Two", "Beta Three", "Beta One"), store.tracksUnder(betaRoot.id, "").map { it.title })
 
         // Sync adds new tracks without losing existing tracks or their custom order.
-        includeNewYtTrack = true
-        includeNewBiliTrack = true
+        includeNewAlphaTrack = true
+        includeNewBetaTrack = true
         store.rescan()
         assertEquals(
-            listOf("YT Three", "YT One", "YT Two", "YT Four"),
-            store.folderContents(ytRoot.id, "").second.map { it.title },
+            listOf("Alpha Three", "Alpha One", "Alpha Two", "Alpha Four"),
+            store.folderContents(alphaRoot.id, "").second.map { it.title },
         )
         assertEquals(
-            listOf("YT Three", "YT One", "YT Two", "YT Four"),
-            store.tracksUnder(ytRoot.id, "").map { it.title },
+            listOf("Alpha Three", "Alpha One", "Alpha Two", "Alpha Four"),
+            store.tracksUnder(alphaRoot.id, "").map { it.title },
         )
         assertEquals(
-            listOf("Bili Two", "Bili Three", "Bili One", "Bili Four"),
-            store.folderContents(biliRoot.id, "").second.map { it.title },
+            listOf("Beta Two", "Beta Three", "Beta One", "Beta Four"),
+            store.folderContents(betaRoot.id, "").second.map { it.title },
         )
         assertEquals(
-            listOf("Bili Two", "Bili Three", "Bili One", "Bili Four"),
-            store.tracksUnder(biliRoot.id, "").map { it.title },
+            listOf("Beta Two", "Beta Three", "Beta One", "Beta Four"),
+            store.tracksUnder(betaRoot.id, "").map { it.title },
         )
 
         // Reloading from disk preserves all tracks and custom orders.
         val reloaded = makeCloudStore()
         assertEquals(
-            listOf("YT Three", "YT One", "YT Two", "YT Four"),
-            reloaded.folderContents(ytRoot.id, "").second.map { it.title },
+            listOf("Alpha Three", "Alpha One", "Alpha Two", "Alpha Four"),
+            reloaded.folderContents(alphaRoot.id, "").second.map { it.title },
         )
         assertEquals(
-            listOf("Bili Two", "Bili Three", "Bili One", "Bili Four"),
-            reloaded.tracksUnder(biliRoot.id, "").map { it.title },
+            listOf("Beta Two", "Beta Three", "Beta One", "Beta Four"),
+            reloaded.tracksUnder(betaRoot.id, "").map { it.title },
         )
     }
 
@@ -1151,9 +1151,10 @@ class LibraryStoreTest {
         val sourceRoot = LibraryRoot(
             id = "cloud-src",
             name = "Cloud Mix",
-            kind = RootKind.CLOUD_YOUTUBE,
-            sourceUrl = "https://www.youtube.com/playlist?list=PL_APP",
+            kind = RootKind.CLOUD_EXTENSION,
+            sourceUrl = "https://alpha.example/playlist?list=PL_APP",
             remoteId = "PL_APP",
+            providerId = "ext.alpha-source",
         )
         store.removeSubfolder(LibraryRoot.APP_FOLDER_ID, "Cloud Mix")
         val addInsideApp = store.addLocalFolder(appSub, cloudSourceRoot = sourceRoot)
@@ -1162,7 +1163,7 @@ class LibraryStoreTest {
         val appRoot = store.state.value.roots.first { it.id == LibraryRoot.APP_FOLDER_ID }
         assertNull(appRoot.sourceUrl)
         assertFalse("Cloud Mix" in appRoot.excludedPaths)
-        assertEquals("https://www.youtube.com/playlist?list=PL_APP", appRoot.trackedSubfolders["Cloud Mix"]?.sourceUrl)
+        assertEquals("https://alpha.example/playlist?list=PL_APP", appRoot.trackedSubfolders["Cloud Mix"]?.sourceUrl)
 
         // 2. Adding an external parent containing child subfolder must not duplicate roots; adding nested subfolder inside PICKED root attaches trackedSubfolders.
         val parentDir = tempFolder.newFolder("MusicLibrary")
@@ -1174,7 +1175,7 @@ class LibraryStoreTest {
             store.addLocalFolder(
                 childA,
                 cloudSourceRoot = sourceRoot.copy(
-                    sourceUrl = "https://www.youtube.com/playlist?list=PL_SUBA",
+                    sourceUrl = "https://alpha.example/playlist?list=PL_SUBA",
                     remoteId = "PL_SUBA",
                 ),
             ).isSuccess
@@ -1186,18 +1187,19 @@ class LibraryStoreTest {
         assertEquals(2, store.state.value.roots.size)
         val pickedParent = store.state.value.roots.first { it.kind == RootKind.PICKED }
         assertEquals("MusicLibrary", pickedParent.name)
-        assertEquals("https://www.youtube.com/playlist?list=PL_SUBA", pickedParent.trackedSubfolders["SubA"]?.sourceUrl)
+        assertEquals("https://alpha.example/playlist?list=PL_SUBA", pickedParent.trackedSubfolders["SubA"]?.sourceUrl)
 
         // Adding SubB inside pickedParent attaches SubB tracking cleanly without adding a duplicate root.
         assertTrue(
             store.addLocalFolder(
                 childB,
                 cloudSourceRoot = LibraryRoot(
-                    id = "cloud-bili",
+                    id = "cloud-beta",
                     name = "SubB",
-                    kind = RootKind.CLOUD_BILIBILI,
-                    sourceUrl = "https://www.bilibili.com/video/BV1xx411c7mD",
-                    remoteId = "BV1xx411c7mD",
+                    kind = RootKind.CLOUD_EXTENSION,
+                    sourceUrl = "https://beta.example/video/ITEM12345",
+                    remoteId = "ITEM12345",
+                    providerId = "ext.beta-source",
                 ),
             ).isSuccess
         )
@@ -1205,14 +1207,15 @@ class LibraryStoreTest {
         val refreshedParent = store.state.value.roots.first { it.id == pickedParent.id }
         assertEquals(
             CloudTrackingInfo(
-                sourceUrl = "https://www.bilibili.com/video/BV1xx411c7mD",
-                remoteId = "BV1xx411c7mD",
-                cloudKind = RootKind.CLOUD_BILIBILI,
+                sourceUrl = "https://beta.example/video/ITEM12345",
+                remoteId = "ITEM12345",
+                cloudKind = RootKind.CLOUD_EXTENSION,
+                providerId = "ext.beta-source",
                 lastSyncedEpochMs = refreshedParent.trackedSubfolders["SubB"]?.lastSyncedEpochMs,
             ),
             refreshedParent.trackedSubfolders["SubB"],
         )
-        assertEquals("https://www.youtube.com/playlist?list=PL_SUBA", refreshedParent.trackedSubfolders["SubA"]?.sourceUrl)
+        assertEquals("https://alpha.example/playlist?list=PL_SUBA", refreshedParent.trackedSubfolders["SubA"]?.sourceUrl)
     }
 
     @Test
@@ -1220,20 +1223,20 @@ class LibraryStoreTest {
         val registry = CloudProviderRegistry()
         registry.registerExtensionProvider(
             object : CloudSourceProvider {
-                override val providerId: String = CloudProviderIds.BILIBILI_EXTENSION
+                override val providerId: String = "ext.beta-source"
                 override val rootKind: RootKind = RootKind.CLOUD_EXTENSION
                 override val cloudSourceSlug: String = providerId
-                override val displayName: String = "Bilibili Search"
-                override val badgeLabel: String = "Bilibili"
+                override val displayName: String = "Beta Source"
+                override val badgeLabel: String = "Beta"
                 override val isBuiltin: Boolean = false
                 override val supportsTree: Boolean = false
                 override val supportsCookie: Boolean = true
                 override val usesFlatCloudListing: Boolean = true
                 override fun canHandle(rawInput: String): CloudUrlMatch? =
-                    if (rawInput.contains("bilibili.com")) CloudUrlMatch(rawInput.trim(), "BV1newTest01") else null
+                    if (rawInput.contains("beta.example")) CloudUrlMatch(rawInput.trim(), "ITEMnewTest01") else null
 
                 override suspend fun fetchCollection(sourceUrl: String, cookie: String?): CloudPlaylistResult =
-                    CloudPlaylistResult(providerId, "BV1newTest01", "Bili", emptyList())
+                    CloudPlaylistResult(providerId, "ITEMnewTest01", "Beta", emptyList())
 
                 override suspend fun resolveStream(
                     remoteTrackId: String,
@@ -1256,11 +1259,12 @@ class LibraryStoreTest {
         val subDir = File(docsDir, "Nested/Album").apply { mkdirs() }
         touch("Nested/Album/song.mp3")
         val manifest = CloudFolderManifest(
-            sourceURL = "https://music.youtube.com/playlist?list=PL_OLD",
+            sourceURL = "https://alpha.example/playlist?list=PL_OLD",
             remoteID = "PL_OLD",
-            cloudKind = RootKind.CLOUD_YOUTUBE.name,
+            cloudKind = RootKind.CLOUD_EXTENSION.name,
             lastSyncedEpochMs = 1234L,
             tracks = mapOf("vid1" to "song.mp3"),
+            providerId = "ext.alpha-source",
         )
         val manifestFile = File(subDir, CloudExporter.MANIFEST_FILE_NAME)
         val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
@@ -1269,8 +1273,8 @@ class LibraryStoreTest {
         store.rescan()
         val discovered = store.cloudTracking(LibraryRoot.APP_FOLDER_ID, "Nested/Album")
         assertNotNull(discovered)
-        assertEquals("https://music.youtube.com/playlist?list=PL_OLD", discovered?.sourceUrl)
-        assertEquals(RootKind.CLOUD_YOUTUBE, discovered?.cloudKind)
+        assertEquals("https://alpha.example/playlist?list=PL_OLD", discovered?.sourceUrl)
+        assertEquals(RootKind.CLOUD_EXTENSION, discovered?.cloudKind)
 
         // Updating cloud tracking address validates URL, updates store, persists library.json, and rewrites manifest on disk.
         val badResult = store.updateCloudTrackingAddress(
@@ -1283,20 +1287,20 @@ class LibraryStoreTest {
         val okResult = store.updateCloudTrackingAddress(
             rootId = LibraryRoot.APP_FOLDER_ID,
             path = "Nested/Album",
-            newSourceUrl = "https://www.bilibili.com/video/BV1newTest01",
+            newSourceUrl = "https://beta.example/video/ITEMnewTest01",
             cookie = "SESSDATA=xyz",
         )
         assertTrue(okResult.isSuccess)
         val updated = store.cloudTracking(LibraryRoot.APP_FOLDER_ID, "Nested/Album")
-        assertEquals("https://www.bilibili.com/video/BV1newTest01", updated?.sourceUrl)
+        assertEquals("https://beta.example/video/ITEMnewTest01", updated?.sourceUrl)
         assertEquals(RootKind.CLOUD_EXTENSION, updated?.cloudKind)
-        assertEquals(CloudProviderIds.BILIBILI_EXTENSION, updated?.providerId)
+        assertEquals("ext.beta-source", updated?.providerId)
         assertEquals("SESSDATA=xyz", updated?.cookie)
 
         val rewritten = json.decodeFromString<CloudFolderManifest>(manifestFile.readText(Charsets.UTF_8))
-        assertEquals("https://www.bilibili.com/video/BV1newTest01", rewritten.sourceURL)
+        assertEquals("https://beta.example/video/ITEMnewTest01", rewritten.sourceURL)
         assertEquals(RootKind.CLOUD_EXTENSION.name, rewritten.cloudKind)
-        assertEquals(CloudProviderIds.BILIBILI_EXTENSION, rewritten.providerId)
+        assertEquals("ext.beta-source", rewritten.providerId)
 
         // Deleting the folder on disk prunes stale trackedSubfolders entry during next scan.
         subDir.deleteRecursively()
@@ -1858,7 +1862,7 @@ class LibraryStoreTest {
             )
         }
 
-        val biliHttp = object : CloudHttpClient {
+        val betaHttp = object : CloudHttpClient {
             override suspend fun get(url: String, headers: Map<String, String>, followRedirects: Boolean): CloudHttpResponse =
                 CloudHttpResponse(404, url, emptyMap(), ByteArray(0))
 
@@ -1870,22 +1874,22 @@ class LibraryStoreTest {
         val registry = CloudProviderRegistry()
         registry.registerExtensionProvider(
             object : CloudSourceProvider {
-                override val providerId: String = "ext.bili"
+                override val providerId: String = "ext.beta-source"
                 override val rootKind: RootKind = RootKind.CLOUD_EXTENSION
-                override val cloudSourceSlug: String = CloudSource.BILIBILI
-                override val displayName: String = "Bili"
-                override val badgeLabel: String = "Bili"
+                override val cloudSourceSlug: String = "ext.beta-source"
+                override val displayName: String = "Beta"
+                override val badgeLabel: String = "Beta"
                 override val isBuiltin: Boolean = false
                 override val supportsTree: Boolean = false
                 override val supportsCookie: Boolean = false
                 override val usesFlatCloudListing: Boolean = true
                 override fun canHandle(rawInput: String): CloudUrlMatch? =
-                    if (rawInput.startsWith("https://bili.test/")) CloudUrlMatch(rawInput.trim(), "bv1") else null
+                    if (rawInput.startsWith("https://beta.test/")) CloudUrlMatch(rawInput.trim(), "item1") else null
 
                 override suspend fun fetchCollection(sourceUrl: String, cookie: String?): CloudPlaylistResult =
                     CloudPlaylistResult(
-                        source = CloudSource.BILIBILI,
-                        remoteId = "bv1",
+                        source = "ext.beta-source",
+                        remoteId = "item1",
                         title = "Cloud Mix",
                         tracks = listOf(CloudTrackMetadata("p1", "Cloud Song", "Old Cloud Artist", "Cloud Mix", 90.0)),
                     )
@@ -1897,7 +1901,7 @@ class LibraryStoreTest {
                     forceRefresh: Boolean,
                     quality: String?,
                     purpose: CloudStreamPurpose,
-                ): ResolvedStream = ResolvedStream("https://bili.test/stream")
+                ): ResolvedStream = ResolvedStream("https://beta.test/stream")
             },
         )
 
@@ -1922,11 +1926,11 @@ class LibraryStoreTest {
             reader = reader,
             artwork = artCache,
             context = null,
-            cloudHttpClient = biliHttp,
+            cloudHttpClient = betaHttp,
             providerRegistry = registry,
         )
         store.rescan()
-        assertTrue(store.addCloudRoot("https://bili.test/1").isSuccess)
+        assertTrue(store.addCloudRoot("https://beta.test/1").isSuccess)
 
         val localTracks = store.state.value.tracks.filter { !it.isCloud }.associateBy { it.fileName }
         val flacTrack = localTracks.getValue("one.flac")
@@ -2001,7 +2005,7 @@ class LibraryStoreTest {
             reader = reader,
             artwork = artCache,
             context = null,
-            cloudHttpClient = biliHttp,
+            cloudHttpClient = betaHttp,
             providerRegistry = registry,
         )
         val reloadedCloud = reloaded.track(cloudTrack.id)!!

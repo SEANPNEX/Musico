@@ -4,9 +4,9 @@
 
 Write one JavaScript extension in CommonJS format and run it natively inside **Musico** across **iOS / iPadOS / macOS** (`JavaScriptCore`), **Android** (`QuickJS`), and **Windows** (`Jint`) with zero WebViews `(ﾉ◕ヮ◕)ﾉ*:･ﾟ✧`! One extension model powers three workflows seamlessly:
 
-1. **Custom Cloud Sources** (`"playlist"`, `"tree"`, `"stream"`): Shared `CloudSourceProvider` pipeline with YouTube, Bilibili, and Google Drive — automatically getting **Save to Local Folder**, **Update from Cloud**, **Playlists**, **Offline Cache**, and custom source badge pills.
+1. **Custom Cloud Sources** (`"playlist"`, `"tree"`, `"stream"`): Shared `CloudSourceProvider` pipeline alongside built-in **Google Drive** — automatically getting **Save to Local Folder**, **Update from Cloud**, **Playlists**, **Offline Cache**, and custom source badge pills.
 2. **Extension-Only Cloud Search** (`"search"`): Opt-in search tab in **Songs** with conditional source switcher (stays hidden with zero `"search"` extensions enabled), ephemeral playback excluded from Library & Stats, single-track **Save to Local Folder…**, and playlist/album preview sheets with **Add as Cloud Folder**.
-3. **Custom Cloud Lyrics Providers** (`"lyrics"`): Plugs directly into Musico's on-demand **Search Online…** lyrics picker alongside built-in **LRCLIB** and **NetEase**!
+3. **Custom Cloud Lyrics Providers** (`"lyrics"`): Plugs directly into Musico's on-demand **Search Online…** lyrics picker alongside built-in **LRCLIB**!
 
 ---
 
@@ -304,7 +304,7 @@ module.exports = {
 
 ## 4. Cloud Lyrics Extension Example (`"lyrics"` + `searchLyrics`)
 
-Want to plug a custom lyrics source straight into **Lyrics → Search Online…** alongside **LRCLIB** and **NetEase**? Declare `"lyrics"` in `capabilities` and export `searchLyrics(ctx, req)` — no `urlPatterns` or `canHandle` required!
+Want to plug a custom lyrics source straight into **Lyrics → Search Online…** alongside built-in **LRCLIB**? Declare `"lyrics"` in `capabilities` and export `searchLyrics(ctx, req)` — no `urlPatterns` or `canHandle` required!
 
 ```js
 'use strict';

@@ -78,11 +78,11 @@ class CloudClientsTest {
         var resolveCalls = 0
         val registry = CloudProviderRegistry()
         val extProvider = object : CloudSourceProvider {
-            override val providerId: String = "ext.youtube-search"
+            override val providerId: String = "ext.alpha-source"
             override val rootKind: RootKind = RootKind.CLOUD_EXTENSION
             override val cloudSourceSlug: String = providerId
-            override val displayName: String = "YouTube Search"
-            override val badgeLabel: String = "YouTube"
+            override val displayName: String = "Alpha Source"
+            override val badgeLabel: String = "Alpha"
             override val isBuiltin: Boolean = false
             override val supportsTree: Boolean = false
             override val supportsCookie: Boolean = true
@@ -112,7 +112,7 @@ class CloudClientsTest {
         val track = Track(
             id = "t1",
             rootId = "r1",
-            relativePath = "cloud_youtube/abc12345678",
+            relativePath = "cloud_extension/abc12345678",
             title = "Song",
             artist = "Artist",
             album = "Album",
@@ -121,7 +121,7 @@ class CloudClientsTest {
             fileSize = 0L,
             modifiedEpochMs = 0L,
             dateAddedEpochMs = 1L,
-            cloudSource = CloudSource.YOUTUBE,
+            cloudSource = "ext.alpha-source",
             remoteTrackId = "abc12345678",
         )
 
@@ -164,11 +164,12 @@ class CloudClientsTest {
 
         val cloudRoot = LibraryRoot(
             id = "c1",
-            name = "YT Mix",
-            kind = RootKind.CLOUD_YOUTUBE,
-            sourceUrl = "https://music.youtube.com/playlist?list=PL123",
+            name = "Alpha Mix",
+            kind = RootKind.CLOUD_EXTENSION,
+            sourceUrl = "https://alpha.example/playlist?list=PL123",
             remoteId = "PL123",
             lastSyncedEpochMs = 123456L,
+            providerId = "ext.alpha-source",
         )
         val encodedRoot = Persistence.json.encodeToString(LibraryRoot.serializer(), cloudRoot)
         assertEquals(cloudRoot, Persistence.json.decodeFromString<LibraryRoot>(encodedRoot))
@@ -178,38 +179,38 @@ class CloudClientsTest {
     @Test
     fun extractCloudSourceInputHandlesShareTextPunctuationAndMultiUrlCandidates() {
         assertEquals(
-            "https://b23.tv/abc1234",
-            extractCloudSourceInput("【歌单】深夜听的歌 https://b23.tv/abc1234"),
+            "https://b.example/abc1234",
+            extractCloudSourceInput("【歌单】深夜听的歌 https://b.example/abc1234"),
         )
         assertEquals(
-            "https://b23.tv/abc1234",
-            extractCloudSourceInput("【歌单】深夜听的歌https://b23.tv/abc1234快去听"),
+            "https://b.example/abc1234",
+            extractCloudSourceInput("【歌单】深夜听的歌https://b.example/abc1234快去听"),
         )
         assertEquals(
-            "https://music.youtube.com/playlist?list=PL123",
-            extractCloudSourceInput("My Mix https://music.youtube.com/playlist?list=PL123。"),
+            "https://alpha.example/playlist?list=PL123",
+            extractCloudSourceInput("My Mix https://alpha.example/playlist?list=PL123。"),
         )
         assertEquals(
-            "https://www.youtube.com/playlist?list=PLabc123",
-            extractCloudSourceInput("Check (https://www.youtube.com/playlist?list=PLabc123), enjoy!"),
+            "https://www.alpha.example/playlist?list=PLabc123",
+            extractCloudSourceInput("Check (https://www.alpha.example/playlist?list=PLabc123), enjoy!"),
         )
         assertEquals(
-            "https://www.bilibili.com/video/BV1xx411c7mD",
-            extractCloudSourceInput("「推荐」[https://www.bilibili.com/video/BV1xx411c7mD]】」》.,'\""),
+            "https://beta.example/video/ITEM12345",
+            extractCloudSourceInput("「推荐」[https://beta.example/video/ITEM12345]】」》.,'\""),
         )
         assertEquals(
-            "https://youtu.be/dQw4w9WgXcQ",
-            extractCloudSourceInput("\"https://youtu.be/dQw4w9WgXcQ\"."),
+            "https://a.example/abc12345",
+            extractCloudSourceInput("\"https://a.example/abc12345\"."),
         )
 
-        // Multi-URL text returns first URL by default (no hardcoded YT/Bili bias), or preferred matcher / Google Drive
+        // Multi-URL text returns first URL by default (no hardcoded third-party bias), or preferred matcher / Google Drive
         assertEquals(
             "https://promo.example.com/intro",
-            extractCloudSourceInput("Info https://promo.example.com/intro listen https://music.youtube.com/playlist?list=PL123"),
+            extractCloudSourceInput("Info https://promo.example.com/intro listen https://alpha.example/playlist?list=PL123"),
         )
         assertEquals(
-            listOf("https://promo.example.com/intro", "https://music.youtube.com/playlist?list=PL123"),
-            extractCloudSourceInputs("Info https://promo.example.com/intro listen https://music.youtube.com/playlist?list=PL123。"),
+            listOf("https://promo.example.com/intro", "https://alpha.example/playlist?list=PL123"),
+            extractCloudSourceInputs("Info https://promo.example.com/intro listen https://alpha.example/playlist?list=PL123。"),
         )
         assertEquals(
             "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp?usp=sharing&resourcekey=0-rk123",
@@ -271,7 +272,7 @@ class CloudClientsTest {
             GoogleDriveClient.parseTarget("https://drive.google.com/open?id=1OpenItem&resourcekey=0-openRk"),
         )
         assertTrue(GoogleDriveClient.canHandle("Check https://drive.google.com/drive/folders/1FolderA」"))
-        assertFalse(GoogleDriveClient.canHandle("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertFalse(GoogleDriveClient.canHandle("https://alpha.example/watch?v=abc12345"))
     }
 
     @Test

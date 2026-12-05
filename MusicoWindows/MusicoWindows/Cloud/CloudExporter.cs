@@ -365,7 +365,8 @@ public sealed class CloudExporter
         CloudPlaylistResult playlist;
         ICloudSourceProvider? resolvedProvider = _providerRegistry.GetById(providerIdHint);
         if (resolvedProvider is null &&
-            kindHint is RootKind.CloudYouTube or RootKind.CloudBilibili)
+            kindHint == RootKind.CloudExtension &&
+            (string.IsNullOrWhiteSpace(providerIdHint) || CloudProviderRegistry.IsLegacyRemovedBuiltinId(providerIdHint)))
         {
             resolvedProvider = _providerRegistry.GetBestCompatibleProvider(rawSource);
         }
@@ -407,8 +408,6 @@ public sealed class CloudExporter
         string cloudSource = resolvedProvider?.CloudSourceKey ?? playlist.Kind switch
         {
             RootKind.CloudGoogleDrive => CloudSources.GoogleDrive,
-            RootKind.CloudBilibili => CloudSources.Bilibili,
-            RootKind.CloudYouTube => CloudSources.YouTube,
             _ => playlist.ResolvedProviderId ?? providerIdHint ?? "extension"
         };
         string albumArtist = resolvedProvider?.DisplayName ?? CloudProviderRegistry.ResolveDisplayLabel(

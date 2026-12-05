@@ -158,7 +158,7 @@ struct CloudLyricsPickerSheet: View {
                 chips
             }
             if extensionStore.activeLyricsExtensions.isEmpty {
-                Text(L10n.tr("Built-in lyrics search uses LRCLIB. Install extensions for additional lyrics providers (such as NetEase Cloud Music or Apple Music)."))
+                Text(L10n.tr("Built-in lyrics search uses LRCLIB. Install extensions for additional lyrics providers."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

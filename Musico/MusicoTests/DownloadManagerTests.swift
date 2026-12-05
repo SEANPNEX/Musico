@@ -188,7 +188,7 @@ final class DownloadManagerTests: XCTestCase {
             modified: Date(timeIntervalSince1970: 0),
             hasEmbeddedLyrics: false,
             dateAdded: Date(timeIntervalSince1970: 0),
-            cloudSource: "youtube",
+            cloudSource: "ext.alpha-source",
             remoteTrackID: id
         )
     }
@@ -306,10 +306,11 @@ final class DownloadManagerTests: XCTestCase {
         let root = LibraryRoot(
             id: UUID(),
             name: "Cloud Mix",
-            kind: .cloudYouTube,
+            kind: .cloudExtension,
             bookmark: nil,
-            sourceURL: "https://music.youtube.com/playlist?list=PLdm",
-            remoteID: "PLdm"
+            sourceURL: "https://alpha.example/playlist?list=PLdm",
+            remoteID: "PLdm",
+            providerID: "ext.alpha-source"
         )
         let t1 = makeCloudTrack(id: "dm-1", title: "Song One")
         let t2 = makeCloudTrack(id: "dm-2", title: "Song Two")
@@ -404,13 +405,14 @@ final class DownloadManagerTests: XCTestCase {
             }
         }
         let fetcher = ExportStubFetcher(result: CloudPlaylistResult(
-            kind: .cloudYouTube,
+            kind: .cloudExtension,
             remoteID: "PLsub",
             title: "Sub Mix",
             tracks: [
                 CloudTrackInfo(remoteTrackID: "dm-1", relativePath: "dm-1", title: "Song One", artist: "A", album: "Al", trackNumber: 1, duration: 10, artworkURL: nil),
                 CloudTrackInfo(remoteTrackID: "dm-2", relativePath: "dm-2", title: "Song Two", artist: "A", album: "Al", trackNumber: 2, duration: 10, artworkURL: nil)
-            ]
+            ],
+            providerID: "ext.alpha-source"
         ))
 
         let library = LibraryStore(
@@ -425,10 +427,11 @@ final class DownloadManagerTests: XCTestCase {
         let cloudRoot = LibraryRoot(
             id: UUID(),
             name: "Cloud Mix",
-            kind: .cloudYouTube,
+            kind: .cloudExtension,
             bookmark: nil,
-            sourceURL: "https://music.youtube.com/playlist?list=PLsub",
-            remoteID: "PLsub"
+            sourceURL: "https://alpha.example/playlist?list=PLsub",
+            remoteID: "PLsub",
+            providerID: "ext.alpha-source"
         )
         let t1 = makeCloudTrack(id: "dm-1", title: "Song One")
 
@@ -468,7 +471,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(library.roots.filter { $0.kind == .picked }.count, 1)
         let parentRoot = try XCTUnwrap(library.roots.first { $0.kind == .picked })
         let subTracking = try XCTUnwrap(library.cloudTracking(rootID: parentRoot.id, path: "SavedSub"))
-        XCTAssertEqual(subTracking.sourceURL, "https://music.youtube.com/playlist?list=PLsub")
+        XCTAssertEqual(subTracking.sourceURL, "https://alpha.example/playlist?list=PLsub")
 
         let updateJob = manager.startTrackedFolderUpdate(
             root: parentRoot,

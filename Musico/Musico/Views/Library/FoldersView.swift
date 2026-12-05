@@ -40,7 +40,7 @@ struct FoldersView: View {
 
     private var unavailableExtensionRoots: [(root: LibraryRoot, availability: CloudExtensionAvailability)] {
         library.roots.compactMap { root in
-            guard root.kind == .cloudExtension || root.kind.isLegacyExtensionBacked else { return nil }
+            guard root.kind == .cloudExtension else { return nil }
             let status = library.cloudExtensionAvailability(for: root)
             return status == .available ? nil : (root, status)
         }
@@ -302,8 +302,6 @@ struct FoldersView: View {
         switch root.kind {
         case .appFolder: appFolderIcon
         case .picked: "folder.fill"
-        case .cloudYouTube: "play.rectangle.fill"
-        case .cloudBilibili: "play.tv.fill"
         case .cloudGoogleDrive: "externaldrive.fill.badge.icloud"
         case .cloudExtension: "puzzlepiece.extension.fill"
         }
@@ -315,7 +313,6 @@ struct FoldersView: View {
         accentColor: Color
     ) -> Color {
         switch root.kind {
-        case .cloudYouTube, .cloudBilibili: .red
         case .cloudGoogleDrive: .blue
         case .cloudExtension: availability == .available ? .indigo : .orange
         case .picked, .appFolder: accentColor
@@ -329,8 +326,6 @@ struct FoldersView: View {
         extensionStore: ExtensionStore? = nil
     ) -> String {
         switch kind {
-        case .cloudYouTube: return L10n.tr("YouTube · Local")
-        case .cloudBilibili: return L10n.tr("Bilibili · Local")
         case .cloudGoogleDrive: return L10n.tr("Google Drive · Local")
         case .cloudExtension:
             if let badge = extensionBadgeLabel(providerID: providerID, extensionStore: extensionStore) {
@@ -343,7 +338,6 @@ struct FoldersView: View {
 
     static func localTrackingColor(for kind: LibraryRoot.Kind?, accentColor: Color) -> Color {
         switch kind {
-        case .cloudYouTube, .cloudBilibili: .red
         case .cloudGoogleDrive: .blue
         case .cloudExtension: .indigo
         default: accentColor
@@ -365,10 +359,6 @@ struct FoldersView: View {
     @MainActor
     private static func sourceLabel(for root: LibraryRoot, library: LibraryStore, extensionStore: ExtensionStore) -> String? {
         switch root.kind {
-        case .cloudYouTube:
-            return library.provider(for: root)?.badgeLabel ?? "YouTube"
-        case .cloudBilibili:
-            return library.provider(for: root)?.badgeLabel ?? "Bilibili"
         case .cloudGoogleDrive:
             return L10n.tr("Google Drive")
         case .cloudExtension:
@@ -485,7 +475,7 @@ struct FoldersView: View {
                 }
             }
             if root.kind.isCloud {
-                if (root.kind == .cloudExtension || root.kind.isLegacyExtensionBacked),
+                if root.kind == .cloudExtension,
                    extAvailability != .available,
                    let suggested = library.compatibleProviders(for: root).first {
                     Button(L10n.tr("Switch Source…"), systemImage: "arrow.triangle.2.circlepath") {
@@ -740,7 +730,7 @@ struct FolderDetailView: View {
         let allDirectSelected = !editableDirectIDs.isEmpty && editableDirectIDs.allSatisfy { selectedTrackIDs.contains($0) }
 
         List {
-            if let root, (root.kind == .cloudExtension || root.kind.isLegacyExtensionBacked), extAvailability != .available {
+            if let root, root.kind == .cloudExtension, extAvailability != .available {
                 let compatible = library.compatibleProviders(for: root)
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .top, spacing: 10) {

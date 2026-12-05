@@ -203,11 +203,12 @@ public sealed class V1112FeaturesTests
         TestHelpers.TouchFile(grandChildDir, "finale.mp3");
 
         CloudExporter.SaveManifest(childDir, new CloudFolderManifest(
-            SourceUrl: "https://www.youtube.com/playlist?list=PLCHILD001",
+            SourceUrl: "https://alpha.example/playlist?list=PLCHILD001",
             RemoteId: "PLCHILD001",
-            CloudKind: RootKind.CloudYouTube.ToString(),
+            CloudKind: RootKind.CloudExtension.ToString(),
             LastSyncedUtc: DateTimeOffset.UtcNow,
-            Tracks: new Dictionary<string, string>(StringComparer.Ordinal)));
+            Tracks: new Dictionary<string, string>(StringComparer.Ordinal),
+            ProviderId: "ext.alpha-source"));
 
         var store = MakeLibrary(stateDir, musicDir);
         var queues = new QueueStore(stateDir);
@@ -241,8 +242,8 @@ public sealed class V1112FeaturesTests
 
         var migratedTracking = store.GetCloudTracking(parentRoot.Id, "Game OST");
         Assert.NotNull(migratedTracking);
-        Assert.Equal("https://www.youtube.com/playlist?list=PLCHILD001", migratedTracking!.SourceUrl);
-        Assert.Equal(RootKind.CloudYouTube, migratedTracking.CloudKind);
+        Assert.Equal("https://alpha.example/playlist?list=PLCHILD001", migratedTracking!.SourceUrl);
+        Assert.Equal(RootKind.CloudExtension, migratedTracking.CloudKind);
 
         var newOpeningTrack = store.Tracks.Single(t => t.RootId == parentRoot.Id && t.RelativePath == "Game OST/opening.mp3");
         Assert.Contains(newOpeningTrack.Id, store.Playlists.First(p => p.Id == plId).TrackIds);
@@ -256,7 +257,7 @@ public sealed class V1112FeaturesTests
         string stateDir = TestHelpers.MakeTempDir();
         string musicDir = TestHelpers.MakeTempDir();
         string parentDir = TestHelpers.MakeTempDir();
-        string exportedSubDir = Path.Combine(parentDir, "BiliMix");
+        string exportedSubDir = Path.Combine(parentDir, "BetaMix");
         string scannedSubDir = Path.Combine(parentDir, "DriveAuto");
         Directory.CreateDirectory(exportedSubDir);
         Directory.CreateDirectory(scannedSubDir);
@@ -267,37 +268,39 @@ public sealed class V1112FeaturesTests
         await store.AddRootAsync(parentDir);
         var parentRoot = store.Roots.Single(r => r.Kind == RootKind.Picked);
 
-        // Simulate user having excluded BiliMix earlier; RegisterExportedCloudFolderAsync un-excludes it and adds zero duplicate roots.
-        store.RemoveSubfolder(parentRoot.Id, "BiliMix");
-        Assert.Contains("BiliMix", store.GetRoot(parentRoot.Id)!.ExcludedPaths!);
+        // Simulate user having excluded BetaMix earlier; RegisterExportedCloudFolderAsync un-excludes it and adds zero duplicate roots.
+        store.RemoveSubfolder(parentRoot.Id, "BetaMix");
+        Assert.Contains("BetaMix", store.GetRoot(parentRoot.Id)!.ExcludedPaths!);
 
         CloudExporter.SaveManifest(exportedSubDir, new CloudFolderManifest(
-            SourceUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
-            RemoteId: "BV1xx411c7mD",
-            CloudKind: RootKind.CloudBilibili.ToString(),
+            SourceUrl: "https://beta.example/video/ITEM12345",
+            RemoteId: "ITEM12345",
+            CloudKind: RootKind.CloudExtension.ToString(),
             LastSyncedUtc: DateTimeOffset.UtcNow,
-            Tracks: new Dictionary<string, string>(StringComparer.Ordinal)));
+            Tracks: new Dictionary<string, string>(StringComparer.Ordinal),
+            ProviderId: "ext.beta-source"));
 
         var cloudSourceRoot = new LibraryRoot(
             Guid.NewGuid(),
-            "Bili Source",
-            RootKind.CloudBilibili,
-            "https://www.bilibili.com/video/BV1xx411c7mD",
-            SourceUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
-            RemoteId: "BV1xx411c7mD",
-            Cookie: "SESSDATA=abc");
+            "Beta Source",
+            RootKind.CloudExtension,
+            "https://beta.example/video/ITEM12345",
+            SourceUrl: "https://beta.example/video/ITEM12345",
+            RemoteId: "ITEM12345",
+            Cookie: "SESSDATA=abc",
+            ProviderId: "ext.beta-source");
 
         await store.RegisterExportedCloudFolderAsync(exportedSubDir, cloudSourceRoot);
 
         Assert.Single(store.Roots, r => r.Kind == RootKind.Picked);
         var updatedParent = store.GetRoot(parentRoot.Id)!;
-        Assert.False(updatedParent.IsExcluded("BiliMix"));
-        Assert.Contains(store.Tracks, t => t.RootId == parentRoot.Id && t.RelativePath == "BiliMix/01.mp3");
+        Assert.False(updatedParent.IsExcluded("BetaMix"));
+        Assert.Contains(store.Tracks, t => t.RootId == parentRoot.Id && t.RelativePath == "BetaMix/01.mp3");
 
-        var subTracking = store.GetCloudTracking(parentRoot.Id, "BiliMix");
+        var subTracking = store.GetCloudTracking(parentRoot.Id, "BetaMix");
         Assert.NotNull(subTracking);
-        Assert.Equal("https://www.bilibili.com/video/BV1xx411c7mD", subTracking!.SourceUrl);
-        Assert.Equal(RootKind.CloudBilibili, subTracking.CloudKind);
+        Assert.Equal("https://beta.example/video/ITEM12345", subTracking!.SourceUrl);
+        Assert.Equal(RootKind.CloudExtension, subTracking.CloudKind);
 
         // FolderScanner + ScanOnceAsync discovers .musico-cloud.json inside DriveAuto subfolder and prunes stale ones when removed.
         CloudExporter.SaveManifest(scannedSubDir, new CloudFolderManifest(
@@ -315,12 +318,12 @@ public sealed class V1112FeaturesTests
         // Editing tracking URL updates both LibraryStore and .musico-cloud.json on disk.
         store.UpdateCloudTrackingAddress(
             parentRoot.Id,
-            "BiliMix",
+            "BetaMix",
             "https://drive.google.com/drive/folders/gdEditedDest1?usp=sharing",
             cookie: "NID=updated",
             proxyUrl: "7890");
 
-        var editedTracking = store.GetCloudTracking(parentRoot.Id, "BiliMix");
+        var editedTracking = store.GetCloudTracking(parentRoot.Id, "BetaMix");
         Assert.NotNull(editedTracking);
         Assert.Equal("https://drive.google.com/drive/folders/gdEditedDest1?usp=sharing", editedTracking!.SourceUrl);
         Assert.Equal("gdEditedDest1", editedTracking.RemoteId);

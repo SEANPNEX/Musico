@@ -83,7 +83,7 @@ class CloudExporterTest {
         id: String,
         title: String,
         remoteId: String = "remote_$id",
-        source: String = CloudSource.YOUTUBE,
+        source: String = "ext.alpha-source",
     ): Track = Track(
         id = id,
         rootId = "root_1",
@@ -103,10 +103,11 @@ class CloudExporterTest {
     private fun cloudRoot(): LibraryRoot = LibraryRoot(
         id = "root_1",
         name = "My: Cloud / Mix?",
-        kind = RootKind.CLOUD_YOUTUBE,
-        sourceUrl = "https://music.youtube.com/playlist?list=PL123",
+        kind = RootKind.CLOUD_EXTENSION,
+        sourceUrl = "https://alpha.example/playlist?list=PL123",
         remoteId = "PL123",
         cookie = "SID=abc",
+        providerId = "ext.alpha-source",
     )
 
     @Test
@@ -144,7 +145,7 @@ class CloudExporterTest {
             val mime = if (track.id == "t3") "audio/webm; codecs=\"opus\"" else "audio/mp4"
             ResolvedStream(
                 url = "https://cdn.example.com/${track.id}",
-                headers = mapOf("Referer" to "https://www.youtube.com/"),
+                headers = mapOf("Referer" to "https://alpha.example/"),
                 mimeType = mime,
             )
         }
@@ -158,11 +159,11 @@ class CloudExporterTest {
         val registry = CloudProviderRegistry()
         registry.registerExtensionProvider(
             object : CloudSourceProvider {
-                override val providerId: String = CloudProviderIds.YOUTUBE_EXTENSION
+                override val providerId: String = "ext.alpha-source"
                 override val rootKind: RootKind = RootKind.CLOUD_EXTENSION
                 override val cloudSourceSlug: String = providerId
-                override val displayName: String = "YouTube Search"
-                override val badgeLabel: String = "YouTube"
+                override val displayName: String = "Alpha Source"
+                override val badgeLabel: String = "Alpha"
                 override val isBuiltin: Boolean = false
                 override val supportsTree: Boolean = false
                 override val supportsCookie: Boolean = true
@@ -213,12 +214,12 @@ class CloudExporterTest {
         val manifest = CloudExporter.loadManifest(targetDir)
         assertNotNull(manifest)
         assertEquals(root.sourceUrl, manifest!!.sourceURL)
-        assertEquals(RootKind.CLOUD_YOUTUBE.name, manifest.cloudKind)
+        assertEquals(RootKind.CLOUD_EXTENSION.name, manifest.cloudKind)
         assertEquals(3, manifest.tracks.size)
         assertEquals("audio:https://cdn.example.com/t1", File(targetDir, "Song_ One.m4a").readText())
         assertEquals("audio:https://cdn.example.com/t2", File(targetDir, "Song_ One (2).m4a").readText())
         assertEquals("audio:https://cdn.example.com/t3", File(targetDir, "Track_Three.webm").readText())
-        assertTrue(recordedHeaders.all { it["Referer"] == "https://www.youtube.com/" })
+        assertTrue(recordedHeaders.all { it["Referer"] == "https://alpha.example/" })
         assertTrue(recordedHeaders.all { it["Range"] == "bytes=0-" })
         assertTrue(progressEvents.contains(Triple(0, 3, "Song: One")))
         assertTrue(progressEvents.contains(Triple(3, 3, "Track/Three")))
@@ -345,14 +346,15 @@ class CloudExporterTest {
             treeUri = targetDir.toURI().toString(),
             sourceUrl = root.sourceUrl,
             remoteId = root.remoteId,
-            linkedCloudKind = RootKind.CLOUD_YOUTUBE,
+            linkedCloudKind = RootKind.CLOUD_EXTENSION,
+            linkedProviderId = "ext.alpha-source",
         )
         val updateSummary = exporter.updateLocalFolder(
             root = trackedRoot,
             targetDir = targetDir,
             fetchPlaylist = { _, _, _ ->
                 CloudPlaylistResult(
-                    source = CloudSource.YOUTUBE,
+                    source = "ext.alpha-source",
                     remoteId = "PL123",
                     title = "Tracked Mix",
                     tracks = listOf(
@@ -512,7 +514,7 @@ class CloudExporterTest {
     }
 
     @Test
-    fun exportTrackUsesBounded4MbRangeChunksForLargeYouTubeStreams() = runBlocking {
+    fun exportTrackUsesBounded4MbRangeChunksForLargeStreams() = runBlocking {
         val totalSize = 9 * 1024 * 1024 + 123
         val payload = ByteArray(totalSize) { index -> ((index * 31 + 7) and 0xFF).toByte() }
         val recordedRanges = mutableListOf<String?>()
@@ -537,13 +539,13 @@ class CloudExporterTest {
             val baseUrl = "http://127.0.0.1:${server.port}/audio"
             val dir = tempFolder.newFolder("chunked_export")
             val root = cloudRoot()
-            val track = cloudTrack("big1", "Large YouTube Mix")
+            val track = cloudTrack("big1", "Large Cloud Mix")
             val resolver = FakeCloudStreamResolver { _, _, _ ->
                 ResolvedStream(
                     url = baseUrl,
                     headers = mapOf(
                         "User-Agent" to "TestAgent",
-                        "X-YouTube-Client-Name" to "101",
+                        "Range" to "bytes=0-",
                     ),
                     mimeType = "audio/mp4",
                     contentLength = totalSize.toLong(),
@@ -553,7 +555,7 @@ class CloudExporterTest {
             val exporter = CloudExporter(context = null, cloudResolver = resolver)
             val savedName = exporter.exportTrack(track, root, dir)
 
-            assertEquals("Large YouTube Mix.m4a", savedName)
+            assertEquals("Large Cloud Mix.m4a", savedName)
             assertEquals(
                 listOf(
                     "bytes=0-4194303",
@@ -615,7 +617,7 @@ class CloudExporterTest {
             assertArrayEquals(largePayload, fallbackOut.toByteArray())
             assertEquals(listOf("/no-range-200" to "bytes=0-4194303"), recordedRanges)
 
-            // Non-YouTube Authorization header skips chunking
+            // Authorization header without explicit Range skips chunking
             recordedRanges.clear()
             val authOut = ByteArrayOutputStream()
             downloader.download(
@@ -627,20 +629,19 @@ class CloudExporterTest {
             assertArrayEquals(largePayload, authOut.toByteArray())
             assertEquals(listOf("/range-partial" to null), recordedRanges)
 
-            // Signed-in YouTube stream (X-YouTube-Client-Name + Authorization) still chunks in 4 MB pieces
+            // Signed-in stream with explicit Range + Authorization still chunks in 4 MB pieces
             recordedRanges.clear()
-            val ytSignedOut = ByteArrayOutputStream()
+            val signedOut = ByteArrayOutputStream()
             downloader.download(
                 "$base/range-partial",
                 mapOf(
                     "Authorization" to "SAPISIDHASH 123_abc",
-                    "X-YouTube-Client-Name" to "101",
                     "Range" to "bytes=0-",
                 ),
                 largeSize.toLong(),
-                ytSignedOut,
+                signedOut,
             )
-            assertArrayEquals(largePayload, ytSignedOut.toByteArray())
+            assertArrayEquals(largePayload, signedOut.toByteArray())
             assertEquals(
                 listOf(
                     "/range-partial" to "bytes=0-4194303",
@@ -820,11 +821,12 @@ class CloudExporterTest {
         val subDir = File(localRootDir, "Nested/SubMix").apply { mkdirs() }
         val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
         val staleManifest = CloudFolderManifest(
-            sourceURL = "https://www.youtube.com/playlist?list=STALE_MANIFEST_URL",
+            sourceURL = "https://alpha.example/playlist?list=STALE_MANIFEST_URL",
             remoteID = "STALE_MANIFEST_URL",
-            cloudKind = RootKind.CLOUD_YOUTUBE.name,
+            cloudKind = RootKind.CLOUD_EXTENSION.name,
             lastSyncedEpochMs = 100L,
             tracks = mapOf("r1" to "Song 1.m4a"),
+            providerId = "ext.alpha-source",
         )
         File(subDir, CloudExporter.MANIFEST_FILE_NAME).writeText(json.encodeToString(staleManifest), Charsets.UTF_8)
         File(subDir, "Song 1.m4a").writeBytes(ByteArray(100))
@@ -842,15 +844,15 @@ class CloudExporterTest {
             fetchPlaylist = { sourceUrl, _, _ ->
                 requestedUrl = sourceUrl
                 CloudPlaylistResult(
-                    source = CloudSource.BILIBILI,
-                    remoteId = "BV_EDITED",
-                    title = "Edited Bili",
+                    source = "ext.beta-source",
+                    remoteId = "ITEM_EDITED",
+                    title = "Edited Beta",
                     tracks = listOf(
                         CloudTrackMetadata(
                             remoteTrackId = "r1",
                             title = "Song 1",
                             artist = "Artist",
-                            album = "Edited Bili",
+                            album = "Edited Beta",
                             durationSec = 10.0,
                             trackNumber = 1,
                         ),
@@ -858,28 +860,28 @@ class CloudExporterTest {
                             remoteTrackId = "r2",
                             title = "Song 2",
                             artist = "Artist",
-                            album = "Edited Bili",
+                            album = "Edited Beta",
                             durationSec = 10.0,
                             trackNumber = 2,
                         ),
                     ),
                 )
             },
-            overrideSourceUrl = "https://www.bilibili.com/video/BV_EDITED",
-            overrideCloudKind = RootKind.CLOUD_BILIBILI,
+            overrideSourceUrl = "https://beta.example/video/ITEM_EDITED",
+            overrideCloudKind = RootKind.CLOUD_EXTENSION,
             subfolderPath = "Nested/SubMix",
         )
 
-        assertEquals("https://www.bilibili.com/video/BV_EDITED", requestedUrl)
+        assertEquals("https://beta.example/video/ITEM_EDITED", requestedUrl)
         assertEquals(1, updateSummary.addedCount)
         assertEquals(1, updateSummary.skippedCount)
         assertTrue(File(subDir, "Song 2.m4a").exists())
 
         val rewritten = CloudExporter.loadManifest(subDir)
         assertNotNull(rewritten)
-        assertEquals("https://www.bilibili.com/video/BV_EDITED", rewritten?.sourceURL)
-        assertEquals("BV_EDITED", rewritten?.remoteID)
-        assertEquals(RootKind.CLOUD_BILIBILI.name, rewritten?.cloudKind)
+        assertEquals("https://beta.example/video/ITEM_EDITED", rewritten?.sourceURL)
+        assertEquals("ITEM_EDITED", rewritten?.remoteID)
+        assertEquals(RootKind.CLOUD_EXTENSION.name, rewritten?.cloudKind)
     }
 
     @Test

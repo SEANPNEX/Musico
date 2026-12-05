@@ -89,10 +89,10 @@ final class CloudLyricsTests: XCTestCase {
         XCTAssertEqual(bareOptions.map(\.selection), [.lrclib])
         XCTAssertEqual(bareOptions.map(\.label), ["LRCLIB"])
 
-        let ext = CloudLyricsExtensionDescriptor(id: "netease.cloud", name: "NetEase")
+        let ext = CloudLyricsExtensionDescriptor(id: "example.lyrics", name: "ExampleLyrics")
         let withExtOptions = CloudLyricsService.sourceOptions(extensions: [ext], autoLabel: "Auto")
-        XCTAssertEqual(withExtOptions.map(\.selection), [.auto, .lrclib, .ext(id: "netease.cloud")])
-        XCTAssertEqual(withExtOptions.map(\.label), ["Auto", "LRCLIB", "NetEase"])
+        XCTAssertEqual(withExtOptions.map(\.selection), [.auto, .lrclib, .ext(id: "example.lyrics")])
+        XCTAssertEqual(withExtOptions.map(\.label), ["Auto", "LRCLIB", "ExampleLyrics"])
 
         // `.auto` still works when no extensions are enabled and queries LRCLIB only.
         let transport = MockCloudLyricsTransport { req in

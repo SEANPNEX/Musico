@@ -583,47 +583,6 @@ actor CloudAudioCache {
                 return result
             }
 
-            if contentLength == nil,
-               let host = url.host?.lowercased(),
-               host.contains("googlevideo.com") {
-                let firstEnd = chunkSizeBytes - 1
-                let firstChunk = try await fetchRangeBytes(
-                    session: session,
-                    url: url,
-                    headers: headers,
-                    range: "bytes=0-\(firstEnd)",
-                    meter: meter
-                )
-                if let total = parseContentRangeTotal(firstChunk.contentRange), total > chunkSizeBytes {
-                    meter.setTotalBytes(total)
-                    let result = try await downloadParallelChunks(
-                        session: session,
-                        url: url,
-                        headers: headers,
-                        totalLength: total,
-                        initialChunk: (data: firstChunk.data, contentType: firstChunk.contentType),
-                        meter: meter
-                    )
-                    meter.finish()
-                    return result
-                }
-                let persistentTemp = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("musico-dl-\(UUID().uuidString)")
-                do {
-                    try firstChunk.data.write(to: persistentTemp, options: .atomic)
-                } catch {
-                    try? FileManager.default.removeItem(at: persistentTemp)
-                    throw error
-                }
-                if let total = parseContentRangeTotal(firstChunk.contentRange) {
-                    meter.setTotalBytes(total)
-                } else {
-                    meter.setTotalBytes(Int64(firstChunk.data.count))
-                }
-                meter.finish()
-                return (persistentTemp, firstChunk.statusCode, firstChunk.contentType)
-            }
-
             let result = try await downloadStreaming(
                 session: session,
                 url: url,

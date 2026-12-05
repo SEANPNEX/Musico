@@ -54,7 +54,7 @@ public sealed class CloudMergeAndExtensionsTests
         return data;
     }
 
-    private static (CloudProviderRegistry Registry, ExtensionStore ExtStore) CreateYouTubeExtensionSetup(
+    private static (CloudProviderRegistry Registry, ExtensionStore ExtStore) CreateAlphaExtensionSetup(
         string stateDir,
         HttpMessageHandler handler,
         bool failStream = false)
@@ -70,12 +70,12 @@ public sealed class CloudMergeAndExtensionsTests
         string script = $$"""
             var manifest = {
               apiVersion: 1,
-              id: 'youtube-search',
-              name: 'YouTube',
+              id: 'alpha-source',
+              name: 'Alpha',
               version: '1.0.0',
               capabilities: ['playlist', 'stream', 'cookie', 'proxy'],
-              urlPatterns: ['^(https?://)?(www\\.|m\\.|music\\.)?youtube\\.com/'],
-              permissions: { hosts: ['music.youtube.com', 'cdn.example'] }
+              urlPatterns: ['^(https?://)?(www\\.|m\\.|music\\.)?alpha\\.example/'],
+              permissions: { hosts: ['music.alpha.example', 'cdn.example'] }
             };
             function canHandle(input) {
               return { matched: true, normalizedUrl: input.extractedUrl, remoteId: 'PL_MERGE_1', kind: 'playlist' };
@@ -85,8 +85,8 @@ public sealed class CloudMergeAndExtensionsTests
                 remoteId: 'PL_MERGE_1',
                 title: 'Cloud Merge Mix',
                 tracks: [
-                  { remoteTrackId: 'yt_1', title: 'Alpha Track', artist: 'Artist One', album: 'Mix Album', trackNumber: 1, durationSec: 120 },
-                  { remoteTrackId: 'yt_2', title: 'Beta Track', artist: 'Artist Two', album: 'Mix Album', trackNumber: 2, durationSec: 150 }
+                  { remoteTrackId: 'alpha_1', title: 'Alpha Track', artist: 'Artist One', album: 'Mix Album', trackNumber: 1, durationSec: 120 },
+                  { remoteTrackId: 'alpha_2', title: 'Beta Track', artist: 'Artist Two', album: 'Mix Album', trackNumber: 2, durationSec: 150 }
                 ]
               };
             }
@@ -123,7 +123,7 @@ public sealed class CloudMergeAndExtensionsTests
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
         });
 
-        var (registry, extStore) = CreateYouTubeExtensionSetup(stateDir, handler);
+        var (registry, extStore) = CreateAlphaExtensionSetup(stateDir, handler);
         var cache = new CloudAudioCache(Path.Combine(stateDir, "CloudCache"), handler: handler);
         var library = new LibraryStore(
             stateDir,
@@ -134,7 +134,7 @@ public sealed class CloudMergeAndExtensionsTests
             providerRegistry: registry);
 
         var cloudRoot = await library.AddCloudRootAsync(
-            "https://music.youtube.com/playlist?list=PL_MERGE_1",
+            "https://music.alpha.example/playlist?list=PL_MERGE_1",
             cookie: "SID=abc",
             proxyUrl: "7890");
         await library.AddRootAsync(otherLocalDir);
@@ -197,8 +197,8 @@ public sealed class CloudMergeAndExtensionsTests
         Assert.Equal(RootKind.Picked, mergedRoot.Kind);
         Assert.True(mergedRoot.IsCloudTrackedLocal);
         Assert.Equal(Path.GetFullPath(Path.Combine(exportParentDir, "Cloud Merge Mix")), mergedRoot.Path);
-        Assert.Equal("https://music.youtube.com/playlist?list=PL_MERGE_1", mergedRoot.SourceUrl);
-        Assert.Equal("ext.youtube-search", mergedRoot.LinkedProviderId);
+        Assert.Equal("https://music.alpha.example/playlist?list=PL_MERGE_1", mergedRoot.SourceUrl);
+        Assert.Equal("ext.alpha-source", mergedRoot.LinkedProviderId);
         Assert.Equal("SID=abc", mergedRoot.Cookie);
         Assert.Equal("http://127.0.0.1:7890", mergedRoot.ProxyUrl);
 
@@ -253,7 +253,7 @@ public sealed class CloudMergeAndExtensionsTests
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
         });
 
-        var (registry, extStore) = CreateYouTubeExtensionSetup(stateDir, handler);
+        var (registry, extStore) = CreateAlphaExtensionSetup(stateDir, handler);
         var cache = new CloudAudioCache(Path.Combine(stateDir, "CloudCache"), handler: handler);
         var library = new LibraryStore(
             stateDir,
@@ -263,7 +263,7 @@ public sealed class CloudMergeAndExtensionsTests
             cloudCache: cache,
             providerRegistry: registry);
 
-        var cloudRoot = await library.AddCloudRootAsync("https://music.youtube.com/playlist?list=PL_MERGE_1");
+        var cloudRoot = await library.AddCloudRootAsync("https://music.alpha.example/playlist?list=PL_MERGE_1");
         var cloudTracks = library.Tracks.Where(t => t.RootId == cloudRoot.Id).OrderBy(t => t.TrackNumber).ToList();
         var c1 = cloudTracks[0];
         var c2 = cloudTracks[1];
@@ -306,7 +306,7 @@ public sealed class CloudMergeAndExtensionsTests
 
         var subTracking = library.GetCloudTracking(LibraryRoot.AppFolderId, "Saved SubMix");
         Assert.NotNull(subTracking);
-        Assert.Equal("https://music.youtube.com/playlist?list=PL_MERGE_1", subTracking!.SourceUrl);
+        Assert.Equal("https://music.alpha.example/playlist?list=PL_MERGE_1", subTracking!.SourceUrl);
 
         Assert.NotNull(mergedEvent);
         Assert.Equal((cloudRoot.Id, LibraryRoot.AppFolderId, "Saved SubMix"), mergedEvent!.Value);
@@ -348,10 +348,10 @@ public sealed class CloudMergeAndExtensionsTests
         // 1. SavedCount == 0 -> keeps cloudRoot
         {
             string failStateDir = TestHelpers.MakeTempDir();
-            var (failReg, failExt) = CreateYouTubeExtensionSetup(failStateDir, handler, failStream: true);
+            var (failReg, failExt) = CreateAlphaExtensionSetup(failStateDir, handler, failStream: true);
             var failCache = new CloudAudioCache(Path.Combine(failStateDir, "CloudCache"), handler: handler);
             var failLib = new LibraryStore(failStateDir, TestHelpers.MakeTempDir(), new StubMetadataReader(), new ArtworkCache(Path.Combine(failStateDir, "Art")), cloudCache: failCache, providerRegistry: failReg);
-            var root = await failLib.AddCloudRootAsync("https://music.youtube.com/playlist?list=PL_MERGE_1");
+            var root = await failLib.AddCloudRootAsync("https://music.alpha.example/playlist?list=PL_MERGE_1");
             var tracks = failLib.Tracks.Where(t => t.RootId == root.Id).ToList();
 
             var dl = new DownloadManager(new CloudExporter(failCache, failReg, failLib.Artwork, failExt), failLib);
@@ -368,7 +368,7 @@ public sealed class CloudMergeAndExtensionsTests
         }
 
         // 2. addToLibrary == false on unindexed target -> keeps cloudRoot
-        var (registry, extStore) = CreateYouTubeExtensionSetup(stateDir, handler);
+        var (registry, extStore) = CreateAlphaExtensionSetup(stateDir, handler);
         var cache = new CloudAudioCache(Path.Combine(stateDir, "CloudCache"), handler: handler);
         var library = new LibraryStore(
             stateDir,
@@ -378,7 +378,7 @@ public sealed class CloudMergeAndExtensionsTests
             cloudCache: cache,
             providerRegistry: registry);
 
-        var cloudRoot = await library.AddCloudRootAsync("https://music.youtube.com/playlist?list=PL_MERGE_1");
+        var cloudRoot = await library.AddCloudRootAsync("https://music.alpha.example/playlist?list=PL_MERGE_1");
         var cloudTracks = library.Tracks.Where(t => t.RootId == cloudRoot.Id).ToList();
         var downloads = new DownloadManager(new CloudExporter(cache, registry, library.Artwork, extStore), library);
 

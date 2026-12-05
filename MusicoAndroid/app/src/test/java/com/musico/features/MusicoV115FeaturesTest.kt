@@ -298,9 +298,10 @@ class MusicoV115FeaturesTest {
         val cloudTrackRoot = com.musico.model.LibraryRoot(
             id = "cloud_src",
             name = "Cloud Src",
-            kind = com.musico.model.RootKind.CLOUD_YOUTUBE,
-            sourceUrl = "https://music.youtube.com/playlist?list=PL123",
+            kind = com.musico.model.RootKind.CLOUD_EXTENSION,
+            sourceUrl = "https://alpha.example/playlist?list=PL123",
             remoteId = "PL123",
+            providerId = "ext.alpha-source",
         )
         val addSub = libraryStore.addLocalFolder(
             dir = safParent,
@@ -345,18 +346,18 @@ class MusicoV115FeaturesTest {
         val registry = CloudProviderRegistry()
         registry.registerExtensionProvider(
             object : CloudSourceProvider {
-                override val providerId: String = CloudProviderIds.YOUTUBE_EXTENSION
+                override val providerId: String = "ext.alpha-source"
                 override val rootKind: RootKind = RootKind.CLOUD_EXTENSION
                 override val cloudSourceSlug: String = providerId
-                override val displayName: String = "YouTube Search"
-                override val badgeLabel: String = "YouTube"
+                override val displayName: String = "Alpha Source"
+                override val badgeLabel: String = "Alpha"
                 override val isBuiltin: Boolean = false
                 override val supportsTree: Boolean = false
                 override val supportsCookie: Boolean = true
                 override val usesFlatCloudListing: Boolean = true
 
                 override fun canHandle(rawInput: String): CloudUrlMatch? =
-                    if (rawInput.contains("music.youtube.com/playlist")) {
+                    if (rawInput.contains("alpha.example/playlist")) {
                         CloudUrlMatch(rawInput.trim(), remoteId = "PLanime001")
                     } else null
 
@@ -406,7 +407,7 @@ class MusicoV115FeaturesTest {
             settingsFile = File(stateDir, "c_settings.json"),
         )
 
-        val result = cloudLibrary.addCloudRoot("https://music.youtube.com/playlist?list=PLanime001")
+        val result = cloudLibrary.addCloudRoot("https://alpha.example/playlist?list=PLanime001")
         assertTrue(result.isSuccess)
         val animeQueue = cQueues.state.value.queues.firstOrNull { it.name == "Anime OST" }
         assertNotNull(animeQueue)

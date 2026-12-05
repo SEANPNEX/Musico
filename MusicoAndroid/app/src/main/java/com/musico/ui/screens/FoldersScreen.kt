@@ -177,9 +177,7 @@ private data class SaveCloudTarget(
 )
 
 private val RootKind.requiresExtension: Boolean
-    get() = this == RootKind.CLOUD_EXTENSION ||
-        this == RootKind.CLOUD_YOUTUBE ||
-        this == RootKind.CLOUD_BILIBILI
+    get() = this == RootKind.CLOUD_EXTENSION
 
 private data class FolderUpdateTarget(
     val root: LibraryRoot,
@@ -1361,15 +1359,11 @@ private fun CloudSourceBadge(
         ?: providerId?.removePrefix("ext.")?.takeIf { it.isNotEmpty() && providerId.startsWith("ext.") }
     val label = when {
         !isLocal -> when (cloudKind) {
-            RootKind.CLOUD_YOUTUBE -> strings.badgeYouTube
-            RootKind.CLOUD_BILIBILI -> strings.badgeBilibili
             RootKind.CLOUD_GOOGLE_DRIVE -> strings.badgeGoogleDrive
             RootKind.CLOUD_EXTENSION -> customLabel ?: strings.badgeExtension
             else -> null
         }
         else -> when (cloudKind) {
-            RootKind.CLOUD_YOUTUBE -> strings.badgeYouTubeLocal
-            RootKind.CLOUD_BILIBILI -> strings.badgeBilibiliLocal
             RootKind.CLOUD_GOOGLE_DRIVE -> strings.badgeGoogleDriveLocal
             RootKind.CLOUD_EXTENSION -> strings.badgeCustomLocal(customLabel ?: strings.badgeExtension)
             else -> customLabel?.let { strings.badgeCustomLocal(it) } ?: strings.badgeCloudLocal
@@ -2672,8 +2666,6 @@ private fun RootItemRow(
                         !available && root.kind.requiresExtension -> Icons.Rounded.Extension
                         !available -> Icons.Rounded.FolderOff
                         root.kind == RootKind.APP_FOLDER -> Icons.Rounded.LibraryMusic
-                        root.kind == RootKind.CLOUD_YOUTUBE -> Icons.Rounded.PlayCircle
-                        root.kind == RootKind.CLOUD_BILIBILI -> Icons.Rounded.LiveTv
                         root.kind == RootKind.CLOUD_GOOGLE_DRIVE -> Icons.Rounded.AddToDrive
                         root.kind == RootKind.CLOUD_EXTENSION -> Icons.Rounded.Extension
                         else -> Icons.Rounded.Folder

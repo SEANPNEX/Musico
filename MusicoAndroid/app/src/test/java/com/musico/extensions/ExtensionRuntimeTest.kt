@@ -895,7 +895,7 @@ class ExtensionRuntimeTest {
               var body = JSON.parse(res.text);
               return {
                 sessionId: body.unikey,
-                qrContent: 'https://music.163.com/login?codekey=' + body.unikey,
+                qrContent: 'https://auth.example.com/login?codekey=' + body.unikey,
                 pollIntervalMs: 1500
               };
             }
@@ -949,7 +949,7 @@ class ExtensionRuntimeTest {
 
         val session = extStore.startQrLogin(extId)
         assertEquals("u-android-1", session.sessionId)
-        assertEquals("https://music.163.com/login?codekey=u-android-1", session.qrContent)
+        assertEquals("https://auth.example.com/login?codekey=u-android-1", session.qrContent)
         assertEquals(1500, session.pollIntervalMs)
 
         val poll1 = extStore.pollQrLogin(extId, session.sessionId)
@@ -1059,10 +1059,10 @@ class ExtensionRuntimeTest {
             name = "Web Login Probe",
             version = "1.0.0",
             capabilities = listOf(ExtensionCapability.SEARCH, ExtensionCapability.WEB_LOGIN),
-            permissions = ExtensionPermissions(hosts = listOf("music.youtube.com")),
+            permissions = ExtensionPermissions(hosts = listOf("alpha.example")),
             webLogin = ExtensionWebLoginConfig(
-                loginUrl = "https://accounts.google.com/ServiceLogin",
-                cookieDomains = listOf(".youtube.com", ".google.com"),
+                loginUrl = "https://accounts.alpha.example/ServiceLogin",
+                cookieDomains = listOf(".alpha.example", ".auth.example"),
                 requiredCookies = listOf("SAPISID"),
             ),
         )
@@ -1080,8 +1080,8 @@ class ExtensionRuntimeTest {
             ExtensionManifestValidator.validate(
                 valid.copy(
                     webLogin = ExtensionWebLoginConfig(
-                        loginUrl = "http://accounts.google.com/ServiceLogin",
-                        cookieDomains = listOf(".youtube.com"),
+                        loginUrl = "http://accounts.alpha.example/ServiceLogin",
+                        cookieDomains = listOf(".alpha.example"),
                     ),
                 ),
             )
@@ -1091,23 +1091,23 @@ class ExtensionRuntimeTest {
 
         val netscape = """
             # Netscape HTTP Cookie File
-            #HttpOnly_.youtube.com	TRUE	/	TRUE	1900000000	SAPISID	sapisid_val
-            .google.com	TRUE	/	TRUE	0	SID	sid_val
-            .youtube.com	TRUE	/	TRUE	1000	EXPIRED	old_val
-            .github.com	TRUE	/	TRUE	0	GH_SESS	do_not_leak
+            #HttpOnly_.alpha.example	TRUE	/	TRUE	1900000000	SAPISID	sapisid_val
+            .auth.example	TRUE	/	TRUE	0	SID	sid_val
+            .alpha.example	TRUE	/	TRUE	1000	EXPIRED	old_val
+            .other.example	TRUE	/	TRUE	0	GH_SESS	do_not_leak
         """.trimIndent()
         val parsed = NetscapeCookieFileParser.parseCookieHeader(
             text = netscape,
-            allowedDomains = listOf(".youtube.com", ".google.com"),
+            allowedDomains = listOf(".alpha.example", ".auth.example"),
             nowEpochSec = 1700000000L,
         )
         assertEquals("SAPISID=sapisid_val; SID=sid_val", parsed)
 
         val plainParsed = NetscapeCookieFileParser.parseCookieHeader(
-            text = "Cookie: SESSDATA=abc123; bili_jct=def456; SESSDATA=abc_new",
-            allowedDomains = listOf("www.bilibili.com"),
+            text = "Cookie: SESSDATA=abc123; session_csrf=def456; SESSDATA=abc_new",
+            allowedDomains = listOf("beta.example"),
         )
-        assertEquals("SESSDATA=abc_new; bili_jct=def456", plainParsed)
+        assertEquals("SESSDATA=abc_new; session_csrf=def456", plainParsed)
     }
 
     @Test
@@ -1265,7 +1265,7 @@ class ExtensionRuntimeTest {
         val http = MockHttpTransport { call ->
             val auth = call.headers["Authorization"]
             when (call.url) {
-                "https://plugins.private.test/musico-plugins-all.zip" ->
+                "https://plugins.private.test/extension-bundle-all.zip" ->
                     if (auth == "Bearer tok_android_1") MockHttpReply(200, bodyBytes = packZip) else MockHttpReply(401)
                 "https://plugins.private.test/samehost.musicoext" ->
                     if (auth == "Bearer tok_android_1") MockHttpReply(200, bodyBytes = sameHostV2) else MockHttpReply(401)
@@ -1283,7 +1283,7 @@ class ExtensionRuntimeTest {
         val (extStore, _, _) = createHarness(httpClient = http, stateDir = stateDir)
 
         val stagedList = extStore.stagePackagesFromUrl(
-            "https://plugins.private.test/musico-plugins-all.zip",
+            "https://plugins.private.test/extension-bundle-all.zip",
             authToken = "Bearer tok_android_1",
         ).getOrThrow()
         assertEquals(2, stagedList.size)
@@ -1317,7 +1317,7 @@ class ExtensionRuntimeTest {
         // Verify Authorization sent only to plugins.private.test, never to cdn.other.test
         assertEquals(
             "Bearer tok_android_1",
-            http.calls.first { it.url == "https://plugins.private.test/musico-plugins-all.zip" }.headers["Authorization"],
+            http.calls.first { it.url == "https://plugins.private.test/extension-bundle-all.zip" }.headers["Authorization"],
         )
         assertEquals(
             "Bearer tok_android_1",

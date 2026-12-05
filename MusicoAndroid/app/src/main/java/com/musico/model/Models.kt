@@ -11,29 +11,41 @@ import kotlinx.serialization.encoding.Encoder
 import java.security.MessageDigest
 import java.text.Normalizer
 
-@Serializable
+@Serializable(with = RootKindSerializer::class)
 enum class RootKind {
     PICKED,
     APP_FOLDER,
-    CLOUD_YOUTUBE,
-    CLOUD_BILIBILI,
     CLOUD_GOOGLE_DRIVE,
     CLOUD_EXTENSION,
     ;
 
     val isCloud: Boolean
-        get() = this == CLOUD_YOUTUBE ||
-            this == CLOUD_BILIBILI ||
-            this == CLOUD_GOOGLE_DRIVE ||
+        get() = this == CLOUD_GOOGLE_DRIVE ||
             this == CLOUD_EXTENSION
 
     val builtinProviderId: String?
         get() = when (this) {
-            CLOUD_YOUTUBE -> "builtin.youtube"
-            CLOUD_BILIBILI -> "builtin.bilibili"
             CLOUD_GOOGLE_DRIVE -> "builtin.gdrive"
             PICKED, APP_FOLDER, CLOUD_EXTENSION -> null
         }
+}
+
+object RootKindSerializer : KSerializer<RootKind> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("com.musico.model.RootKind", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: RootKind) {
+        encoder.encodeString(value.name)
+    }
+
+    override fun deserialize(decoder: Decoder): RootKind {
+        val raw = decoder.decodeString().trim()
+        RootKind.entries.firstOrNull { it.name.equals(raw, ignoreCase = true) }?.let { return it }
+        if (raw.uppercase().startsWith("CLOUD")) {
+            return RootKind.CLOUD_EXTENSION
+        }
+        return RootKind.PICKED
+    }
 }
 
 @Serializable

@@ -118,7 +118,7 @@ class ExtensionMultiImportTest {
                 ".DS_Store" to "junk".toByteArray(Charsets.UTF_8),
             )
         )
-        val packFile = File(tempFolder.root, "musico-plugins-all.zip").apply {
+        val packFile = File(tempFolder.root, "extension-bundle-all.zip").apply {
             writeBytes(packBytes)
         }
 
@@ -213,7 +213,7 @@ class ExtensionMultiImportTest {
         assertEquals(1, singleStaged.size)
         assertEquals("https://updates.fixture.test/single.musicoext", singleStaged.first().sourceUrl)
 
-        val multiStaged = store.stagePackagesFromUrl("https://updates.fixture.test/musico-plugins-all.zip").getOrThrow()
+        val multiStaged = store.stagePackagesFromUrl("https://updates.fixture.test/extension-bundle-all.zip").getOrThrow()
         assertEquals(2, multiStaged.size)
         assertTrue(multiStaged.all { it.sourceUrl == null })
         assertNull(multiStaged.first().sourceUrl)

@@ -1353,13 +1353,13 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         {
             var provider = _providerRegistry.GetById(manifest.ProviderId);
             RootKind kind = provider?.RootKind
-                ?? (Enum.TryParse<RootKind>(manifest.CloudKind, ignoreCase: true, out var parsed) && parsed.IsCloud()
+                ?? (RootKindExtensions.TryParseCloudOrLegacy(manifest.CloudKind, out var parsed) && parsed.IsCloud()
                     ? parsed
                     : RootKind.CloudExtension);
             return (kind, manifest.ProviderId);
         }
 
-        if (Enum.TryParse<RootKind>(manifest.CloudKind, ignoreCase: true, out var parsedKind) && parsedKind.IsCloud())
+        if (RootKindExtensions.TryParseCloudOrLegacy(manifest.CloudKind, out var parsedKind) && parsedKind.IsCloud())
         {
             return (parsedKind, parsedKind.BuiltinProviderId());
         }
@@ -2972,8 +2972,6 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         string cloudSource = provider?.CloudSourceKey ?? root.Kind switch
         {
             RootKind.CloudGoogleDrive => CloudSources.GoogleDrive,
-            RootKind.CloudBilibili => CloudSources.Bilibili,
-            RootKind.CloudYouTube => CloudSources.YouTube,
             _ => root.EffectiveProviderId ?? "extension"
         };
         string albumArtist = provider?.DisplayName ?? CloudProviderRegistry.ResolveDisplayLabel(

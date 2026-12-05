@@ -45,7 +45,7 @@ public sealed class ExtensionMultiImportTests : IDisposable
           version: '1.0.0',
           capabilities: ['search'],
           permissions: { hosts: ['{{host}}'] },
-          updateUrl: 'https://github.com/SEANPNEX/musico_plugins/releases/latest/download/{{id}}.musicoext'
+          updateUrl: 'https://extensions.example.com/releases/latest/download/{{id}}.musicoext'
         };
         function search(ctx, req) {
           return { items: [], nextCursor: null };
@@ -65,7 +65,7 @@ public sealed class ExtensionMultiImportTests : IDisposable
               "entry": "index.js",
               "capabilities": ["search"],
               "permissions": { "hosts": ["{{host}}"] },
-              "updateUrl": "https://github.com/SEANPNEX/musico_plugins/releases/latest/download/{{id}}.musicoext"
+              "updateUrl": "https://extensions.example.com/releases/latest/download/{{id}}.musicoext"
             }
             """;
 
@@ -102,18 +102,18 @@ public sealed class ExtensionMultiImportTests : IDisposable
     public void LoadPackagesFromBytes_ParsesNestedMusicoextPack()
     {
         byte[] pack = MakeZip(
-            ("youtube-search.musicoext", MakeSingleExtArchiveBytes("com.example.yt", "YouTube Search", "youtube.com")),
-            ("netease-cloud.musicoext", MakeSingleExtArchiveBytes("com.example.ne", "NetEase Cloud", "music.163.com")),
+            ("alpha-source.musicoext", MakeSingleExtArchiveBytes("com.example.alpha", "Alpha Source", "alpha.example")),
+            ("beta-source.musicoext", MakeSingleExtArchiveBytes("com.example.beta", "Beta Source", "beta.example")),
             ("README.txt", Encoding.UTF8.GetBytes("bundle notes")));
 
-        IReadOnlyList<LoadedExtensionPackage> loaded = ExtensionPackageLoader.LoadPackagesFromBytes(pack, "musico-plugins-all.zip");
+        IReadOnlyList<LoadedExtensionPackage> loaded = ExtensionPackageLoader.LoadPackagesFromBytes(pack, "extension-bundle-all.zip");
 
         Assert.Equal(2, loaded.Count);
-        Assert.Equal("com.example.ne", loaded[0].Manifest.Id);
-        Assert.Equal("com.example.yt", loaded[1].Manifest.Id);
+        Assert.Equal("com.example.alpha", loaded[0].Manifest.Id);
+        Assert.Equal("com.example.beta", loaded[1].Manifest.Id);
 
         // Single-package loader still rejects multi-plugin archives cleanly.
-        Assert.Throws<InvalidDataException>(() => ExtensionPackageLoader.LoadFromBytes(pack, "musico-plugins-all.zip"));
+        Assert.Throws<InvalidDataException>(() => ExtensionPackageLoader.LoadFromBytes(pack, "extension-bundle-all.zip"));
     }
 
     [Fact]
@@ -175,7 +175,7 @@ public sealed class ExtensionMultiImportTests : IDisposable
             ("first.musicoext", MakeSingleExtArchiveBytes("com.example.first", "First", "first.example.com")),
             ("second.musicoext", MakeSingleExtArchiveBytes("com.example.second", "Second", "second.example.com")));
 
-        string zipPath = Path.Combine(NewTempDir(), "musico-plugins-all.zip");
+        string zipPath = Path.Combine(NewTempDir(), "extension-bundle-all.zip");
         await File.WriteAllBytesAsync(zipPath, pack);
 
         var handler = new StubHttpHandler((_, _) =>
@@ -198,12 +198,12 @@ public sealed class ExtensionMultiImportTests : IDisposable
         Assert.All(store.Extensions, ext => Assert.True(ext.IsEnabled));
 
         // Multi-plugin URL import must NOT overwrite individual auto-update URLs with the pack URL.
-        string packUrl = "https://github.com/SEANPNEX/musico_plugins/releases/latest/download/musico-plugins-all.zip";
+        string packUrl = "https://extensions.example.com/releases/latest/download/extension-bundle-all.zip";
         IReadOnlyList<InstalledExtension> importedFromUrl = await store.ImportPackagesFromUrlAsync(packUrl);
         Assert.Equal(2, importedFromUrl.Count);
         Assert.All(importedFromUrl, ext => Assert.Null(ext.State.SourceUrl));
         Assert.Equal(
-            "https://github.com/SEANPNEX/musico_plugins/releases/latest/download/com.example.first.musicoext",
+            "https://extensions.example.com/releases/latest/download/com.example.first.musicoext",
             ExtensionStore.ResolveUpdateUrl(importedFromUrl.First(e => e.Id == "com.example.first")));
     }
 }

@@ -33,10 +33,11 @@ final class CloudExporterTests: XCTestCase {
         LibraryRoot(
             id: UUID(),
             name: name,
-            kind: .cloudYouTube,
+            kind: .cloudExtension,
             bookmark: nil,
-            sourceURL: "https://music.youtube.com/playlist?list=PLexport",
-            remoteID: "PLexport"
+            sourceURL: "https://alpha.example/playlist?list=PLexport",
+            remoteID: "PLexport",
+            providerID: "ext.alpha-source"
         )
     }
 
@@ -57,7 +58,7 @@ final class CloudExporterTests: XCTestCase {
             hasEmbeddedLyrics: false,
             dateAdded: Date(timeIntervalSince1970: 0),
             artworkKey: nil,
-            cloudSource: "youtube",
+            cloudSource: "ext.alpha-source",
             remoteTrackID: remoteID,
             remoteArtworkURL: nil
         )
@@ -142,7 +143,7 @@ final class CloudExporterTests: XCTestCase {
         let manifest = try XCTUnwrap(CloudExporter.loadManifest(in: summary.destinationURL))
         XCTAssertEqual(manifest.sourceURL, root.sourceURL)
         XCTAssertEqual(manifest.remoteID, root.remoteID)
-        XCTAssertEqual(manifest.cloudKind, .cloudYouTube)
+        XCTAssertEqual(manifest.cloudKind, .cloudExtension)
         XCTAssertEqual(manifest.tracks["v1"], "Track - A.m4a")
         XCTAssertEqual(manifest.tracks["v2"], "Track - A (2).m4a")
         XCTAssertEqual(manifest.tracks["v3"], "Track B.m4a")
@@ -305,7 +306,7 @@ final class CloudExporterTests: XCTestCase {
             }
         }
         let fetcher = StubFetcher(result: CloudPlaylistResult(
-            kind: .cloudYouTube,
+            kind: .cloudExtension,
             remoteID: "PLexport",
             title: "Tracked Mix",
             tracks: [
@@ -327,7 +328,7 @@ final class CloudExporterTests: XCTestCase {
         try await store.addRoot(url: savedFolder)
         let pickedRoot = try XCTUnwrap(store.roots.first { $0.kind == .picked })
         XCTAssertTrue(pickedRoot.isCloudTrackedLocal)
-        XCTAssertEqual(pickedRoot.linkedCloudKind, .cloudYouTube)
+        XCTAssertEqual(pickedRoot.linkedCloudKind, .cloudExtension)
         XCTAssertEqual(pickedRoot.sourceURL, root.sourceURL)
 
         let update = try await store.updateTrackedLocalRoot(pickedRoot.id, cache: cache)
@@ -468,7 +469,7 @@ final class CloudExporterTests: XCTestCase {
         // 2. Disk ArtworkCache fallback + remote fetch fallback
         let artworkCache = ArtworkCache(directory: makeTempDir())
         let diskArtKey = try XCTUnwrap(artworkCache.store(jpg))
-        let remoteURLString = "https://i0.hdslb.com/bfs/archive/remote-cover.png"
+        let remoteURLString = "https://cdn.example/artwork/remote-cover.png"
         let thumbCache = CloudThumbnailCache(fetcher: { _ in png })
 
         let root = makeCloudRoot()
@@ -488,7 +489,7 @@ final class CloudExporterTests: XCTestCase {
             hasEmbeddedLyrics: false,
             dateAdded: Date(timeIntervalSince1970: 0),
             artworkKey: diskArtKey,
-            cloudSource: "youtube",
+            cloudSource: "ext.alpha-source",
             remoteTrackID: "disk1",
             remoteArtworkURL: nil
         )
@@ -497,9 +498,9 @@ final class CloudExporterTests: XCTestCase {
             rootID: root.id,
             relativePath: "remote1",
             title: "Remote WebM",
-            artist: "Bili",
-            album: "BiliAlb",
-            albumArtist: "Bili",
+            artist: "Beta",
+            album: "BetaAlb",
+            albumArtist: "Beta",
             trackNumber: nil,
             discNumber: nil,
             duration: 58,
@@ -508,7 +509,7 @@ final class CloudExporterTests: XCTestCase {
             hasEmbeddedLyrics: false,
             dateAdded: Date(timeIntervalSince1970: 0),
             artworkKey: nil,
-            cloudSource: "bilibili",
+            cloudSource: "ext.beta-source",
             remoteTrackID: "remote1",
             remoteArtworkURL: remoteURLString
         )

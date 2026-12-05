@@ -983,7 +983,7 @@ public sealed class ExtensionRuntimeTests
               var body = JSON.parse(res.text);
               return {
                 sessionId: body.unikey,
-                qrContent: 'https://music.163.com/login?codekey=' + body.unikey,
+                qrContent: 'https://auth.example.com/login?codekey=' + body.unikey,
                 pollIntervalMs: 1500
               };
             }
@@ -1044,7 +1044,7 @@ public sealed class ExtensionRuntimeTests
 
         ExtQrLoginSession session = await store.StartQrLoginAsync(extId);
         Assert.Equal("u-win-1", session.SessionId);
-        Assert.Equal("https://music.163.com/login?codekey=u-win-1", session.QrContent);
+        Assert.Equal("https://auth.example.com/login?codekey=u-win-1", session.QrContent);
         Assert.Equal(1500, session.PollIntervalMs);
 
         ExtQrLoginPollResult poll1 = await store.PollQrLoginAsync(extId, session.SessionId);
@@ -1073,7 +1073,7 @@ public sealed class ExtensionRuntimeTests
     }
 
     [Fact]
-    public void QrCodeEncoder_Versions1Through10AndNetEaseUrl_ProducesValidIsoStructure()
+    public void QrCodeEncoder_Versions1Through10AndLoginUrl_ProducesValidIsoStructure()
     {
         int[] lengths = [10, 20, 35, 55, 75, 95, 115, 140, 170, 205];
         for (int i = 0; i < lengths.Length; i++)
@@ -1097,7 +1097,7 @@ public sealed class ExtensionRuntimeTests
             }
         }
 
-        QrCodeMatrix urlMatrix = QrCodeEncoder.Encode("https://music.163.com/login?codekey=test-uuid-1234567890");
+        QrCodeMatrix urlMatrix = QrCodeEncoder.Encode("https://auth.example.com/login?codekey=test-uuid-1234567890");
         Assert.Equal(4, urlMatrix.Version);
         Assert.Equal(33, urlMatrix.Size);
         for (int i = 0; i <= 5; i++)
@@ -1213,11 +1213,11 @@ public sealed class ExtensionRuntimeTests
             Name = "Web Login Probe",
             Version = "1.0.0",
             Capabilities = [ExtensionCapability.Search, ExtensionCapability.WebLogin],
-            Permissions = new ExtensionPermissions { Hosts = ["music.youtube.com"] },
+            Permissions = new ExtensionPermissions { Hosts = ["alpha.example"] },
             WebLogin = new ExtensionWebLoginConfig
             {
-                LoginUrl = "https://accounts.google.com/ServiceLogin",
-                CookieDomains = [".youtube.com", ".google.com"],
+                LoginUrl = "https://accounts.alpha.example/ServiceLogin",
+                CookieDomains = [".alpha.example", ".auth.example"],
                 RequiredCookies = ["SAPISID"]
             }
         };
@@ -1232,7 +1232,7 @@ public sealed class ExtensionRuntimeTests
             Name = "Missing WebLogin",
             Version = "1.0.0",
             Capabilities = [ExtensionCapability.Search, ExtensionCapability.WebLogin],
-            Permissions = new ExtensionPermissions { Hosts = ["music.youtube.com"] }
+            Permissions = new ExtensionPermissions { Hosts = ["alpha.example"] }
         };
         Assert.Throws<InvalidDataException>(() => ExtensionManifestValidator.Validate(missing));
 
@@ -1243,31 +1243,31 @@ public sealed class ExtensionRuntimeTests
             Name = "Http WebLogin",
             Version = "1.0.0",
             Capabilities = [ExtensionCapability.Search, ExtensionCapability.WebLogin],
-            Permissions = new ExtensionPermissions { Hosts = ["music.youtube.com"] },
+            Permissions = new ExtensionPermissions { Hosts = ["alpha.example"] },
             WebLogin = new ExtensionWebLoginConfig
             {
-                LoginUrl = "http://accounts.google.com/ServiceLogin",
-                CookieDomains = [".youtube.com"]
+                LoginUrl = "http://accounts.alpha.example/ServiceLogin",
+                CookieDomains = [".alpha.example"]
             }
         };
         Assert.Throws<InvalidDataException>(() => ExtensionManifestValidator.Validate(insecureUrl));
 
         const string netscape =
             "# Netscape HTTP Cookie File\n" +
-            "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1900000000\tSAPISID\tsapisid_val\n" +
-            ".google.com\tTRUE\t/\tTRUE\t0\tSID\tsid_val\n" +
-            ".youtube.com\tTRUE\t/\tTRUE\t1000\tEXPIRED\told_val\n" +
-            ".github.com\tTRUE\t/\tTRUE\t0\tGH_SESS\tdo_not_leak\n";
+            "#HttpOnly_.alpha.example\tTRUE\t/\tTRUE\t1900000000\tSAPISID\tsapisid_val\n" +
+            ".auth.example\tTRUE\t/\tTRUE\t0\tSID\tsid_val\n" +
+            ".alpha.example\tTRUE\t/\tTRUE\t1000\tEXPIRED\told_val\n" +
+            ".other.example\tTRUE\t/\tTRUE\t0\tGH_SESS\tdo_not_leak\n";
         string? parsed = NetscapeCookieFileParser.ParseCookieHeader(
             netscape,
-            [".youtube.com", ".google.com"],
+            [".alpha.example", ".auth.example"],
             nowEpochSec: 1700000000);
         Assert.Equal("SAPISID=sapisid_val; SID=sid_val", parsed);
 
         string? plainParsed = NetscapeCookieFileParser.ParseCookieHeader(
-            "Cookie: SESSDATA=abc123; bili_jct=def456; SESSDATA=abc_new",
-            ["www.bilibili.com"]);
-        Assert.Equal("SESSDATA=abc_new; bili_jct=def456", plainParsed);
+            "Cookie: SESSDATA=abc123; session_csrf=def456; SESSDATA=abc_new",
+            ["beta.example"]);
+        Assert.Equal("SESSDATA=abc_new; session_csrf=def456", plainParsed);
     }
 
     [Fact]
@@ -1472,7 +1472,7 @@ public sealed class ExtensionRuntimeTests
         byte[] crossHostV1 = BuildBundle("cross_v1", "com.test.tok.crosshost", "CrossHost", "1.0.0", "https://cdn.other.test/crosshost.musicoext");
         byte[] crossHostV2 = BuildBundle("cross_v2", "com.test.tok.crosshost", "CrossHost", "1.1.0", "https://cdn.other.test/crosshost.musicoext");
         byte[] packZip = File.ReadAllBytes(CreateZipArchive(
-            Path.Combine(tempDir, "musico-plugins-all.zip"),
+            Path.Combine(tempDir, "extension-bundle-all.zip"),
             ("samehost.musicoext", sameHostV1),
             ("crosshost.musicoext", crossHostV1)));
 
@@ -1486,7 +1486,7 @@ public sealed class ExtensionRuntimeTests
                 seenAuth.Add((url, auth));
             }
 
-            if (url == "https://plugins.private.test/musico-plugins-all.zip")
+            if (url == "https://plugins.private.test/extension-bundle-all.zip")
             {
                 return Task.FromResult(auth == "Bearer tok_win_1"
                     ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(packZip) }
@@ -1507,7 +1507,7 @@ public sealed class ExtensionRuntimeTests
 
         var store = new ExtensionStore(stateDir, handler);
         var imported = await store.ImportPackagesFromUrlAsync(
-            "https://plugins.private.test/musico-plugins-all.zip",
+            "https://plugins.private.test/extension-bundle-all.zip",
             authToken: "Bearer tok_win_1");
         Assert.Equal(2, imported.Count);
         foreach (var ext in imported)
@@ -1530,7 +1530,7 @@ public sealed class ExtensionRuntimeTests
         Assert.Equal("tok_win_1", reloadedSame!.State.SourceAuthToken);
         Assert.Equal("plugins.private.test", reloadedSame.State.SourceAuthHost);
 
-        Assert.Equal("Bearer tok_win_1", seenAuth.First(x => x.Url == "https://plugins.private.test/musico-plugins-all.zip").Auth);
+        Assert.Equal("Bearer tok_win_1", seenAuth.First(x => x.Url == "https://plugins.private.test/extension-bundle-all.zip").Auth);
         Assert.Equal("Bearer tok_win_1", seenAuth.First(x => x.Url == "https://plugins.private.test/samehost.musicoext").Auth);
         Assert.Null(seenAuth.First(x => x.Url == "https://cdn.other.test/crosshost.musicoext").Auth);
     }

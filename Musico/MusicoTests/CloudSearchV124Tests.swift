@@ -145,9 +145,9 @@ final class CloudSearchV124Tests: XCTestCase {
         XCTAssertEqual(store.activeSearchExtensions.first?.badgeLabel, "CloudExt")
         XCTAssertTrue(store.activeSearchExtensions.first?.supportsStream == true)
         XCTAssertTrue(store.activeSearchExtensions.first?.supportsCookie == true)
-        // Must NEVER expose built-in YouTube, Bilibili, or Google Drive
+        // Must NEVER expose built-in providers as search extensions
         XCTAssertFalse(store.activeSearchExtensions.contains {
-            $0.id.contains("youtube") || $0.id.contains("bilibili") || $0.id.contains("gdrive")
+            $0.id.contains("builtin") || $0.id.contains("gdrive")
         })
 
         // Save extension-level cookie, reload from disk, verify persisted and never leaked to logs
