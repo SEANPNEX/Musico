@@ -404,6 +404,7 @@ private struct PlayerPage: View {
             Button(action: performClose) {
                 Image(systemName: "chevron.down")
                     .font(.body.weight(.semibold))
+                    .foregroundStyle(themeManager.toolbarForegroundColor)
                     .frame(width: 22, height: 22)
             }
             .buttonStyle(.glass)
@@ -415,6 +416,7 @@ private struct PlayerPage: View {
             Button(action: performClose) {
                 Image(systemName: "chevron.down")
                     .font(.title3.weight(.semibold))
+                    .foregroundStyle(themeManager.toolbarForegroundColor)
                     .frame(width: 38, height: 34)
                     .background(.regularMaterial, in: Capsule())
                     .overlay {
@@ -489,13 +491,15 @@ private struct PlayerPage: View {
 
     private var transport: some View {
         let queue = queues.active
+        let primaryIconColor = themeManager.toolbarForegroundColor
+        let secondaryIconColor = themeManager.secondaryForegroundColor ?? Color.secondary
         return HStack {
             Button {
                 player.toggleShuffle()
             } label: {
                 Image(systemName: "shuffle")
                     .font(.title3)
-                    .foregroundStyle(queue.shuffle ? themeManager.accentColor : .secondary)
+                    .foregroundStyle(queue.shuffle ? themeManager.accentColor : secondaryIconColor)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
@@ -509,7 +513,7 @@ private struct PlayerPage: View {
             } label: {
                 Image(systemName: "backward.fill")
                     .font(.title)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(primaryIconColor)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
@@ -523,19 +527,16 @@ private struct PlayerPage: View {
                     .controlSize(.large)
                     .frame(width: 76, height: 76)
             } else {
-                Button {
+                PlayerPlayPauseButton(
+                    isPlaying: player.isPlaying,
+                    accentColor: themeManager.accentColor,
+                    foregroundColor: themeManager.prominentAccentForegroundColor,
+                    reduceMotion: reduceMotion
+                ) {
                     player.togglePlayPause()
                     playFeedbackTrigger += 1
-                } label: {
-                    Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 68))
-                        .foregroundStyle(.primary)
-                        .frame(width: 76, height: 76)
-                        .contentShape(Circle())
                 }
-                .buttonStyle(.borderless)
-                .contentTransition(.symbolEffect(.replace))
-                .symbolEffect(.bounce, value: reduceMotion ? false : player.isPlaying)
+                .frame(width: 76, height: 76)
                 #if !targetEnvironment(macCatalyst)
                 .sensoryFeedback(.impact(flexibility: .soft), trigger: playFeedbackTrigger)
                 #endif
@@ -549,7 +550,7 @@ private struct PlayerPage: View {
             } label: {
                 Image(systemName: "forward.fill")
                     .font(.title)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(primaryIconColor)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
@@ -563,7 +564,7 @@ private struct PlayerPage: View {
             } label: {
                 Image(systemName: queue.repeatMode == .one ? "repeat.1" : "repeat")
                     .font(.title3)
-                    .foregroundStyle(queue.repeatMode == .off ? .secondary : themeManager.accentColor)
+                    .foregroundStyle(queue.repeatMode == .off ? secondaryIconColor : themeManager.accentColor)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
@@ -576,11 +577,33 @@ private struct PlayerPage: View {
     private var panelButtons: some View {
         let queueActive = activeSidePane == .queue || panel == .queue
         let lyricsActive = activeSidePane == .lyrics || isLyricsOverlayOpen || panel == .lyrics
-        return HStack(spacing: 8) {
+        let dockContent = HStack(spacing: 2) {
             panelButton(L10n.tr("Queue"), "list.bullet", .queue, active: queueActive)
             panelButton(L10n.tr("Lyrics"), "quote.bubble", .lyrics, active: lyricsActive)
             panelButton(L10n.tr("Equalizer"), "slider.vertical.3", .equalizer, active: player.eq.enabled)
             panelButton(L10n.tr("Sleep Timer"), "moon.zzz", .sleep, active: player.sleepMode != .off)
+        }
+        .padding(4)
+
+        return Group {
+            if #available(iOS 26.0, macCatalyst 26.0, *) {
+                GlassEffectContainer(spacing: 4) {
+                    dockContent
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                }
+            } else {
+                dockContent
+                    .background {
+                        Capsule()
+                            .fill(.regularMaterial)
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                            }
+                            .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
+                            .allowsHitTesting(false)
+                    }
+            }
         }
         .padding(.top, 4)
     }
@@ -589,6 +612,68 @@ private struct PlayerPage: View {
         PlayerPanelButton(title: title, icon: icon, active: active) {
             panel = target
         }
+    }
+}
+
+private struct PlayerPlayPauseButton: View {
+    let isPlaying: Bool
+    let accentColor: Color
+    let foregroundColor: Color
+    let reduceMotion: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                .font(.system(size: 26, weight: .semibold))
+                .foregroundStyle(foregroundColor)
+                .offset(x: isPlaying ? 0 : 2)
+                .contentTransition(.symbolEffect(.replace))
+                .symbolEffect(.bounce, value: reduceMotion ? false : isPlaying)
+                .frame(width: 68, height: 68)
+                .contentShape(Circle())
+        }
+        .buttonStyle(
+            PlayerPlayPauseButtonStyle(
+                accentColor: accentColor,
+                foregroundColor: foregroundColor,
+                isHovered: isHovered,
+                reduceMotion: reduceMotion
+            )
+        )
+        .onHover { isHovered = $0 }
+        .animation(MusicoMotion.microInteraction(reduceMotion: reduceMotion), value: isHovered)
+    }
+}
+
+private struct PlayerPlayPauseButtonStyle: ButtonStyle {
+    let accentColor: Color
+    let foregroundColor: Color
+    let isHovered: Bool
+    let reduceMotion: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background {
+                ZStack {
+                    Circle()
+                        .fill(accentColor)
+                    Circle()
+                        .fill(
+                            configuration.isPressed
+                                ? Color.black.opacity(0.14)
+                                : (isHovered ? foregroundColor.opacity(0.10) : .clear)
+                        )
+                    Circle()
+                        .strokeBorder(foregroundColor.opacity(0.18), lineWidth: 0.75)
+                }
+                .shadow(color: accentColor.opacity(0.28), radius: 10, y: 4)
+                .allowsHitTesting(false)
+            }
+            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.93 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: configuration.isPressed)
     }
 }
 
@@ -612,50 +697,79 @@ private struct PlayerPanelButton: View {
     let action: () -> Void
 
     @Environment(\.themeManager) private var themeManager
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     var body: some View {
-        let tileShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let inactiveIconColor = (themeManager.primaryForegroundColor ?? Color.primary).opacity(0.84)
+        let inactiveTextColor = themeManager.secondaryForegroundColor ?? Color.secondary
         Button(action: action) {
-            VStack(spacing: 4) {
+            VStack(spacing: 3) {
                 Image(systemName: icon)
-                    .font(.body.weight(.semibold))
-                    .frame(height: 22)
+                    .font(.system(size: 16, weight: active ? .semibold : .medium))
+                    .foregroundStyle(active ? themeManager.accentColor : inactiveIconColor)
+                    .frame(height: 20)
                 Text(title)
-                    .font(.caption.weight(.medium))
+                    .font(.caption2.weight(active ? .semibold : .medium))
+                    .foregroundStyle(active ? themeManager.accentColor : inactiveTextColor)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.72)
+                    .minimumScaleFactor(0.75)
             }
-            .frame(maxWidth: .infinity, minHeight: 50)
-            .padding(.horizontal, 4)
-            .padding(.vertical, 7)
-            .contentShape(tileShape)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(active ? themeManager.accentColor : Color.primary)
-        .background {
-            ZStack {
-                tileShape.fill(.regularMaterial)
-                tileShape.fill(
-                    active
-                        ? themeManager.accentColor.opacity(0.15)
-                        : (isHovered ? Color.primary.opacity(0.09) : Color.primary.opacity(0.04))
-                )
-            }
-            .allowsHitTesting(false)
-        }
-        .overlay {
-            tileShape
-                .strokeBorder(
-                    active ? themeManager.accentColor.opacity(0.38) : Color.primary.opacity(0.14),
-                    lineWidth: 0.75
-                )
-                .allowsHitTesting(false)
-        }
-        .shadow(color: .black.opacity(0.06), radius: 3, y: 1)
+        .buttonStyle(
+            PlayerPanelPillButtonStyle(
+                active: active,
+                isHovered: isHovered,
+                accentColor: themeManager.accentColor,
+                isDark: colorScheme == .dark,
+                reduceMotion: reduceMotion
+            )
+        )
         .onHover { isHovered = $0 }
         .animation(MusicoMotion.microInteraction(reduceMotion: reduceMotion), value: isHovered)
+        .animation(MusicoMotion.symbolToggle(reduceMotion: reduceMotion), value: active)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .help(title)
+    }
+}
+
+private struct PlayerPanelPillButtonStyle: ButtonStyle {
+    let active: Bool
+    let isHovered: Bool
+    let accentColor: Color
+    let isDark: Bool
+    let reduceMotion: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background {
+                Capsule()
+                    .fill(backgroundColor(isPressed: configuration.isPressed))
+                    .allowsHitTesting(false)
+            }
+            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.96 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: configuration.isPressed)
+    }
+
+    private func backgroundColor(isPressed: Bool) -> Color {
+        if isPressed {
+            return active
+                ? accentColor.opacity(isDark ? 0.30 : 0.22)
+                : Color.primary.opacity(isDark ? 0.14 : 0.09)
+        }
+        if active {
+            return accentColor.opacity(isDark ? 0.24 : 0.14)
+        }
+        if isHovered {
+            return Color.primary.opacity(isDark ? 0.10 : 0.06)
+        }
+        return .clear
     }
 }
 

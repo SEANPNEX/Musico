@@ -283,9 +283,15 @@ struct SettingsView: View {
 
                 Spacer(minLength: 4)
 
-                Image(systemName: "play.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(accent)
+                Circle()
+                    .fill(accent)
+                    .frame(width: 28, height: 28)
+                    .overlay {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(themeManager.prominentAccentForegroundColor)
+                            .offset(x: 1)
+                    }
             }
             .padding(12)
         }

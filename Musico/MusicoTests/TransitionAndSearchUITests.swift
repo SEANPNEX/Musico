@@ -1812,6 +1812,53 @@ final class TransitionAndSearchUITests: XCTestCase {
     }
     #endif
 
+    func testFullPlayerThemedPlayButtonAndBottomDockRenderAcrossThemesAndSizes() async throws {
+        let stores = try await makeStores(withSampleTrack: true)
+        defer { stores.player.shutdown() }
+
+        if let id = stores.library.tracks.first?.id {
+            stores.player.play([id], startAt: 0)
+            stores.player.pause()
+        }
+
+        let cases: [(name: String, bg: BackgroundColorPreset, fg: ForegroundColorPreset, size: CGSize)] = [
+            ("blossom_coral_compact", .blossom, .coral, CGSize(width: 390, height: 844)),
+            ("paper_coral_wide", .paper, .coral, CGSize(width: 960, height: 700)),
+            ("paper_amber_compact", .paper, .amber, CGSize(width: 390, height: 844)),
+            ("obsidian_coral_wide", .obsidian, .coral, CGSize(width: 960, height: 700)),
+        ]
+
+        for entry in cases {
+            let themeDir = makeTempDir()
+            let themeManager = ThemeManager(directory: themeDir)
+            themeManager.setBackgroundPreset(entry.bg)
+            themeManager.setForegroundPreset(entry.fg)
+
+            let ratio = ThemeColorHex.contrastRatio(
+                hexA: themeManager.prominentAccentForegroundHex,
+                hexB: themeManager.activeAccentHex
+            ) ?? 0
+            XCTAssertGreaterThanOrEqual(ratio, 3.0, "Expected high contrast for \(entry.name)")
+
+            let navigation = AppNavigation()
+            let window = try hostInWindow(
+                FullPlayerView(onClose: {})
+                    .environment(stores.library)
+                    .environment(stores.player)
+                    .environment(stores.queues)
+                    .environment(stores.history)
+                    .environment(\.appNavigation, navigation)
+                    .applyTheme(themeManager),
+                size: entry.size
+            )
+            defer { tearDownWindow(window) }
+
+            try await Task.sleep(for: .milliseconds(250))
+            window.layoutIfNeeded()
+            XCTAssertNotNil(window.rootViewController?.view)
+        }
+    }
+
     // MARK: - Helpers
 
     private struct TestStores {
