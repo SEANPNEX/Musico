@@ -146,7 +146,8 @@ struct RootView: View {
             #if targetEnvironment(macCatalyst)
             MacWindowTransparencyApplier(
                 isTranslucent: themeManager.isWindowTranslucent,
-                hasCustomSidebarColor: themeManager.activeSidebarBackgroundColor != nil
+                hasCustomSidebarColor: themeManager.activeSidebarBackgroundColor != nil,
+                refreshToken: localShowPlayer
             )
                 .allowsHitTesting(false)
             #endif

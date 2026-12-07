@@ -4,6 +4,7 @@ import SwiftUI
 /// Displays software update status, release notes, download progress, and DMG installation actions.
 struct UpdateSheet: View {
     @Environment(\.updateManager) private var updateManager
+    @Environment(\.themeManager) private var themeManager
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -175,8 +176,9 @@ struct UpdateSheet: View {
             Text(L10n.tr("Check Again"))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(themeManager.prominentAccentForegroundColor)
         }
-        .buttonStyle(.borderedProminent)
+        .prominentAccentButtonStyle()
     }
 
     private func downloadAndInstallButton(disabled: Bool) -> some View {
@@ -186,8 +188,9 @@ struct UpdateSheet: View {
             Text(L10n.tr("Download & Install Update"))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(themeManager.prominentAccentForegroundColor)
         }
-        .buttonStyle(.borderedProminent)
+        .prominentAccentButtonStyle()
         .disabled(disabled)
     }
 
@@ -210,8 +213,9 @@ struct UpdateSheet: View {
             Text(L10n.tr("Install & Relaunch"))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(themeManager.prominentAccentForegroundColor)
         }
-        .buttonStyle(.borderedProminent)
+        .prominentAccentButtonStyle()
     }
 
     private var openReleasePageButton: some View {

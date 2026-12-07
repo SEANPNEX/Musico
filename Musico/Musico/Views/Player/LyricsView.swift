@@ -58,6 +58,13 @@ struct LyricsView: View {
             } else {
                 NavigationStack {
                     lyricsBodyContent
+                        .background {
+                            TransparentNavigationContainerApplier(
+                                isEnabled: themeManager.hasCustomBackdrop,
+                                refreshTrigger: loadKey
+                            )
+                            .allowsHitTesting(false)
+                        }
                         .navigationTitle(player?.currentTrack?.title ?? L10n.tr("Lyrics"))
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {
@@ -66,7 +73,12 @@ struct LyricsView: View {
                                     .disabled(player?.currentTrack == nil)
                             }
                             ToolbarItem(placement: .topBarTrailing) {
-                                Button(L10n.tr("Done")) { if let onDone { onDone() } else { dismiss() } }
+                                Button {
+                                    if let onDone { onDone() } else { dismiss() }
+                                } label: {
+                                    Text(L10n.tr("Done"))
+                                        .foregroundStyle(themeManager.toolbarForegroundColor)
+                                }
                             }
                         }
                 }
@@ -138,8 +150,9 @@ struct LyricsView: View {
                         Text(L10n.tr("Search Online…"))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(themeManager.prominentAccentForegroundColor)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .prominentAccentButtonStyle()
                     .disabled(player?.currentTrack == nil)
                     Button {
                         showImporter = true
@@ -147,8 +160,11 @@ struct LyricsView: View {
                         Text(L10n.tr("Import from File…"))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(themeManager.toolbarForegroundColor)
                     }
                     .buttonStyle(.bordered)
+                    .tint(themeManager.accentColor)
+                    .foregroundStyle(themeManager.toolbarForegroundColor)
                     .disabled(player?.currentTrack == nil)
                 }
             }
@@ -195,6 +211,7 @@ struct LyricsView: View {
             } label: {
                 Text(L10n.tr("Done"))
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(themeManager.toolbarForegroundColor)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 12)

@@ -193,6 +193,13 @@ struct FullPlayerView: View {
                         .navigationBarTitleDisplayMode(.inline)
                         .scrollContentBackground(.hidden)
                         .background(Color.clear)
+                        .background {
+                            TransparentNavigationContainerApplier(
+                                isEnabled: true,
+                                refreshTrigger: sidePane
+                            )
+                            .allowsHitTesting(false)
+                        }
                 }
                 .background(Color.clear)
                 .opacity(sidePane == .queue ? 1 : 0)

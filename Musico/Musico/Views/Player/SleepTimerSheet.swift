@@ -59,8 +59,9 @@ struct SleepTimerSheet: View {
                         Text(L10n.tr("Start"))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(themeManager.prominentAccentForegroundColor)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .prominentAccentButtonStyle()
                     .layoutPriority(1)
                 }
                 Button(L10n.tr("End of current song")) {

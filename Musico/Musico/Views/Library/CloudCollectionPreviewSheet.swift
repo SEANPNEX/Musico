@@ -117,10 +117,13 @@ private struct CloudCollectionPreviewContent: View {
                             Text(loadError.message)
                         }
                     } actions: {
-                        Button(L10n.tr("Retry")) {
+                        Button {
                             retryToken += 1
+                        } label: {
+                            Text(L10n.tr("Retry"))
+                                .foregroundStyle(themeManager.prominentAccentForegroundColor)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .prominentAccentButtonStyle()
                     }
                 } else {
                     List {

@@ -70,6 +70,15 @@ struct QueuesView: View {
     }
 }
 
+private struct QueueTransparencyRefreshKey: Hashable {
+    let embeddedInInspector: Bool
+    let usesTransparentSurface: Bool
+    let viewedQueueID: UUID
+    let playingQueueID: UUID
+    let isEmpty: Bool
+    let currentTrackID: String?
+}
+
 private struct QueuesContentView: View {
     let player: PlayerController
     let library: LibraryStore
@@ -95,7 +104,21 @@ private struct QueuesContentView: View {
             Divider()
             queueTrackList(viewed: viewed)
         }
-        .background(containerBackground)
+        .background {
+            containerBackground
+            TransparentNavigationContainerApplier(
+                isEnabled: usesTransparentSurface,
+                refreshTrigger: QueueTransparencyRefreshKey(
+                    embeddedInInspector: embeddedInInspector,
+                    usesTransparentSurface: usesTransparentSurface,
+                    viewedQueueID: queues.viewedQueueID,
+                    playingQueueID: queues.playingQueueID,
+                    isEmpty: viewed.trackIDs.isEmpty,
+                    currentTrackID: player.currentTrack?.id
+                )
+            )
+            .allowsHitTesting(false)
+        }
         .navigationTitle(L10n.tr("Queues"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -114,6 +137,7 @@ private struct QueuesContentView: View {
                 Button(L10n.tr("Clear This Queue"), systemImage: "eraser") {
                     clearingQueue = viewed
                 }
+                .foregroundStyle(themeManager.toolbarForegroundColor)
                 .disabled(viewed.trackIDs.isEmpty)
                 .help(L10n.tr("Clear This Queue"))
 
@@ -128,7 +152,12 @@ private struct QueuesContentView: View {
                 #endif
 
                 if let onDone {
-                    Button(L10n.tr("Done")) { onDone() }
+                    Button {
+                        onDone()
+                    } label: {
+                        Text(L10n.tr("Done"))
+                            .foregroundStyle(themeManager.toolbarForegroundColor)
+                    }
                 }
             }
         }

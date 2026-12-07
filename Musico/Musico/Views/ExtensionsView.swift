@@ -213,8 +213,9 @@ struct ExtensionsView: View {
             Text(L10n.tr("Import File…"))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(themeManager.prominentAccentForegroundColor)
         }
-        .buttonStyle(.borderedProminent)
+        .prominentAccentButtonStyle()
     }
 
     private var emptyImportURLButton: some View {
@@ -286,8 +287,9 @@ struct ExtensionsView: View {
                         Text(L10n.tr("Review Update"))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(themeManager.prominentAccentForegroundColor)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .prominentAccentButtonStyle()
                     .controlSize(.small)
                     .padding(.top, 2)
                 }

@@ -175,8 +175,9 @@ struct SettingsView: View {
                         Text(L10n.tr("Auto-fix Contrast"))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(themeManager.prominentAccentForegroundColor)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .prominentAccentButtonStyle()
                     .controlSize(.small)
                 }
                 .padding(.vertical, 4)

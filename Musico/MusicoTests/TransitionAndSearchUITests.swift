@@ -1859,6 +1859,181 @@ final class TransitionAndSearchUITests: XCTestCase {
         }
     }
 
+    #if targetEnvironment(macCatalyst)
+    func testFullPlayerQueueNavigationStackIsTransparentImmediatelyAfterFolderPlayback() async throws {
+        let stores = try await makeStores(withSampleTrack: true)
+        defer { stores.player.shutdown() }
+        let trackIDs = stores.library.tracks.map(\.id)
+        XCTAssertFalse(trackIDs.isEmpty)
+
+        let defaults = UserDefaults.standard
+        let previousSidePane = defaults.object(forKey: "playerSidePane")
+        defaults.set(FullPlayerView.SidePane.queue.rawValue, forKey: "playerSidePane")
+        defer {
+            if let previousSidePane {
+                defaults.set(previousSidePane, forKey: "playerSidePane")
+            } else {
+                defaults.removeObject(forKey: "playerSidePane")
+            }
+        }
+
+        let cases: [(name: String, bg: BackgroundColorPreset, sidebar: BackgroundColorPreset)] = [
+            ("blossom_opaque", .blossom, .blossom),
+            ("default_system_opaque", .default, .default),
+        ]
+
+        func effectiveAlpha(_ color: UIColor?, traits: UITraitCollection) -> CGFloat {
+            guard let resolved = color?.resolvedColor(with: traits) else { return 0 }
+            var a: CGFloat = 0
+            if resolved.getRed(nil, green: nil, blue: nil, alpha: &a) { return a }
+            if resolved.getWhite(nil, alpha: &a) { return a }
+            return resolved.cgColor.alpha
+        }
+
+        for entry in cases {
+            let themeManager = ThemeManager(directory: makeTempDir())
+            themeManager.setBackgroundPreset(entry.bg)
+            themeManager.setSidebarBackgroundPreset(entry.sidebar)
+            themeManager.setBackgroundOpacity(1.0)
+
+            let nav = AppNavigation()
+            nav.sidebarSelection = .folders
+            nav.showPlayer = false
+
+            let window = try hostInWindow(
+                RootView(showPlayer: false, layout: .sidebar)
+                    .frame(width: 1024, height: 768)
+                    .environment(stores.library)
+                    .environment(stores.queues)
+                    .environment(stores.player)
+                    .environment(stores.history)
+                    .environment(\.lyricsStore, LyricsStore(directory: makeTempDir()))
+                    .environment(\.appNavigation, nav)
+                    .environment(\.downloadManager, DownloadManager())
+                    .environment(\.extensionStore, ExtensionStore.shared)
+                    .environment(\.languageManager, LanguageManager.shared)
+                    .environment(\.locale, LanguageManager.shared.effectiveLocale)
+                    .environment(\.toastManager, ToastManager.shared)
+                    .environment(\.updateManager, UpdateManager())
+                    .applyTheme(themeManager),
+                size: CGSize(width: 1024, height: 768)
+            )
+            defer {
+                tearDownWindow(window)
+                window.windowScene = nil
+            }
+
+            try await Task.sleep(for: .milliseconds(250))
+            window.layoutIfNeeded()
+
+            // Simulate playing from a folder while the dedicated full player is closed.
+            stores.player.playInNamedQueue(trackIDs, name: "Folder Queue", startAt: 0, shuffle: false)
+            stores.player.pause()
+            stores.queues.selectViewedQueue(stores.queues.playingQueueID)
+            try await Task.sleep(for: .milliseconds(100))
+
+            // Open the dedicated full player directly onto the Queue pane without switching queues or importing lyrics.
+            nav.showPlayer = true
+
+            var rightPaneNavs: [UINavigationController] = []
+            try await waitUntil("Expected embedded right-pane UINavigationController with populated queue list for \(entry.name)") {
+                window.layoutIfNeeded()
+                let navControllers = self.collectViewControllers(UINavigationController.self, from: window.rootViewController)
+                rightPaneNavs = navControllers.filter { navVC in
+                    guard navVC.isViewLoaded, navVC.view.window === window, !navVC.view.isHidden, navVC.view.alpha > 0.5 else {
+                        return false
+                    }
+                    let frame = navVC.view.convert(navVC.view.bounds, to: window)
+                    return frame.width > 120 && frame.height > 200 && frame.minX > window.bounds.midX - 60
+                }
+                return !rightPaneNavs.isEmpty && rightPaneNavs.allSatisfy { !self.collectViews(UICollectionView.self, in: $0.view).isEmpty }
+            }
+            // Allow scheduled transparency passes (including +0.08s post-transition pass) to settle.
+            try await Task.sleep(for: .milliseconds(150))
+            window.layoutIfNeeded()
+
+            for navVC in rightPaneNavs {
+                let navAlpha = effectiveAlpha(navVC.view.backgroundColor, traits: navVC.traitCollection)
+                XCTAssertFalse(navVC.view.isOpaque, "\(entry.name): navVC.view should not be opaque")
+                XCTAssertLessThan(navAlpha, 0.01, "\(entry.name): navVC.view should be transparent (got alpha=\(navAlpha))")
+
+                if let topView = navVC.topViewController?.view {
+                    let topAlpha = effectiveAlpha(topView.backgroundColor, traits: navVC.traitCollection)
+                    XCTAssertFalse(topView.isOpaque, "\(entry.name): topViewController.view should not be opaque")
+                    XCTAssertLessThan(topAlpha, 0.01, "\(entry.name): topViewController.view should be transparent (got alpha=\(topAlpha))")
+                }
+
+                let collectionViews = collectViews(UICollectionView.self, in: navVC.view)
+                XCTAssertFalse(collectionViews.isEmpty, "\(entry.name): expected populated queue UICollectionView")
+                for cv in collectionViews {
+                    let cvAlpha = effectiveAlpha(cv.backgroundColor, traits: cv.traitCollection)
+                    XCTAssertFalse(cv.isOpaque, "\(entry.name): queue UICollectionView should not be opaque")
+                    XCTAssertGreaterThan(cvAlpha, 0, "\(entry.name): queue UICollectionView should retain hit-testable clear alpha")
+                    XCTAssertLessThan(cvAlpha, 0.005, "\(entry.name): queue UICollectionView should remain visually transparent (got alpha=\(cvAlpha))")
+                }
+            }
+        }
+    }
+    #endif
+
+    func testLyricsEmptyStateAndCloudLyricsPickerRenderWithHighContrastButtons() async throws {
+        let stores = try await makeStores(withSampleTrack: true)
+        defer { stores.player.shutdown() }
+        let track = try XCTUnwrap(stores.library.tracks.first)
+        stores.player.play([track.id], startAt: 0)
+        stores.player.pause()
+
+        let cases: [(name: String, bg: BackgroundColorPreset, fg: ForegroundColorPreset)] = [
+            ("paper_coral", .paper, .coral),
+            ("paper_amber", .paper, .amber),
+            ("obsidian_coral", .obsidian, .coral),
+        ]
+
+        for entry in cases {
+            let themeManager = ThemeManager(directory: makeTempDir())
+            themeManager.setBackgroundPreset(entry.bg)
+            themeManager.setForegroundPreset(entry.fg)
+
+            let ratio = ThemeColorHex.contrastRatio(
+                hexA: themeManager.prominentAccentForegroundHex,
+                hexB: themeManager.activeAccentHex
+            ) ?? 0
+            XCTAssertGreaterThanOrEqual(ratio, 3.0, "Expected prominent accent contrast >= 3.0 for \(entry.name)")
+            XCTAssertNotNil(themeManager.primaryForegroundColor, "Expected resolved primary foreground for \(entry.name)")
+
+            let lyricsWindow = try hostInWindow(
+                LyricsView(embedded: true)
+                    .background { ThemeBackdropView() }
+                    .environment(stores.library)
+                    .environment(stores.player)
+                    .environment(\.lyricsStore, LyricsStore(directory: makeTempDir()))
+                    .environment(\.extensionStore, ExtensionStore.shared)
+                    .environment(\.languageManager, LanguageManager.shared)
+                    .environment(\.locale, LanguageManager.shared.effectiveLocale)
+                    .environment(\.toastManager, ToastManager.shared)
+                    .applyTheme(themeManager),
+                size: CGSize(width: 480, height: 640)
+            )
+            defer { tearDownWindow(lyricsWindow) }
+            try await Task.sleep(for: .milliseconds(250))
+            lyricsWindow.layoutIfNeeded()
+            XCTAssertNotNil(lyricsWindow.rootViewController?.view)
+
+            let pickerWindow = try hostInWindow(
+                CloudLyricsPickerSheet(track: track, canExportSidecar: true) { _, _ in }
+                    .environment(\.extensionStore, ExtensionStore.shared)
+                    .environment(\.languageManager, LanguageManager.shared)
+                    .environment(\.locale, LanguageManager.shared.effectiveLocale)
+                    .applyTheme(themeManager),
+                size: CGSize(width: 780, height: 580)
+            )
+            defer { tearDownWindow(pickerWindow) }
+            try await Task.sleep(for: .milliseconds(250))
+            pickerWindow.layoutIfNeeded()
+            XCTAssertNotNil(pickerWindow.rootViewController?.view)
+        }
+    }
+
     // MARK: - Helpers
 
     private struct TestStores {

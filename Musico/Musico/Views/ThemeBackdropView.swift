@@ -1,3 +1,4 @@
+import ObjectiveC.runtime
 import SwiftUI
 import UIKit
 import CoreImage
@@ -249,6 +250,208 @@ extension View {
             scrollContentBackground(.hidden)
         } else {
             self
+        }
+    }
+
+    func prominentAccentButtonStyle() -> some View {
+        modifier(ProminentAccentButtonModifier())
+    }
+}
+
+/// Ensures `.borderedProminent` buttons always use the active theme accent fill and
+/// luminance-aware foreground contrast even inside `ThemeStylingModifier` trees.
+struct ProminentAccentButtonModifier: ViewModifier {
+    @Environment(\.themeManager) private var themeManager
+
+    func body(content: Content) -> some View {
+        content
+            .buttonStyle(.borderedProminent)
+            .tint(themeManager.accentColor)
+            .foregroundStyle(themeManager.prominentAccentForegroundColor)
+    }
+}
+
+/// Clears UIKit's default opaque `.systemBackground` on the enclosing `UINavigationController`
+/// and hosting container hierarchy whenever a SwiftUI `NavigationStack` is rendered over a custom
+/// or ambient player backdrop. Preserves scroll-wheel hit-testing on Mac Catalyst via an
+/// imperceptible non-zero alpha clear color and never traverses above the enclosing navigation stack.
+struct TransparentNavigationContainerApplier: UIViewRepresentable {
+    let isEnabled: Bool
+    let refreshTrigger: AnyHashable
+
+    @MainActor private static var transparentMarkerKey: UInt8 = 0
+
+    @MainActor
+    static func markTransparent(_ view: UIView) {
+        objc_setAssociatedObject(view, &transparentMarkerKey, true, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    }
+
+    @MainActor
+    static func isMarkedTransparent(_ view: UIView) -> Bool {
+        (objc_getAssociatedObject(view, &transparentMarkerKey) as? Bool) == true
+    }
+
+    static var clearFillColor: UIColor {
+        #if targetEnvironment(macCatalyst)
+        UIColor(white: 0.5, alpha: 0.001)
+        #else
+        .clear
+        #endif
+    }
+
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.isEnabled = isEnabled
+        return view
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        uiView.isEnabled = isEnabled
+        uiView.scheduleApply()
+    }
+
+    final class ProbeView: UIView {
+        var isEnabled = false
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            isOpaque = false
+            backgroundColor = .clear
+            registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: ProbeView, _) in
+                self.scheduleApply()
+            }
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            scheduleApply()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            scheduleApply()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            applyNow()
+        }
+
+        func scheduleApply() {
+            applyNow()
+            DispatchQueue.main.async { [weak self] in
+                self?.applyNow()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                self?.applyNow()
+            }
+        }
+
+        func applyNow() {
+            guard isEnabled, window != nil else { return }
+            guard let hostVC = enclosingViewController() else { return }
+            let targetVC: UIViewController = hostVC.navigationController ?? hostVC
+            let clearColor = TransparentNavigationContainerApplier.clearFillColor
+
+            // Clear the ancestor spine from this probe up to (and including) the enclosing navigation controller.
+            var cursor = superview
+            while let current = cursor {
+                if !Self.shouldSkipView(current) {
+                    let typeName = String(describing: type(of: current))
+                    if current === hostVC.view
+                        || current === targetVC.view
+                        || Self.isContainerTypeName(typeName) {
+                        current.isOpaque = false
+                        current.backgroundColor = clearColor
+                        TransparentNavigationContainerApplier.markTransparent(current)
+                    }
+                }
+                if current === targetVC.view {
+                    break
+                }
+                cursor = current.superview
+            }
+
+            // Clear the enclosing navigation controller, its child VCs, and structural container subviews.
+            Self.clearControllerHierarchy(targetVC, clearColor: clearColor)
+        }
+
+        private func enclosingViewController() -> UIViewController? {
+            var responder: UIResponder? = next
+            while let current = responder {
+                if let vc = current as? UIViewController {
+                    return vc
+                }
+                responder = current.next
+            }
+            return nil
+        }
+
+        private static func shouldSkipView(_ view: UIView) -> Bool {
+            view is UIControl
+                || view is UILabel
+                || view is UIImageView
+                || view is UISlider
+                || view is UISwitch
+                || view is UICollectionViewCell
+                || view is UITableViewCell
+        }
+
+        private static func isContainerTypeName(_ typeName: String) -> Bool {
+            typeName.contains("LayoutContainer")
+                || typeName.contains("Navigation")
+                || typeName.contains("TransitionView")
+                || typeName.contains("WrapperView")
+                || typeName.contains("Hosting")
+                || typeName.contains("Backdrop")
+                || typeName.contains("Column")
+                || typeName.contains("SplitView")
+        }
+
+        private static func clearControllerHierarchy(_ vc: UIViewController, clearColor: UIColor) {
+            vc.view.isOpaque = false
+            vc.view.backgroundColor = clearColor
+            TransparentNavigationContainerApplier.markTransparent(vc.view)
+            clearStructuralSubviews(in: vc.view, clearColor: clearColor, depth: 0)
+            for child in vc.children {
+                clearControllerHierarchy(child, clearColor: clearColor)
+            }
+        }
+
+        private static func clearStructuralSubviews(in view: UIView, clearColor: UIColor, depth: Int) {
+            guard depth < 16 else { return }
+            if shouldSkipView(view) { return }
+
+            let typeName = String(describing: type(of: view))
+            if view is UICollectionView || view is UITableView {
+                view.isOpaque = false
+                view.backgroundColor = clearColor
+                TransparentNavigationContainerApplier.markTransparent(view)
+                return
+            } else if isContainerTypeName(typeName) {
+                view.isOpaque = false
+                if view.backgroundColor != nil {
+                    view.backgroundColor = clearColor
+                }
+                TransparentNavigationContainerApplier.markTransparent(view)
+            }
+
+            #if targetEnvironment(macCatalyst)
+            if let effectView = view as? UIVisualEffectView,
+               typeName.contains("BarBackground") || typeName.contains("Navigation") {
+                effectView.isHidden = true
+            }
+            #endif
+
+            for subview in view.subviews {
+                clearStructuralSubviews(in: subview, clearColor: clearColor, depth: depth + 1)
+            }
         }
     }
 }

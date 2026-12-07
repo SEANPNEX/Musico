@@ -78,11 +78,26 @@ struct CloudLyricsPickerSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.tr("Cancel")) { dismiss() }
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text(L10n.tr("Cancel"))
+                            .foregroundStyle(themeManager.toolbarForegroundColor)
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.tr("Use Lyrics")) { confirmSelection() }
-                        .disabled(selectedCandidate == nil)
+                    Button {
+                        confirmSelection()
+                    } label: {
+                        Text(L10n.tr("Use Lyrics"))
+                            .foregroundStyle(
+                                selectedCandidate == nil
+                                    ? themeManager.toolbarForegroundColor.opacity(0.45)
+                                    : themeManager.prominentAccentForegroundColor
+                            )
+                    }
+                    .tint(themeManager.accentColor)
+                    .disabled(selectedCandidate == nil)
                 }
             }
             .task(id: searchTrigger) { await performSearch() }
@@ -110,16 +125,24 @@ struct CloudLyricsPickerSheet: View {
             TextField(L10n.tr("Artist"), text: $queryArtist)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit { triggerSearch() }
+            let isSearchDisabled = isSearching
+                || (queryTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && queryArtist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button {
                 triggerSearch()
             } label: {
                 Text(L10n.tr("Search"))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
+                    .foregroundStyle(
+                        isSearchDisabled
+                            ? themeManager.toolbarForegroundColor.opacity(0.45)
+                            : themeManager.prominentAccentForegroundColor
+                    )
             }
-            .buttonStyle(.borderedProminent)
+            .prominentAccentButtonStyle()
             .layoutPriority(1)
-            .disabled(isSearching || (queryTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && queryArtist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+            .disabled(isSearchDisabled)
         }
         .padding(.horizontal, 16)
         .padding(.top, 12)
@@ -145,7 +168,7 @@ struct CloudLyricsPickerSheet: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
                         .background(isSelected ? themeManager.accentColor : Color.secondary.opacity(0.14), in: Capsule())
-                        .foregroundStyle(isSelected ? Color.white : Color.primary)
+                        .foregroundStyle(isSelected ? themeManager.prominentAccentForegroundColor : themeManager.toolbarForegroundColor)
                 }
                 .buttonStyle(.plain)
             }
@@ -184,8 +207,13 @@ struct CloudLyricsPickerSheet: View {
             } description: {
                 Text(searchError)
             } actions: {
-                Button(L10n.tr("Try Again")) { triggerSearch() }
-                    .buttonStyle(.borderedProminent)
+                Button {
+                    triggerSearch()
+                } label: {
+                    Text(L10n.tr("Try Again"))
+                        .foregroundStyle(themeManager.prominentAccentForegroundColor)
+                }
+                .prominentAccentButtonStyle()
             }
         } else if candidates.isEmpty {
             ContentUnavailableView {

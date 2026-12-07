@@ -12,6 +12,7 @@ import UIKit
 struct MacWindowTransparencyApplier: UIViewRepresentable {
     let isTranslucent: Bool
     let hasCustomSidebarColor: Bool
+    var refreshToken: AnyHashable = 0
 
     func makeUIView(context: Context) -> BackdropProbeView {
         let view = BackdropProbeView()
@@ -78,7 +79,7 @@ struct MacWindowTransparencyApplier: UIViewRepresentable {
                 vc.view.isOpaque = false
                 vc.view.backgroundColor = scrollHitTestableClearColor
                 clearStructuralContainerViews(in: vc.view, depth: 0)
-            } else {
+            } else if !TransparentNavigationContainerApplier.isMarkedTransparent(vc.view) {
                 vc.view.isOpaque = true
             }
             for child in vc.children {
@@ -99,6 +100,7 @@ struct MacWindowTransparencyApplier: UIViewRepresentable {
                 view.backgroundColor = scrollHitTestableClearColor
                 return
             } else if typeName.contains("SplitView")
+                        || typeName.contains("LayoutContainer")
                         || typeName.contains("Navigation")
                         || typeName.contains("TransitionView")
                         || typeName.contains("WrapperView")

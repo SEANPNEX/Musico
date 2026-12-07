@@ -437,6 +437,13 @@ struct SidebarRootView: View {
             NavigationStack {
                 QueuesView(embeddedInInspector: true, onDone: closePanel)
                     .navigationBarTitleDisplayMode(.inline)
+                    .background {
+                        TransparentNavigationContainerApplier(
+                            isEnabled: true,
+                            refreshTrigger: activePanel
+                        )
+                        .allowsHitTesting(false)
+                    }
             }
             .opacity(activePanel == .queue ? 1 : 0)
             .offset(x: reduceMotion ? 0 : (activePanel == .queue ? 0 : MusicoMotion.peerSlideOffset))

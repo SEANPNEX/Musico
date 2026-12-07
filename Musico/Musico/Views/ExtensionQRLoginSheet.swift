@@ -170,8 +170,9 @@ struct ExtensionQRLoginSheet: View {
                 reloadToken += 1
             } label: {
                 Label(L10n.tr("Refresh QR Code"), systemImage: "arrow.clockwise")
+                    .foregroundStyle(themeManager.prominentAccentForegroundColor)
             }
-            .buttonStyle(.borderedProminent)
+            .prominentAccentButtonStyle()
         }
         .padding(.horizontal, 24)
     }
