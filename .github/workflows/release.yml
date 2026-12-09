@@ -309,16 +309,17 @@ jobs:
               --latest
           fi
 
-          # Build SHA256SUMS.txt directly from release asset digests + local fallback (no slow .dmg/.ipa download).
-          gh release view "$TAG" --json assets > ../assets.json
+          # Build SHA256SUMS.txt and release.json directly from release metadata (no slow .dmg/.ipa download).
+          gh release view "$TAG" --json tagName,name,body,isDraft,isPrerelease,url,publishedAt,assets > ../release-meta.json
           python3 - <<'PY'
           import hashlib, json, os
-          with open("../assets.json", "r", encoding="utf-8") as f:
-              assets = json.load(f).get("assets", [])
+          with open("../release-meta.json", "r", encoding="utf-8") as f:
+              meta = json.load(f)
+          assets = meta.get("assets", [])
           lines = []
           for asset in sorted(assets, key=lambda a: a.get("name", "")):
               name = asset.get("name", "")
-              if not name or name == "SHA256SUMS.txt":
+              if not name or name in ("SHA256SUMS.txt", "release.json"):
                   continue
               digest = (asset.get("digest") or "").strip()
               if digest.startswith("sha256:"):
@@ -337,3 +338,52 @@ jobs:
           PY
           cat SHA256SUMS.txt
           gh release upload "$TAG" SHA256SUMS.txt --clobber
+          python3 - <<'PY'
+          import json, os
+          with open("../release-meta.json", "r", encoding="utf-8") as f:
+              meta = json.load(f)
+          tag_name = meta.get("tagName") or ""
+          html_url = meta.get("url") or ""
+          download_base = html_url.replace("/releases/tag/", "/releases/download/") if "/releases/tag/" in html_url else ""
+          manifest_assets = []
+          seen = set()
+          for asset in sorted(meta.get("assets", []), key=lambda a: a.get("name", "")):
+              name = (asset.get("name") or "").strip()
+              url = (asset.get("url") or "").strip()
+              if not name or not url or name == "release.json":
+                  continue
+              seen.add(name)
+              manifest_assets.append({
+                  "name": name,
+                  "browser_download_url": url,
+                  "size": int(asset.get("size") or 0),
+              })
+          if os.path.isfile("SHA256SUMS.txt") and os.path.getsize("SHA256SUMS.txt") > 0:
+              sums_size = os.path.getsize("SHA256SUMS.txt")
+              if "SHA256SUMS.txt" in seen:
+                  for item in manifest_assets:
+                      if item["name"] == "SHA256SUMS.txt":
+                          item["size"] = sums_size
+                          break
+              elif download_base:
+                  manifest_assets.append({
+                      "name": "SHA256SUMS.txt",
+                      "browser_download_url": f"{download_base}/SHA256SUMS.txt",
+                      "size": sums_size,
+                  })
+          manifest_assets.sort(key=lambda a: a["name"])
+          manifest = {
+              "tag_name": tag_name,
+              "name": meta.get("name") or tag_name,
+              "body": meta.get("body") or "",
+              "draft": bool(meta.get("isDraft", False)),
+              "prerelease": bool(meta.get("isPrerelease", False)),
+              "html_url": html_url,
+              "published_at": meta.get("publishedAt") or "",
+              "assets": manifest_assets,
+          }
+          with open("release.json", "w", encoding="utf-8") as out:
+              json.dump(manifest, out, ensure_ascii=False, indent=2)
+              out.write("\n")
+          PY
+          gh release upload "$TAG" release.json --clobber

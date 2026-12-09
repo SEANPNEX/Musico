@@ -34,6 +34,8 @@ import kotlin.math.abs
 data class UpdateHttpTextResponse(
     val statusCode: Int,
     val body: String,
+    val finalUrl: String? = null,
+    val headers: Map<String, String> = emptyMap(),
 )
 
 interface UpdateHttpClient {
@@ -63,9 +65,18 @@ class UrlConnectionUpdateHttpClient(
         executeWithRedirects(url, headers) { conn, statusCode ->
             val stream = if (statusCode in 200..399) conn.inputStream else conn.errorStream
             val bytes = stream?.use { readAllBytes(it) } ?: ByteArray(0)
+            val responseHeaders = buildMap<String, String> {
+                conn.headerFields?.forEach { (k, values) ->
+                    if (!k.isNullOrBlank() && !values.isNullOrEmpty()) {
+                        put(k, values.first())
+                    }
+                }
+            }
             UpdateHttpTextResponse(
                 statusCode = statusCode,
                 body = bytes.toString(Charsets.UTF_8),
+                finalUrl = conn.url?.toString(),
+                headers = responseHeaders,
             )
         }
     }
@@ -163,6 +174,12 @@ class UrlConnectionUpdateHttpClient(
 interface UpdatePrefsStore {
     fun getSkippedVersion(): String?
     fun setSkippedVersion(version: String?)
+    fun getLastCheckTimeMs(): Long = 0L
+    fun setLastCheckTimeMs(timestampMs: Long) {}
+    fun getCachedETag(): String? = null
+    fun setCachedETag(etag: String?) {}
+    fun getCachedReleaseJson(): String? = null
+    fun setCachedReleaseJson(json: String?) {}
 }
 
 class SharedPreferencesUpdatePrefsStore(context: Context) : UpdatePrefsStore {
@@ -179,9 +196,34 @@ class SharedPreferencesUpdatePrefsStore(context: Context) : UpdatePrefsStore {
         }.apply()
     }
 
+    override fun getLastCheckTimeMs(): Long = prefs.getLong(KEY_LAST_CHECK_MS, 0L)
+
+    override fun setLastCheckTimeMs(timestampMs: Long) {
+        prefs.edit().putLong(KEY_LAST_CHECK_MS, timestampMs).apply()
+    }
+
+    override fun getCachedETag(): String? = prefs.getString(KEY_CACHED_ETAG, null)
+
+    override fun setCachedETag(etag: String?) {
+        prefs.edit().apply {
+            if (etag == null) remove(KEY_CACHED_ETAG) else putString(KEY_CACHED_ETAG, etag)
+        }.apply()
+    }
+
+    override fun getCachedReleaseJson(): String? = prefs.getString(KEY_CACHED_RELEASE_JSON, null)
+
+    override fun setCachedReleaseJson(json: String?) {
+        prefs.edit().apply {
+            if (json == null) remove(KEY_CACHED_RELEASE_JSON) else putString(KEY_CACHED_RELEASE_JSON, json)
+        }.apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "musico_update_prefs"
         private const val KEY_SKIPPED_VERSION = "skipped_version"
+        private const val KEY_LAST_CHECK_MS = "last_check_time_ms"
+        private const val KEY_CACHED_ETAG = "cached_etag"
+        private const val KEY_CACHED_RELEASE_JSON = "cached_release_json"
     }
 }
 
@@ -192,6 +234,10 @@ class UpdateManager(
     private val httpClient: UpdateHttpClient = UrlConnectionUpdateHttpClient(userAgent = "Musico/$currentVersion"),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val latestReleaseUrl: String = LATEST_RELEASE_URL,
+    private val manifestFallbackUrl: String = MANIFEST_FALLBACK_URL,
+    private val webLatestUrl: String = WEB_LATEST_URL,
+    private val autoCheckIntervalMs: Long = AUTO_CHECK_INTERVAL_MS,
+    private val clockMs: () -> Long = System::currentTimeMillis,
 ) {
     constructor(context: Context) : this(
         cacheDir = context.applicationContext.cacheDir,
@@ -218,18 +264,34 @@ class UpdateManager(
             return current
         }
 
+        val nowMs = clockMs()
+        if (silent && autoCheckIntervalMs > 0L) {
+            val lastCheck = prefs.getLastCheckTimeMs()
+            if (lastCheck > 0L && nowMs - lastCheck in 0 until autoCheckIntervalMs) {
+                val cached = prefs.getCachedReleaseJson()?.let { parseReleaseJson(it) }
+                return applyRelease(cached, silent = true)
+            }
+        }
+
         if (!silent) {
             _state.value = UpdateUiState.Checking
         }
 
         return try {
+            val cachedETag = prefs.getCachedETag()
+            val cachedJson = prefs.getCachedReleaseJson()
+            val apiHeaders = buildMap {
+                put("Accept", "application/vnd.github+json")
+                put("User-Agent", "Musico/$currentVersion")
+                if (!cachedETag.isNullOrBlank() && !cachedJson.isNullOrBlank()) {
+                    put("If-None-Match", cachedETag)
+                }
+            }
+
             val response = withContext(ioDispatcher) {
                 httpClient.getText(
                     url = latestReleaseUrl,
-                    headers = mapOf(
-                        "Accept" to "application/vnd.github+json",
-                        "User-Agent" to "Musico/$currentVersion",
-                    ),
+                    headers = apiHeaders,
                 )
             }
 
@@ -238,35 +300,32 @@ class UpdateManager(
                 _state.value = nextState
                 return nextState
             }
-            if (response.statusCode !in 200..299) {
-                throw IOException("GitHub API returned HTTP ${response.statusCode}")
+
+            val release: ReleaseInfo? = when {
+                response.statusCode == HttpURLConnection.HTTP_NOT_MODIFIED && !cachedJson.isNullOrBlank() -> {
+                    prefs.setLastCheckTimeMs(nowMs)
+                    findHeaderIgnoreCase(response.headers, "ETag")?.let { prefs.setCachedETag(it) }
+                    parseReleaseJson(cachedJson)
+                }
+
+                response.statusCode in 200..299 -> {
+                    val parsed = parseReleaseJson(response.body)
+                    prefs.setLastCheckTimeMs(nowMs)
+                    val etag = findHeaderIgnoreCase(response.headers, "ETag")
+                    prefs.setCachedETag(etag)
+                    prefs.setCachedReleaseJson(response.body)
+                    parsed
+                }
+
+                response.statusCode == HttpURLConnection.HTTP_FORBIDDEN || response.statusCode == 429 -> {
+                    val fallback = fetchViaManifestFallback(nowMs) ?: fetchViaWebFallback(nowMs)
+                    fallback ?: throw IOException("GitHub API returned HTTP ${response.statusCode}")
+                }
+
+                else -> throw IOException("GitHub API returned HTTP ${response.statusCode}")
             }
 
-            val release = parseReleaseJson(response.body)
-            if (release == null) {
-                val nextState = if (silent) UpdateUiState.Idle else UpdateUiState.UpToDate
-                _state.value = nextState
-                return nextState
-            }
-
-            val installedVersion = AppVersion.parse(currentVersion)
-            val isNewer = installedVersion == null || release.version > installedVersion
-
-            if (!isNewer) {
-                val nextState = if (silent) UpdateUiState.Idle else UpdateUiState.UpToDate
-                _state.value = nextState
-                return nextState
-            }
-
-            val skipped = prefs.getSkippedVersion()?.let { AppVersion.parse(it) }
-            if (silent && skipped != null && release.version == skipped) {
-                _state.value = UpdateUiState.Idle
-                return UpdateUiState.Idle
-            }
-
-            val available = UpdateUiState.Available(release)
-            _state.value = available
-            available
+            applyRelease(release, silent = silent)
         } catch (t: Throwable) {
             if (silent) {
                 if (_state.value !is UpdateUiState.Available && _state.value !is UpdateUiState.ReadyToInstall) {
@@ -279,6 +338,127 @@ class UpdateManager(
                 err
             }
         }
+    }
+
+    private fun applyRelease(release: ReleaseInfo?, silent: Boolean): UpdateUiState {
+        if (release == null) {
+            val nextState = if (silent) UpdateUiState.Idle else UpdateUiState.UpToDate
+            _state.value = nextState
+            return nextState
+        }
+
+        val installedVersion = AppVersion.parse(currentVersion)
+        val isNewer = installedVersion == null || release.version > installedVersion
+
+        if (!isNewer) {
+            val nextState = if (silent) UpdateUiState.Idle else UpdateUiState.UpToDate
+            _state.value = nextState
+            return nextState
+        }
+
+        val skipped = prefs.getSkippedVersion()?.let { AppVersion.parse(it) }
+        if (silent && skipped != null && release.version == skipped) {
+            _state.value = UpdateUiState.Idle
+            return UpdateUiState.Idle
+        }
+
+        val available = UpdateUiState.Available(release)
+        _state.value = available
+        return available
+    }
+
+    private suspend fun fetchViaManifestFallback(nowMs: Long): ReleaseInfo? {
+        val resp = runCatching {
+            withContext(ioDispatcher) {
+                httpClient.getText(
+                    url = manifestFallbackUrl,
+                    headers = mapOf(
+                        "Accept" to "application/json",
+                        "User-Agent" to "Musico/$currentVersion",
+                    ),
+                )
+            }
+        }.getOrNull() ?: return null
+        if (resp.statusCode !in 200..299) return null
+        val parsed = parseReleaseJson(resp.body) ?: return null
+        prefs.setLastCheckTimeMs(nowMs)
+        prefs.setCachedETag(null)
+        prefs.setCachedReleaseJson(resp.body)
+        return parsed
+    }
+
+    private suspend fun fetchViaWebFallback(nowMs: Long): ReleaseInfo? {
+        val resp = runCatching {
+            withContext(ioDispatcher) {
+                httpClient.getText(
+                    url = webLatestUrl,
+                    headers = mapOf(
+                        "Accept" to "text/html,application/xhtml+xml",
+                        "User-Agent" to "Musico/$currentVersion",
+                    ),
+                )
+            }
+        }.getOrNull() ?: return null
+        if (resp.statusCode !in 200..299) return null
+
+        val tagName = extractTagName(resp.finalUrl, resp.body) ?: return null
+        val version = AppVersion.parse(tagName) ?: return null
+        val baseReleasesUrl = webLatestUrl.substringBeforeLast('/')
+        val releaseHtmlUrl = "$baseReleasesUrl/tag/$tagName"
+        val downloadBaseUrl = "$baseReleasesUrl/download/$tagName"
+        val markdownNotes = ReleaseNotesMarkdown.extractMarkdownFromGitHubReleaseHtml(resp.body)
+
+        val assets = mutableListOf<ReleaseAsset>()
+        val sumsUrl = "$downloadBaseUrl/SHA256SUMS.txt"
+        val sumsResp = runCatching {
+            withContext(ioDispatcher) {
+                httpClient.getText(
+                    url = sumsUrl,
+                    headers = mapOf("User-Agent" to "Musico/$currentVersion"),
+                )
+            }
+        }.getOrNull()
+
+        if (sumsResp != null && sumsResp.statusCode in 200..299) {
+            val parsedSums = parseSha256Sums(sumsResp.body)
+            for (name in parsedSums.keys.sorted()) {
+                assets += ReleaseAsset(
+                    name = name,
+                    downloadUrl = "$downloadBaseUrl/$name",
+                    sizeBytes = 0L,
+                )
+            }
+            if (parsedSums.isNotEmpty()) {
+                assets += ReleaseAsset(
+                    name = "SHA256SUMS.txt",
+                    downloadUrl = sumsUrl,
+                    sizeBytes = 0L,
+                )
+            }
+        }
+
+        if (selectApkAsset(assets) == null) {
+            val canonicalApk = "MusicoAndroid-$version-release.apk"
+            assets += ReleaseAsset(
+                name = canonicalApk,
+                downloadUrl = "$downloadBaseUrl/$canonicalApk",
+                sizeBytes = 0L,
+            )
+        }
+
+        val apkAsset = selectApkAsset(assets) ?: return null
+        val sha256Asset = assets.firstOrNull { it.name.equals("SHA256SUMS.txt", ignoreCase = true) }
+        prefs.setLastCheckTimeMs(nowMs)
+        return ReleaseInfo(
+            tagName = tagName,
+            version = version,
+            name = "Musico $tagName",
+            body = markdownNotes,
+            htmlUrl = releaseHtmlUrl,
+            publishedAt = "",
+            apkAsset = apkAsset,
+            sha256SumsAsset = sha256Asset,
+        )
     }
 
     fun skipVersion(version: String) {
@@ -401,13 +581,45 @@ class UpdateManager(
     companion object {
         const val LATEST_RELEASE_URL =
             "https://api.github.com/repos/SEANPNEX/Musico/releases/latest"
+        const val MANIFEST_FALLBACK_URL =
+            "https://github.com/SEANPNEX/Musico/releases/latest/download/release.json"
+        const val WEB_LATEST_URL =
+            "https://github.com/SEANPNEX/Musico/releases/latest"
         const val RELEASES_PAGE_URL =
             "https://github.com/SEANPNEX/Musico/releases"
+        const val AUTO_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
         private const val UPDATES_DIR_NAME = "updates"
         private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
 
         private val json = Json { ignoreUnknownKeys = true }
         private val shaLineRegex = Regex("""^([0-9a-fA-F]{64})\s+\*?(.+)$""")
+        private val canonicalUrlRegex = Regex("""(?is)<link\b[^>]*rel\s*=\s*["']canonical["'][^>]*href\s*=\s*["']([^"']+)["']""")
+        private val ogUrlRegex = Regex("""(?is)<meta\b[^>]*property\s*=\s*["']og:url["'][^>]*content\s*=\s*["']([^"']+)["']""")
+
+        internal fun findHeaderIgnoreCase(headers: Map<String, String>, name: String): String? =
+            headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value?.trim()?.takeIf { it.isNotEmpty() }
+
+        internal fun extractTagName(finalUrl: String?, html: String): String? {
+            if (!finalUrl.isNullOrBlank()) {
+                extractTagFromUrl(finalUrl)?.let { return it }
+            }
+            for (regex in listOf(canonicalUrlRegex, ogUrlRegex)) {
+                val match = regex.find(html) ?: continue
+                extractTagFromUrl(match.groupValues[1])?.let { return it }
+            }
+            return null
+        }
+
+        private fun extractTagFromUrl(url: String): String? {
+            val marker = "/releases/tag/"
+            val idx = url.indexOf(marker)
+            if (idx < 0) return null
+            val raw = url.substring(idx + marker.length)
+                .substringBefore('?')
+                .substringBefore('#')
+                .trim('/', ' ')
+            return raw.takeIf { it.isNotEmpty() }
+        }
 
         @Suppress("DEPRECATION")
         private fun resolveAppVersion(context: Context): String {

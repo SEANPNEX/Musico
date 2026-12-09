@@ -296,10 +296,20 @@ enum SHA256SumsParser {
     }
 }
 
-/// Fetches and parses the latest release metadata from GitHub Releases.
+/// Fetches and parses the latest release metadata from GitHub Releases with ETag support
+/// and automatic fallback to rate-limit-free `github.com` release endpoints on HTTP 403/429.
 struct UpdateChecker: Sendable {
     static let defaultEndpoint = URL(string: "https://api.github.com/repos/SEANPNEX/Musico/releases/latest")!
+    static let defaultManifestEndpoint = URL(string: "https://github.com/SEANPNEX/Musico/releases/latest/download/release.json")!
+    static let defaultWebLatestEndpoint = URL(string: "https://github.com/SEANPNEX/Musico/releases/latest")!
     typealias DataLoader = @Sendable (URLRequest) async throws -> (Data, URLResponse)
+
+    struct FetchResult: Sendable {
+        let release: ReleaseInfo?
+        let etag: String?
+        let rawJSON: Data?
+        let fromCache: Bool
+    }
 
     private struct GitHubReleaseDTO: Decodable {
         let tagName: String
@@ -324,34 +334,217 @@ struct UpdateChecker: Sendable {
     }
 
     private let endpoint: URL
+    private let manifestFallbackEndpoint: URL
+    private let webFallbackEndpoint: URL
     private let loadData: DataLoader
 
-    init(endpoint: URL = UpdateChecker.defaultEndpoint, session: URLSession = .shared) {
+    init(
+        endpoint: URL = UpdateChecker.defaultEndpoint,
+        manifestFallbackEndpoint: URL = UpdateChecker.defaultManifestEndpoint,
+        webFallbackEndpoint: URL = UpdateChecker.defaultWebLatestEndpoint,
+        session: URLSession = .shared
+    ) {
         self.endpoint = endpoint
+        self.manifestFallbackEndpoint = manifestFallbackEndpoint
+        self.webFallbackEndpoint = webFallbackEndpoint
         self.loadData = { request in
             try await session.data(for: request)
         }
     }
 
-    init(endpoint: URL = UpdateChecker.defaultEndpoint, loadData: @escaping DataLoader) {
+    init(
+        endpoint: URL = UpdateChecker.defaultEndpoint,
+        manifestFallbackEndpoint: URL = UpdateChecker.defaultManifestEndpoint,
+        webFallbackEndpoint: URL = UpdateChecker.defaultWebLatestEndpoint,
+        loadData: @escaping DataLoader
+    ) {
         self.endpoint = endpoint
+        self.manifestFallbackEndpoint = manifestFallbackEndpoint
+        self.webFallbackEndpoint = webFallbackEndpoint
         self.loadData = loadData
     }
 
     func fetchLatestRelease() async throws -> ReleaseInfo? {
+        try await fetchLatestRelease(cachedETag: nil, cachedJSON: nil).release
+    }
+
+    func fetchLatestRelease(cachedETag: String?, cachedJSON: Data?) async throws -> FetchResult {
+        let userAgent = "Musico/\(AppVersion.current.description)"
         var request = URLRequest(url: endpoint)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("Musico", forHTTPHeaderField: "User-Agent")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        if let cachedETag, !cachedETag.isEmpty, cachedJSON != nil {
+            request.setValue(cachedETag, forHTTPHeaderField: "If-None-Match")
+        }
         request.timeoutInterval = 20
 
         let (data, response) = try await loadData(request)
         guard let http = response as? HTTPURLResponse else {
             throw UpdateError.invalidResponse
         }
-        guard (200...299).contains(http.statusCode) else {
-            throw UpdateError.httpStatus(http.statusCode)
+
+        if http.statusCode == 304, let cachedJSON {
+            let parsed = try Self.parseRelease(from: cachedJSON)
+            let responseETag = Self.extractHeader("ETag", from: http) ?? cachedETag
+            return FetchResult(release: parsed, etag: responseETag, rawJSON: cachedJSON, fromCache: true)
         }
-        return try Self.parseRelease(from: data)
+
+        if (200...299).contains(http.statusCode) {
+            let parsed = try Self.parseRelease(from: data)
+            let responseETag = Self.extractHeader("ETag", from: http)
+            return FetchResult(release: parsed, etag: responseETag, rawJSON: data, fromCache: false)
+        }
+
+        if http.statusCode == 403 || http.statusCode == 429 {
+            if let manifestResult = await fetchFromStaticManifest(userAgent: userAgent) {
+                return manifestResult
+            }
+            if let webResult = await fetchFromWebFallback(userAgent: userAgent) {
+                return webResult
+            }
+        }
+
+        throw UpdateError.httpStatus(http.statusCode)
+    }
+
+    private func fetchFromStaticManifest(userAgent: String) async -> FetchResult? {
+        var request = URLRequest(url: manifestFallbackEndpoint)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 20
+
+        guard let (data, response) = try? await loadData(request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let parsed = try? Self.parseRelease(from: data) else {
+            return nil
+        }
+        return FetchResult(release: parsed, etag: nil, rawJSON: data, fromCache: false)
+    }
+
+    private func fetchFromWebFallback(userAgent: String) async -> FetchResult? {
+        var request = URLRequest(url: webFallbackEndpoint)
+        request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 20
+
+        guard let (data, response) = try? await loadData(request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            return nil
+        }
+
+        let html = String(data: data, encoding: .utf8) ?? ""
+        guard let tagName = Self.extractTagName(fromFinalURL: http.url, html: html),
+              let version = AppVersion(tagName) else {
+            return nil
+        }
+
+        let releaseURL = Self.releaseTagURL(baseWebLatestURL: webFallbackEndpoint, tagName: tagName)
+        let downloadBaseURL = Self.releaseDownloadBaseURL(baseWebLatestURL: webFallbackEndpoint, tagName: tagName)
+        let markdownNotes = ReleaseNotesMarkdown.extractMarkdownFromGitHubReleaseHTML(html)
+
+        var assets: [ReleaseAsset] = []
+        let sumsURL = downloadBaseURL.appendingPathComponent("SHA256SUMS.txt")
+        var sumsRequest = URLRequest(url: sumsURL)
+        sumsRequest.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        sumsRequest.timeoutInterval = 15
+
+        if let (sumsData, sumsResp) = try? await loadData(sumsRequest),
+           let sumsHTTP = sumsResp as? HTTPURLResponse,
+           (200...299).contains(sumsHTTP.statusCode),
+           let sumsText = String(data: sumsData, encoding: .utf8) {
+            let parsedSums = SHA256SumsParser.parse(sumsText)
+            for name in parsedSums.keys.sorted() {
+                assets.append(ReleaseAsset(
+                    name: name,
+                    browserDownloadURL: downloadBaseURL.appendingPathComponent(name),
+                    size: 0
+                ))
+            }
+            if !parsedSums.isEmpty {
+                assets.append(ReleaseAsset(name: "SHA256SUMS.txt", browserDownloadURL: sumsURL, size: 0))
+            }
+        }
+
+        if Self.selectMacOSAsset(from: assets) == nil {
+            let canonicalDmg = "Musico-\(version.description)-macOS.dmg"
+            assets.append(ReleaseAsset(
+                name: canonicalDmg,
+                browserDownloadURL: downloadBaseURL.appendingPathComponent(canonicalDmg),
+                size: 0
+            ))
+        }
+
+        let dmgAsset = Self.selectMacOSAsset(from: assets)
+        let sha256Asset = assets.first { $0.name.caseInsensitiveCompare("SHA256SUMS.txt") == .orderedSame }
+        let info = ReleaseInfo(
+            version: version,
+            tagName: tagName,
+            name: "Musico \(tagName)",
+            body: markdownNotes,
+            htmlURL: releaseURL,
+            publishedAt: nil,
+            dmgAsset: dmgAsset,
+            sha256Asset: sha256Asset
+        )
+        return FetchResult(release: info, etag: nil, rawJSON: nil, fromCache: false)
+    }
+
+    static func extractHeader(_ name: String, from response: HTTPURLResponse) -> String? {
+        for (k, v) in response.allHeaderFields {
+            if let key = k as? String, key.caseInsensitiveCompare(name) == .orderedSame {
+                let value = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
+                return value.isEmpty ? nil : value
+            }
+        }
+        return nil
+    }
+
+    static func extractTagName(fromFinalURL finalURL: URL?, html: String) -> String? {
+        if let urlString = finalURL?.absoluteString,
+           let tag = extractTagFromURLString(urlString) {
+            return tag
+        }
+        let patterns = [
+            #"(?is)<link\b[^>]*rel\s*=\s*["']canonical["'][^>]*href\s*=\s*["']([^"']+)["']"#,
+            #"(?is)<meta\b[^>]*property\s*=\s*["']og:url["'][^>]*content\s*=\s*["']([^"']+)["']"#,
+        ]
+        let ns = html as NSString
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)) else {
+                continue
+            }
+            let urlStr = ns.substring(with: match.range(at: 1))
+            if let tag = extractTagFromURLString(urlStr) {
+                return tag
+            }
+        }
+        return nil
+    }
+
+    private static func extractTagFromURLString(_ urlString: String) -> String? {
+        guard let markerRange = urlString.range(of: "/releases/tag/") else { return nil }
+        let suffix = String(urlString[markerRange.upperBound...])
+        let rawTag = suffix
+            .split(separator: "?", maxSplits: 1).first
+            .map(String.init)?
+            .split(separator: "#", maxSplits: 1).first
+            .map(String.init)?
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard let rawTag, !rawTag.isEmpty else { return nil }
+        return rawTag.removingPercentEncoding ?? rawTag
+    }
+
+    private static func releaseTagURL(baseWebLatestURL: URL, tagName: String) -> URL {
+        let base = baseWebLatestURL.deletingLastPathComponent()
+        return base.appendingPathComponent("tag").appendingPathComponent(tagName)
+    }
+
+    private static func releaseDownloadBaseURL(baseWebLatestURL: URL, tagName: String) -> URL {
+        let base = baseWebLatestURL.deletingLastPathComponent()
+        return base.appendingPathComponent("download").appendingPathComponent(tagName)
     }
 
     static func parseRelease(from data: Data) throws -> ReleaseInfo? {
@@ -418,6 +611,10 @@ final class UpdateManager {
     typealias UpdateInstaller = @MainActor @Sendable (URL) async throws -> Void
 
     static let skippedVersionKey = "skippedUpdateVersion"
+    static let lastCheckAtKey = "lastUpdateCheckAt"
+    static let cachedETagKey = "cachedUpdateETag"
+    static let cachedReleaseJSONKey = "cachedUpdateReleaseJSON"
+    static let autoCheckInterval: TimeInterval = 6 * 60 * 60
 
     private(set) var state: State = .idle
     private(set) var lastCheckedRelease: ReleaseInfo?
@@ -427,6 +624,8 @@ final class UpdateManager {
     private let checker: UpdateChecker
     private let defaults: UserDefaults
     private let cacheDirectory: URL
+    private let autoCheckInterval: TimeInterval
+    private let now: @Sendable () -> Date
     private let downloadFile: FileDownloader
     private let fetchData: DataFetcher
     private let openURL: URLOpener
@@ -437,6 +636,8 @@ final class UpdateManager {
         defaults: UserDefaults = .standard,
         currentVersion: AppVersion = .current,
         cacheDirectory: URL? = nil,
+        autoCheckInterval: TimeInterval = UpdateManager.autoCheckInterval,
+        now: @escaping @Sendable () -> Date = Date.init,
         downloadFile: FileDownloader? = nil,
         fetchData: DataFetcher? = nil,
         openURL: URLOpener? = nil,
@@ -448,6 +649,8 @@ final class UpdateManager {
         self.cacheDirectory = cacheDirectory ?? FileManager.default
             .urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Updates", isDirectory: true)
+        self.autoCheckInterval = autoCheckInterval
+        self.now = now
         self.downloadFile = downloadFile ?? Self.defaultDownloadFile
         self.fetchData = fetchData ?? Self.defaultFetchData
         self.openURL = openURL ?? { url in
@@ -509,28 +712,61 @@ final class UpdateManager {
             break
         }
 
+        let currentTime = now()
+        if !manual, autoCheckInterval > 0 {
+            let lastCheckTimestamp = defaults.double(forKey: Self.lastCheckAtKey)
+            if lastCheckTimestamp > 0,
+               currentTime.timeIntervalSince1970 - lastCheckTimestamp < autoCheckInterval {
+                if let cachedData = defaults.data(forKey: Self.cachedReleaseJSONKey),
+                   let cachedRelease = try? UpdateChecker.parseRelease(from: cachedData) {
+                    applyFetchedRelease(cachedRelease, manual: false)
+                } else {
+                    state = .idle
+                }
+                return
+            }
+        }
+
         state = .checking
         do {
-            guard let release = try await checker.fetchLatestRelease() else {
-                state = manual ? .upToDate : .idle
-                return
-            }
-            lastCheckedRelease = release
+            let cachedETag = defaults.string(forKey: Self.cachedETagKey)
+            let cachedJSON = defaults.data(forKey: Self.cachedReleaseJSONKey)
+            let result = try await checker.fetchLatestRelease(cachedETag: cachedETag, cachedJSON: cachedJSON)
 
-            guard release.version > currentVersion else {
-                state = manual ? .upToDate : .idle
-                return
+            defaults.set(currentTime.timeIntervalSince1970, forKey: Self.lastCheckAtKey)
+            if let etag = result.etag, !etag.isEmpty {
+                defaults.set(etag, forKey: Self.cachedETagKey)
+            } else if result.rawJSON != nil {
+                defaults.removeObject(forKey: Self.cachedETagKey)
             }
-
-            if !manual, isVersionSkipped(release.version) {
-                state = .idle
-                return
+            if let rawJSON = result.rawJSON {
+                defaults.set(rawJSON, forKey: Self.cachedReleaseJSONKey)
             }
 
-            state = .available(release)
+            applyFetchedRelease(result.release, manual: manual)
         } catch {
             state = manual ? .error(error.localizedDescription) : .idle
         }
+    }
+
+    private func applyFetchedRelease(_ release: ReleaseInfo?, manual: Bool) {
+        guard let release else {
+            state = manual ? .upToDate : .idle
+            return
+        }
+        lastCheckedRelease = release
+
+        guard release.version > currentVersion else {
+            state = manual ? .upToDate : .idle
+            return
+        }
+
+        if !manual, isVersionSkipped(release.version) {
+            state = .idle
+            return
+        }
+
+        state = .available(release)
     }
 
     func skipVersion(_ version: AppVersion) {

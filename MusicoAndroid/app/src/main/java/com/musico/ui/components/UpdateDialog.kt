@@ -22,6 +22,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -30,15 +31,30 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.musico.i18n.LocalStrings
+import com.musico.update.MarkdownInline
+import com.musico.update.ReleaseNotesBlock
+import com.musico.update.ReleaseNotesMarkdown
 import com.musico.update.UpdateManager
 import com.musico.update.UpdateUiState
 import kotlinx.coroutines.launch
@@ -142,7 +158,7 @@ fun UpdateDialog(
                             latestVersion = release.version.toString(),
                             sizeBytes = release.apkAsset.sizeBytes,
                         )
-                        ReleaseNotesBox(notes = release.body)
+                        ReleaseNotesBox(notes = release.body, onOpenUrl = ::openReleasePage)
                         TextButton(
                             onClick = { openReleasePage(release.htmlUrl) },
                         ) {
@@ -203,7 +219,7 @@ fun UpdateDialog(
                             text = strings.packageVerifiedReady,
                             style = MaterialTheme.typography.bodyMedium,
                         )
-                        ReleaseNotesBox(notes = release.body)
+                        ReleaseNotesBox(notes = release.body, onOpenUrl = ::openReleasePage)
                         TextButton(
                             onClick = { openReleasePage(release.htmlUrl) },
                         ) {
@@ -417,26 +433,178 @@ private fun VersionTransitionRow(
 }
 
 @Composable
-private fun ReleaseNotesBox(notes: String) {
+private fun ReleaseNotesBox(
+    notes: String,
+    onOpenUrl: (String) -> Unit,
+) {
     val strings = LocalStrings.current
+    val blocks = remember(notes) { ReleaseNotesMarkdown.parseBlocks(notes) }
+    val primaryColor = MaterialTheme.colorScheme.onSurface
+    val secondaryColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val accentColor = MaterialTheme.colorScheme.primary
+    val codeBackground = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f)
+
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        contentColor = secondaryColor,
         shape = MaterialTheme.shapes.small,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 180.dp)
+                .heightIn(max = 240.dp)
                 .verticalScroll(rememberScrollState())
                 .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
-                text = notes.ifBlank { strings.noReleaseNotes },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (blocks.isEmpty()) {
+                Text(
+                    text = strings.noReleaseNotes,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = secondaryColor,
+                )
+            } else {
+                blocks.forEachIndexed { index, block ->
+                    when (block) {
+                        is ReleaseNotesBlock.Heading -> {
+                            val headingStyle = when (block.level) {
+                                1, 2 -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                                3 -> MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                                else -> MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+                            }
+                            Text(
+                                text = buildInlineMarkdownAnnotatedString(
+                                    text = block.text,
+                                    accentColor = accentColor,
+                                    codeBackground = codeBackground,
+                                    onOpenUrl = onOpenUrl,
+                                ),
+                                style = headingStyle,
+                                color = primaryColor,
+                                modifier = if (index > 0) Modifier.padding(top = 4.dp) else Modifier,
+                            )
+                        }
+
+                        is ReleaseNotesBlock.Bullet -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = (block.indent * 12).dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Text(
+                                    text = "\u2022",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = accentColor,
+                                )
+                                Text(
+                                    text = buildInlineMarkdownAnnotatedString(
+                                        text = block.text,
+                                        accentColor = accentColor,
+                                        codeBackground = codeBackground,
+                                        onOpenUrl = onOpenUrl,
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = secondaryColor,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+
+                        is ReleaseNotesBlock.Numbered -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Text(
+                                    text = "${block.number}.",
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    color = accentColor,
+                                )
+                                Text(
+                                    text = buildInlineMarkdownAnnotatedString(
+                                        text = block.text,
+                                        accentColor = accentColor,
+                                        codeBackground = codeBackground,
+                                        onOpenUrl = onOpenUrl,
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = secondaryColor,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+
+                        is ReleaseNotesBlock.Paragraph -> {
+                            Text(
+                                text = buildInlineMarkdownAnnotatedString(
+                                    text = block.text,
+                                    accentColor = accentColor,
+                                    codeBackground = codeBackground,
+                                    onOpenUrl = onOpenUrl,
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = secondaryColor,
+                            )
+                        }
+
+                        ReleaseNotesBlock.Divider -> {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(vertical = 2.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun buildInlineMarkdownAnnotatedString(
+    text: String,
+    accentColor: Color,
+    codeBackground: Color,
+    onOpenUrl: (String) -> Unit,
+): AnnotatedString = buildAnnotatedString {
+    for (span in ReleaseNotesMarkdown.parseInline(text)) {
+        when (span) {
+            is MarkdownInline.Plain -> append(span.text)
+            is MarkdownInline.Bold -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
+                append(span.text)
+            }
+            is MarkdownInline.Italic -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                append(span.text)
+            }
+            is MarkdownInline.Code -> withStyle(
+                SpanStyle(
+                    fontFamily = FontFamily.Monospace,
+                    background = codeBackground,
+                ),
+            ) {
+                append(span.text)
+            }
+            is MarkdownInline.Link -> {
+                val link = LinkAnnotation.Url(
+                    url = span.url,
+                    styles = TextLinkStyles(
+                        style = SpanStyle(
+                            color = accentColor,
+                            textDecoration = TextDecoration.Underline,
+                        ),
+                    ),
+                    linkInteractionListener = { onOpenUrl(span.url) },
+                )
+                withLink(link) {
+                    append(span.label)
+                }
+            }
         }
     }
 }

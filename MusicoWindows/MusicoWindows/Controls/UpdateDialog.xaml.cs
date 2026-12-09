@@ -4,7 +4,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
+using System.Windows.Media;
 using MusicoWindows.Localization;
 using MusicoWindows.Stores;
 using MusicoWindows.Theme;
@@ -107,9 +109,7 @@ public partial class UpdateDialog : UserControl
                 ? FormatBytes(asset.Size)
                 : string.Empty;
 
-            ReleaseNotesText.Text = string.IsNullOrWhiteSpace(rel.ReleaseNotes)
-                ? L.Get("Update_NoReleaseNotes")
-                : rel.ReleaseNotes.Trim();
+            RenderReleaseNotes(rel.ReleaseNotes);
             ReleaseNotesSection.Visibility = Visibility.Visible;
 
             if (result.SelectedAsset is null)
@@ -202,6 +202,234 @@ public partial class UpdateDialog : UserControl
         if (_services is null || _currentResult?.Release is null || _isBusy) return;
         _services.Update.SkipVersion(_currentResult.Release.Version);
         Close();
+    }
+
+    private void RenderReleaseNotes(string? rawNotes)
+    {
+        ReleaseNotesPanel.Children.Clear();
+        var blocks = ReleaseNotesMarkdown.ParseBlocks(rawNotes);
+        var uiFont = TryFindResource("Win10Font") as FontFamily ?? new FontFamily("Segoe UI");
+        var codeFont = new FontFamily("Consolas");
+
+        if (blocks.Count == 0)
+        {
+            var empty = new TextBlock
+            {
+                Text = L.Get("Update_NoReleaseNotes"),
+                FontFamily = uiFont,
+                FontSize = 12,
+                LineHeight = 18,
+                TextWrapping = TextWrapping.Wrap
+            };
+            empty.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+            ReleaseNotesPanel.Children.Add(empty);
+            return;
+        }
+
+        for (int i = 0; i < blocks.Count; i++)
+        {
+            ReleaseNotesBlock block = blocks[i];
+            switch (block)
+            {
+                case ReleaseNotesBlock.Heading heading:
+                {
+                    var tb = new TextBlock
+                    {
+                        FontFamily = uiFont,
+                        FontSize = heading.Level switch
+                        {
+                            1 => 15,
+                            2 => 14,
+                            3 => 13,
+                            _ => 12.5
+                        },
+                        FontWeight = heading.Level <= 2 ? FontWeights.Bold : FontWeights.SemiBold,
+                        LineHeight = heading.Level <= 2 ? 20 : 18,
+                        TextWrapping = TextWrapping.Wrap,
+                        Margin = new Thickness(0, i == 0 ? 0 : (heading.Level <= 2 ? 10 : 7), 0, 4)
+                    };
+                    tb.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
+                    AppendInlineMarkdown(tb.Inlines, heading.Text, codeFont);
+                    ReleaseNotesPanel.Children.Add(tb);
+                    break;
+                }
+
+                case ReleaseNotesBlock.Bullet bullet:
+                {
+                    var row = new Grid
+                    {
+                        Margin = new Thickness(bullet.Indent * 14, 0, 0, 4)
+                    };
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                    var marker = new TextBlock
+                    {
+                        Text = "\u2022",
+                        FontFamily = uiFont,
+                        FontSize = 12,
+                        FontWeight = FontWeights.SemiBold,
+                        LineHeight = 18,
+                        Margin = new Thickness(0, 0, 7, 0)
+                    };
+                    marker.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
+                    Grid.SetColumn(marker, 0);
+
+                    var body = new TextBlock
+                    {
+                        FontFamily = uiFont,
+                        FontSize = 12,
+                        LineHeight = 18,
+                        TextWrapping = TextWrapping.Wrap
+                    };
+                    body.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+                    AppendInlineMarkdown(body.Inlines, bullet.Text, codeFont);
+                    Grid.SetColumn(body, 1);
+
+                    row.Children.Add(marker);
+                    row.Children.Add(body);
+                    ReleaseNotesPanel.Children.Add(row);
+                    break;
+                }
+
+                case ReleaseNotesBlock.Numbered numbered:
+                {
+                    var row = new Grid
+                    {
+                        Margin = new Thickness(0, 0, 0, 4)
+                    };
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                    var marker = new TextBlock
+                    {
+                        Text = $"{numbered.Number}.",
+                        FontFamily = uiFont,
+                        FontSize = 12,
+                        FontWeight = FontWeights.SemiBold,
+                        LineHeight = 18,
+                        Margin = new Thickness(0, 0, 6, 0)
+                    };
+                    marker.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
+                    Grid.SetColumn(marker, 0);
+
+                    var body = new TextBlock
+                    {
+                        FontFamily = uiFont,
+                        FontSize = 12,
+                        LineHeight = 18,
+                        TextWrapping = TextWrapping.Wrap
+                    };
+                    body.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+                    AppendInlineMarkdown(body.Inlines, numbered.Text, codeFont);
+                    Grid.SetColumn(body, 1);
+
+                    row.Children.Add(marker);
+                    row.Children.Add(body);
+                    ReleaseNotesPanel.Children.Add(row);
+                    break;
+                }
+
+                case ReleaseNotesBlock.Paragraph paragraph:
+                {
+                    var tb = new TextBlock
+                    {
+                        FontFamily = uiFont,
+                        FontSize = 12,
+                        LineHeight = 18,
+                        TextWrapping = TextWrapping.Wrap,
+                        Margin = new Thickness(0, 0, 0, 6)
+                    };
+                    tb.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+                    AppendInlineMarkdown(tb.Inlines, paragraph.Text, codeFont);
+                    ReleaseNotesPanel.Children.Add(tb);
+                    break;
+                }
+
+                case ReleaseNotesBlock.Divider:
+                {
+                    var line = new Border
+                    {
+                        Height = 1,
+                        Margin = new Thickness(0, 6, 0, 6)
+                    };
+                    line.SetResourceReference(Border.BackgroundProperty, "ControlBorderBrush");
+                    ReleaseNotesPanel.Children.Add(line);
+                    break;
+                }
+            }
+        }
+    }
+
+    private void AppendInlineMarkdown(InlineCollection inlines, string text, FontFamily codeFont)
+    {
+        foreach (MarkdownInline span in ReleaseNotesMarkdown.ParseInline(text))
+        {
+            switch (span)
+            {
+                case MarkdownInline.Plain plain:
+                    inlines.Add(new Run(plain.Text));
+                    break;
+
+                case MarkdownInline.Bold bold:
+                {
+                    var run = new Run(bold.Text) { FontWeight = FontWeights.SemiBold };
+                    run.SetResourceReference(TextElement.ForegroundProperty, "TextPrimaryBrush");
+                    inlines.Add(run);
+                    break;
+                }
+
+                case MarkdownInline.Italic italic:
+                    inlines.Add(new Run(italic.Text) { FontStyle = FontStyles.Italic });
+                    break;
+
+                case MarkdownInline.Code code:
+                {
+                    var run = new Run($" {code.Text} ")
+                    {
+                        FontFamily = codeFont,
+                        FontSize = 11.5
+                    };
+                    run.SetResourceReference(TextElement.ForegroundProperty, "TextPrimaryBrush");
+                    run.SetResourceReference(TextElement.BackgroundProperty, "ControlBorderBrush");
+                    inlines.Add(run);
+                    break;
+                }
+
+                case MarkdownInline.Link link:
+                {
+                    if (ReleaseNotesMarkdown.IsSafeHttpUrl(link.Url) && Uri.TryCreate(link.Url, UriKind.Absolute, out var uri))
+                    {
+                        var hyperlink = new Hyperlink(new Run(link.Label))
+                        {
+                            NavigateUri = uri
+                        };
+                        hyperlink.SetResourceReference(TextElement.ForegroundProperty, "AccentBrush");
+                        hyperlink.RequestNavigate += (_, args) =>
+                        {
+                            args.Handled = true;
+                            if (ReleaseNotesMarkdown.IsSafeHttpUrl(args.Uri?.AbsoluteUri))
+                            {
+                                try
+                                {
+                                    Process.Start(new ProcessStartInfo(args.Uri!.AbsoluteUri) { UseShellExecute = true });
+                                }
+                                catch (Exception ex)
+                                {
+                                    ShowError(L.Format("Update_OpenBrowserError", ex.Message));
+                                }
+                            }
+                        };
+                        inlines.Add(hyperlink);
+                    }
+                    else
+                    {
+                        inlines.Add(new Run(link.Label));
+                    }
+                    break;
+                }
+            }
+        }
     }
 
     private void OpenReleasePage_Click(object sender, RoutedEventArgs e)

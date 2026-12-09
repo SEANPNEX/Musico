@@ -1,10 +1,12 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using MusicoWindows.Core;
 using MusicoWindows.Localization;
 
@@ -17,7 +19,18 @@ namespace MusicoWindows.Update;
 public sealed class UpdateService : IDisposable
 {
     public const string LatestReleaseUrl = "https://api.github.com/repos/SEANPNEX/Musico/releases/latest";
+    public const string ManifestFallbackUrl = "https://github.com/SEANPNEX/Musico/releases/latest/download/release.json";
+    public const string WebLatestUrl = "https://github.com/SEANPNEX/Musico/releases/latest";
     public const string ReleasesPageUrl = "https://github.com/SEANPNEX/Musico/releases";
+    public static readonly TimeSpan DefaultAutoCheckInterval = TimeSpan.FromHours(6);
+
+    private static readonly Regex CanonicalUrlRegex = new(
+        @"<link\b[^>]*rel\s*=\s*[""']canonical[""'][^>]*href\s*=\s*[""']([^""']+)[""']",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+
+    private static readonly Regex OgUrlRegex = new(
+        @"<meta\b[^>]*property\s*=\s*[""']og:url[""'][^>]*content\s*=\s*[""']([^""']+)[""']",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
 
     private readonly HttpClient _http;
     private readonly string _prefsPath;
@@ -25,6 +38,8 @@ public sealed class UpdateService : IDisposable
     private readonly string _tempUpdatesDirectory;
     private readonly Func<ProcessStartInfo, bool> _processStarter;
     private readonly int _currentProcessId;
+    private readonly Func<DateTimeOffset> _clock;
+    private readonly TimeSpan _autoCheckInterval;
     private readonly object _stateLock = new();
     private bool _disposed;
 
@@ -36,7 +51,9 @@ public sealed class UpdateService : IDisposable
         string? tempUpdatesDirectory = null,
         HttpMessageHandler? handler = null,
         Func<ProcessStartInfo, bool>? processStarter = null,
-        int? currentProcessId = null)
+        int? currentProcessId = null,
+        Func<DateTimeOffset>? clock = null,
+        TimeSpan? autoCheckInterval = null)
     {
         string resolvedStateDir = stateDirectory ?? Persistence.AppDataDirectory;
         _prefsPath = Path.Combine(resolvedStateDir, "update_prefs.json");
@@ -48,6 +65,8 @@ public sealed class UpdateService : IDisposable
             : tempUpdatesDirectory;
         _processStarter = processStarter ?? (psi => Process.Start(psi) is not null);
         _currentProcessId = currentProcessId ?? Environment.ProcessId;
+        _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        _autoCheckInterval = autoCheckInterval ?? DefaultAutoCheckInterval;
 
         _http = handler is not null
             ? new HttpClient(handler, disposeHandler: false)
@@ -96,52 +115,86 @@ public sealed class UpdateService : IDisposable
         UpdateCheckResult result;
         try
         {
-            using var response = await _http.GetAsync(LatestReleaseUrl, ct).ConfigureAwait(false);
-            response.EnsureSuccessStatusCode();
-            string json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            UpdateRelease release = ParseGitHubRelease(json);
+            DateTimeOffset now = _clock();
+            UpdatePreferences prefs = LoadPreferences();
 
-            if (release.IsDraft || release.IsPrerelease)
+            if (!manual &&
+                _autoCheckInterval > TimeSpan.Zero &&
+                prefs.LastCheckedUtc is DateTimeOffset lastChecked &&
+                now - lastChecked >= TimeSpan.Zero &&
+                now - lastChecked < _autoCheckInterval)
             {
-                result = new UpdateCheckResult(
-                    UpdateCheckStatus.UpToDate,
-                    CurrentVersion,
-                    IsPortable: IsPortable);
-            }
-            else if (release.Version <= CurrentVersion)
-            {
-                result = new UpdateCheckResult(
-                    UpdateCheckStatus.UpToDate,
-                    CurrentVersion,
-                    release,
-                    IsPortable: IsPortable);
-            }
-            else
-            {
-                UpdateAsset? selected = SelectAsset(release.Assets, IsPortable);
-                UpdateAsset? checksum = SelectChecksumAsset(release.Assets);
-
-                if (!manual && IsVersionSkipped(release.Version))
+                if (!string.IsNullOrWhiteSpace(prefs.CachedReleaseJson))
                 {
-                    result = new UpdateCheckResult(
-                        UpdateCheckStatus.Skipped,
-                        CurrentVersion,
-                        release,
-                        selected,
-                        checksum,
-                        IsPortable);
+                    try
+                    {
+                        UpdateRelease cached = ParseGitHubRelease(prefs.CachedReleaseJson);
+                        result = EvaluateRelease(cached, manual: false);
+                        LatestCheckResult = result;
+                        UpdateStateChanged?.Invoke(this, result);
+                        return result;
+                    }
+                    catch
+                    {
+                        // Cached JSON corrupt; fall through to network fetch.
+                    }
                 }
                 else
                 {
-                    result = new UpdateCheckResult(
-                        UpdateCheckStatus.UpdateAvailable,
-                        CurrentVersion,
-                        release,
-                        selected,
-                        checksum,
-                        IsPortable);
+                    result = new UpdateCheckResult(UpdateCheckStatus.UpToDate, CurrentVersion, IsPortable: IsPortable);
+                    LatestCheckResult = result;
+                    UpdateStateChanged?.Invoke(this, result);
+                    return result;
                 }
             }
+
+            using var apiRequest = new HttpRequestMessage(HttpMethod.Get, LatestReleaseUrl);
+            if (!string.IsNullOrWhiteSpace(prefs.CachedETag) && !string.IsNullOrWhiteSpace(prefs.CachedReleaseJson))
+            {
+                apiRequest.Headers.TryAddWithoutValidation("If-None-Match", prefs.CachedETag);
+            }
+
+            using var response = await _http.SendAsync(apiRequest, ct).ConfigureAwait(false);
+            UpdateRelease release;
+
+            if (response.StatusCode == HttpStatusCode.NotModified && !string.IsNullOrWhiteSpace(prefs.CachedReleaseJson))
+            {
+                release = ParseGitHubRelease(prefs.CachedReleaseJson);
+                prefs.LastCheckedUtc = now;
+                string? refreshedETag = ExtractETag(response);
+                if (!string.IsNullOrWhiteSpace(refreshedETag))
+                {
+                    prefs.CachedETag = refreshedETag;
+                }
+                SavePreferences(prefs);
+            }
+            else if (response.IsSuccessStatusCode)
+            {
+                string json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                release = ParseGitHubRelease(json);
+                prefs.LastCheckedUtc = now;
+                prefs.CachedETag = ExtractETag(response);
+                prefs.CachedReleaseJson = json;
+                SavePreferences(prefs);
+            }
+            else if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)
+            {
+                UpdateRelease? fallback = await TryFetchManifestFallbackAsync(prefs, now, ct).ConfigureAwait(false)
+                                          ?? await TryFetchWebFallbackAsync(prefs, now, ct).ConfigureAwait(false);
+                if (fallback is null)
+                {
+                    response.EnsureSuccessStatusCode();
+                    throw new HttpRequestException($"Update server returned HTTP {(int)response.StatusCode}");
+                }
+                release = fallback;
+            }
+            else
+            {
+                response.EnsureSuccessStatusCode();
+                throw new HttpRequestException($"Update server returned HTTP {(int)response.StatusCode}");
+            }
+
+            result = EvaluateRelease(release, manual);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -161,10 +214,234 @@ public sealed class UpdateService : IDisposable
         return result;
     }
 
+    private UpdateCheckResult EvaluateRelease(UpdateRelease release, bool manual)
+    {
+        if (release.IsDraft || release.IsPrerelease)
+        {
+            return new UpdateCheckResult(
+                UpdateCheckStatus.UpToDate,
+                CurrentVersion,
+                IsPortable: IsPortable);
+        }
+
+        if (release.Version <= CurrentVersion)
+        {
+            return new UpdateCheckResult(
+                UpdateCheckStatus.UpToDate,
+                CurrentVersion,
+                release,
+                IsPortable: IsPortable);
+        }
+
+        UpdateAsset? selected = SelectAsset(release.Assets, IsPortable);
+        UpdateAsset? checksum = SelectChecksumAsset(release.Assets);
+
+        if (!manual && IsVersionSkipped(release.Version))
+        {
+            return new UpdateCheckResult(
+                UpdateCheckStatus.Skipped,
+                CurrentVersion,
+                release,
+                selected,
+                checksum,
+                IsPortable);
+        }
+
+        return new UpdateCheckResult(
+            UpdateCheckStatus.UpdateAvailable,
+            CurrentVersion,
+            release,
+            selected,
+            checksum,
+            IsPortable);
+    }
+
+    private async Task<UpdateRelease?> TryFetchManifestFallbackAsync(
+        UpdatePreferences prefs,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, ManifestFallbackUrl);
+            req.Headers.TryAddWithoutValidation("Accept", "application/json");
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return null;
+
+            string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            UpdateRelease parsed = ParseGitHubRelease(json);
+            prefs.LastCheckedUtc = now;
+            prefs.CachedETag = null;
+            prefs.CachedReleaseJson = json;
+            SavePreferences(prefs);
+            return parsed;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async Task<UpdateRelease?> TryFetchWebFallbackAsync(
+        UpdatePreferences prefs,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, WebLatestUrl);
+            req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml");
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return null;
+
+            string html = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            string? tagName = ExtractTagName(resp.RequestMessage?.RequestUri?.AbsoluteUri, html);
+            if (string.IsNullOrWhiteSpace(tagName) || !AppVersion.TryParse(tagName, out var version))
+            {
+                return null;
+            }
+
+            string baseReleasesUrl = WebLatestUrl[..WebLatestUrl.LastIndexOf('/')];
+            string releaseHtmlUrl = $"{baseReleasesUrl}/tag/{tagName}";
+            string downloadBaseUrl = $"{baseReleasesUrl}/download/{tagName}";
+            string markdownNotes = ReleaseNotesMarkdown.ExtractMarkdownFromGitHubReleaseHtml(html);
+
+            var assets = new List<UpdateAsset>();
+            string sumsUrl = $"{downloadBaseUrl}/SHA256SUMS.txt";
+            try
+            {
+                using var sumsResp = await _http.GetAsync(sumsUrl, ct).ConfigureAwait(false);
+                if (sumsResp.IsSuccessStatusCode)
+                {
+                    string sumsText = await sumsResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (string rawLine in sumsText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        string line = rawLine.Trim();
+                        if (line.Length == 0 || line.StartsWith('#')) continue;
+                        int sepIdx = line.IndexOfAny(new[] { ' ', '\t' });
+                        if (sepIdx != 64) continue;
+                        string filePart = line[(sepIdx + 1)..].Trim().TrimStart('*').TrimStart();
+                        if (filePart.StartsWith("./", StringComparison.Ordinal) || filePart.StartsWith(".\\", StringComparison.Ordinal))
+                        {
+                            filePart = filePart[2..];
+                        }
+                        string name = Path.GetFileName(filePart.Replace('\\', '/'));
+                        if (!string.IsNullOrWhiteSpace(name) && seen.Add(name))
+                        {
+                            assets.Add(new UpdateAsset(name, $"{downloadBaseUrl}/{name}", 0));
+                        }
+                    }
+                    if (assets.Count > 0)
+                    {
+                        assets.Add(new UpdateAsset("SHA256SUMS.txt", sumsUrl, 0));
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                // Fall back to canonical Windows asset names below.
+            }
+
+            if (SelectAsset(assets, isPortable: false) is null)
+            {
+                string setupName = $"MusicoWindows-{version}-win-x64-Setup.exe";
+                assets.Add(new UpdateAsset(setupName, $"{downloadBaseUrl}/{setupName}", 0));
+            }
+            if (SelectAsset(assets, isPortable: true) is null)
+            {
+                string portableName = $"MusicoWindows-{version}-win-x64-portable.zip";
+                assets.Add(new UpdateAsset(portableName, $"{downloadBaseUrl}/{portableName}", 0));
+            }
+
+            prefs.LastCheckedUtc = now;
+            SavePreferences(prefs);
+            return new UpdateRelease(
+                version,
+                tagName,
+                $"Musico {tagName}",
+                markdownNotes,
+                releaseHtmlUrl,
+                IsDraft: false,
+                IsPrerelease: false,
+                PublishedAt: null,
+                Assets: assets);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string? ExtractETag(HttpResponseMessage response)
+    {
+        if (response.Headers.ETag is { } etag)
+        {
+            return etag.ToString();
+        }
+        if (response.Headers.TryGetValues("ETag", out var values))
+        {
+            return values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))?.Trim();
+        }
+        return null;
+    }
+
+    internal static string? ExtractTagName(string? finalUrl, string html)
+    {
+        if (!string.IsNullOrWhiteSpace(finalUrl) && TryExtractTagFromUrl(finalUrl, out string? tagFromUrl))
+        {
+            return tagFromUrl;
+        }
+
+        foreach (Regex regex in new[] { CanonicalUrlRegex, OgUrlRegex })
+        {
+            Match m = regex.Match(html);
+            if (m.Success && TryExtractTagFromUrl(m.Groups[1].Value, out string? tagFromHtml))
+            {
+                return tagFromHtml;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool TryExtractTagFromUrl(string url, out string? tag)
+    {
+        tag = null;
+        const string marker = "/releases/tag/";
+        int idx = url.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0) return false;
+        string rest = url[(idx + marker.Length)..];
+        int qIdx = rest.IndexOfAny(['?', '#']);
+        if (qIdx >= 0) rest = rest[..qIdx];
+        rest = rest.Trim('/', ' ');
+        if (string.IsNullOrEmpty(rest)) return false;
+        tag = Uri.UnescapeDataString(rest);
+        return true;
+    }
+
+    private UpdatePreferences LoadPreferences() =>
+        Persistence.Load<UpdatePreferences>(_prefsPath) ?? new UpdatePreferences();
+
+    private void SavePreferences(UpdatePreferences prefs) =>
+        Persistence.Save(prefs, _prefsPath);
+
     public string? GetSkippedVersion()
     {
-        var prefs = Persistence.Load<UpdatePreferences>(_prefsPath);
-        return string.IsNullOrWhiteSpace(prefs?.SkippedVersion) ? null : prefs.SkippedVersion;
+        var prefs = LoadPreferences();
+        return string.IsNullOrWhiteSpace(prefs.SkippedVersion) ? null : prefs.SkippedVersion;
     }
 
     public bool IsVersionSkipped(AppVersion version)
@@ -182,7 +459,9 @@ public sealed class UpdateService : IDisposable
 
     public void SkipVersion(AppVersion version)
     {
-        Persistence.Save(new UpdatePreferences { SkippedVersion = version.ToString() }, _prefsPath);
+        UpdatePreferences prefs = LoadPreferences();
+        prefs.SkippedVersion = version.ToString();
+        SavePreferences(prefs);
 
         UpdateCheckResult? updated = null;
         lock (_stateLock)
@@ -203,7 +482,9 @@ public sealed class UpdateService : IDisposable
 
     public void ClearSkippedVersion()
     {
-        Persistence.Save(new UpdatePreferences { SkippedVersion = null }, _prefsPath);
+        UpdatePreferences prefs = LoadPreferences();
+        prefs.SkippedVersion = null;
+        SavePreferences(prefs);
     }
 
     public async Task DownloadAndApplyUpdateAsync(

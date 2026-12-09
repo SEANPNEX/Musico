@@ -56,9 +56,28 @@ private class InMemoryUpdatePrefsStore(
     initialSkipped: String? = null,
 ) : UpdatePrefsStore {
     var skipped: String? = initialSkipped
+    var lastCheckMs: Long = 0L
+    var etag: String? = null
+    var releaseJson: String? = null
+
     override fun getSkippedVersion(): String? = skipped
     override fun setSkippedVersion(version: String?) {
         skipped = version
+    }
+
+    override fun getLastCheckTimeMs(): Long = lastCheckMs
+    override fun setLastCheckTimeMs(timestampMs: Long) {
+        lastCheckMs = timestampMs
+    }
+
+    override fun getCachedETag(): String? = etag
+    override fun setCachedETag(etag: String?) {
+        this.etag = etag
+    }
+
+    override fun getCachedReleaseJson(): String? = releaseJson
+    override fun setCachedReleaseJson(json: String?) {
+        releaseJson = json
     }
 }
 
@@ -284,6 +303,185 @@ class UpdateManagerTest {
             UpdateHttpTextResponse(200, sampleReleaseJson(tagName = "v1.1.1"))
         }
         assertEquals(UpdateUiState.UpToDate, manager.checkForUpdates(silent = false))
+    }
+
+    @Test
+    fun fallsBackToStaticManifestOn403PreservingMarkdown() = runBlocking {
+        val http = FakeUpdateHttpClient()
+        val prefs = InMemoryUpdatePrefsStore()
+        val body = "## Musico v1.4.14\n\n- **Fallback**: Preserves `Markdown` notes"
+        http.textHandler = { url, _ ->
+            when (url) {
+                UpdateManager.LATEST_RELEASE_URL -> UpdateHttpTextResponse(403, """{"message":"rate limit"}""")
+                UpdateManager.MANIFEST_FALLBACK_URL -> UpdateHttpTextResponse(200, sampleReleaseJson(tagName = "v1.4.14", body = body))
+                else -> UpdateHttpTextResponse(404, "not found")
+            }
+        }
+
+        val manager = UpdateManager(
+            cacheDir = tempFolder.newFolder("cache-fallback-manifest"),
+            currentVersion = "1.4.13",
+            prefs = prefs,
+            httpClient = http,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+
+        val state = manager.checkForUpdates(silent = false)
+        assertTrue(state is UpdateUiState.Available)
+        val release = (state as UpdateUiState.Available).release
+        assertEquals(AppVersion(1, 4, 14), release.version)
+        assertEquals(body, release.body)
+        assertEquals(listOf(UpdateManager.LATEST_RELEASE_URL, UpdateManager.MANIFEST_FALLBACK_URL), http.recordedGets.map { it.first })
+    }
+
+    @Test
+    fun fallsBackToWebReleasePageAndChecksumsWhenManifestMissing() = runBlocking {
+        val http = FakeUpdateHttpClient()
+        val prefs = InMemoryUpdatePrefsStore()
+        val fakeHash = "a".repeat(64)
+        val html = """
+            <html>
+            <head><link rel="canonical" href="https://github.com/SEANPNEX/Musico/releases/tag/v1.4.14" /></head>
+            <body>
+              <div class="markdown-body my-3">
+                <h2>Musico v1.4.14</h2>
+                <ul><li><strong>Android</strong>: Fixed <code>403</code> fallback &amp; <a href="https://github.com/SEANPNEX/Musico/pull/5">PR #5</a></li></ul>
+              </div>
+            </body>
+            </html>
+        """.trimIndent()
+        val sums = "$fakeHash  MusicoAndroid-1.4.14-release.apk\n"
+
+        http.textHandler = { url, _ ->
+            when (url) {
+                UpdateManager.LATEST_RELEASE_URL -> UpdateHttpTextResponse(403, "")
+                UpdateManager.MANIFEST_FALLBACK_URL -> UpdateHttpTextResponse(404, "")
+                UpdateManager.WEB_LATEST_URL -> UpdateHttpTextResponse(
+                    statusCode = 200,
+                    body = html,
+                    finalUrl = "https://github.com/SEANPNEX/Musico/releases/tag/v1.4.14",
+                )
+                "https://github.com/SEANPNEX/Musico/releases/download/v1.4.14/SHA256SUMS.txt" ->
+                    UpdateHttpTextResponse(200, sums)
+                else -> UpdateHttpTextResponse(404, "")
+            }
+        }
+
+        val manager = UpdateManager(
+            cacheDir = tempFolder.newFolder("cache-fallback-web"),
+            currentVersion = "1.4.13",
+            prefs = prefs,
+            httpClient = http,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+
+        val state = manager.checkForUpdates(silent = false)
+        assertTrue(state is UpdateUiState.Available)
+        val release = (state as UpdateUiState.Available).release
+        assertEquals(AppVersion(1, 4, 14), release.version)
+        assertEquals("MusicoAndroid-1.4.14-release.apk", release.apkAsset.name)
+        assertEquals("SHA256SUMS.txt", release.sha256SumsAsset?.name)
+        assertTrue(release.body.contains("## Musico v1.4.14"))
+        assertTrue(release.body.contains("**Android**"))
+        assertTrue(release.body.contains("`403`"))
+        assertTrue(release.body.contains("[PR #5](https://github.com/SEANPNEX/Musico/pull/5)"))
+    }
+
+    @Test
+    fun sendsIfNoneMatchETagAndRespectsSilentAutoCheckCooldown() = runBlocking {
+        val http = FakeUpdateHttpClient()
+        val prefs = InMemoryUpdatePrefsStore()
+        var nowMs = 1_700_000_000_000L
+
+        http.textHandler = { _, headers ->
+            if (headers["If-None-Match"] == "\"etag-1414\"") {
+                UpdateHttpTextResponse(304, "", headers = mapOf("ETag" to "\"etag-1414\""))
+            } else {
+                UpdateHttpTextResponse(
+                    200,
+                    sampleReleaseJson(tagName = "v1.4.14", body = "### Notes\n- Cached"),
+                    headers = mapOf("ETag" to "\"etag-1414\""),
+                )
+            }
+        }
+
+        val manager1 = UpdateManager(
+            cacheDir = tempFolder.newFolder("cache-etag-1"),
+            currentVersion = "1.4.13",
+            prefs = prefs,
+            httpClient = http,
+            ioDispatcher = Dispatchers.Unconfined,
+            autoCheckIntervalMs = 6L * 60L * 60L * 1000L,
+            clockMs = { nowMs },
+        )
+        assertTrue(manager1.checkForUpdates(silent = true) is UpdateUiState.Available)
+        assertEquals(1, http.recordedGets.size)
+
+        // New process instance within 6h cooldown skips network and returns cached Available state.
+        nowMs += 60L * 60L * 1000L
+        val manager2 = UpdateManager(
+            cacheDir = tempFolder.newFolder("cache-etag-2"),
+            currentVersion = "1.4.13",
+            prefs = prefs,
+            httpClient = http,
+            ioDispatcher = Dispatchers.Unconfined,
+            autoCheckIntervalMs = 6L * 60L * 60L * 1000L,
+            clockMs = { nowMs },
+        )
+        assertTrue(manager2.checkForUpdates(silent = true) is UpdateUiState.Available)
+        assertEquals(1, http.recordedGets.size)
+
+        // Manual check bypasses cooldown, sends If-None-Match, and reuses cached JSON on 304.
+        val manualState = manager2.checkForUpdates(silent = false)
+        assertTrue(manualState is UpdateUiState.Available)
+        assertEquals(2, http.recordedGets.size)
+        assertEquals("\"etag-1414\"", http.recordedGets.last().second["If-None-Match"])
+    }
+
+    @Test
+    fun releaseNotesMarkdownParsesBlocksInlineAndSanitizesLinks() {
+        val md = """
+            ## Musico v1.4.14
+
+            Unified **Android** & *iOS* with `SHA256SUMS.txt`.
+
+            - First bullet with [PR #5](https://github.com/SEANPNEX/Musico/pull/5)
+              - Nested bullet
+            1. Ordered item
+            ---
+            Bad [xss](javascript:alert(1)) link
+        """.trimIndent()
+
+        val blocks = ReleaseNotesMarkdown.parseBlocks(md)
+        assertEquals(
+            listOf(
+                ReleaseNotesBlock.Heading(2, "Musico v1.4.14"),
+                ReleaseNotesBlock.Paragraph("Unified **Android** & *iOS* with `SHA256SUMS.txt`."),
+                ReleaseNotesBlock.Bullet(0, "First bullet with [PR #5](https://github.com/SEANPNEX/Musico/pull/5)"),
+                ReleaseNotesBlock.Bullet(1, "Nested bullet"),
+                ReleaseNotesBlock.Numbered("1", "Ordered item"),
+                ReleaseNotesBlock.Divider,
+                ReleaseNotesBlock.Paragraph("Bad [xss](javascript:alert(1)) link"),
+            ),
+            blocks,
+        )
+
+        val inline = ReleaseNotesMarkdown.parseInline("Use **bold**, *italic*, `code`, [safe](https://example.com), [bad](javascript:alert(1))")
+        assertEquals(
+            listOf(
+                MarkdownInline.Plain("Use "),
+                MarkdownInline.Bold("bold"),
+                MarkdownInline.Plain(", "),
+                MarkdownInline.Italic("italic"),
+                MarkdownInline.Plain(", "),
+                MarkdownInline.Code("code"),
+                MarkdownInline.Plain(", "),
+                MarkdownInline.Link("safe", "https://example.com"),
+                MarkdownInline.Plain(", "),
+                MarkdownInline.Plain("bad"),
+            ),
+            inline,
+        )
     }
 
     private fun sampleReleaseJson(

@@ -96,15 +96,10 @@
                             BorderBrush="{DynamicResource ControlBorderBrush}"
                             BorderThickness="1"
                             Padding="12,10">
-                        <ScrollViewer MaxHeight="200"
+                        <ScrollViewer MaxHeight="240"
                                       VerticalScrollBarVisibility="Auto"
                                       HorizontalScrollBarVisibility="Disabled">
-                            <TextBlock x:Name="ReleaseNotesText"
-                                       FontFamily="{StaticResource Win10Font}"
-                                       FontSize="12"
-                                       LineHeight="18"
-                                       Foreground="{DynamicResource TextSecondaryBrush}"
-                                       TextWrapping="Wrap" />
+                            <StackPanel x:Name="ReleaseNotesPanel" />
                         </ScrollViewer>
                     </Border>
                 </StackPanel>

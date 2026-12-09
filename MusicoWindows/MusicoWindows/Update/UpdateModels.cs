@@ -231,4 +231,7 @@ public sealed record UpdateProgress(
 public sealed class UpdatePreferences
 {
     public string? SkippedVersion { get; set; }
+    public DateTimeOffset? LastCheckedUtc { get; set; }
+    public string? CachedETag { get; set; }
+    public string? CachedReleaseJson { get; set; }
 }

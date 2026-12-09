@@ -1,5 +1,7 @@
 import CryptoKit
 import Foundation
+import SwiftUI
+import UIKit
 import XCTest
 @testable import Musico
 
@@ -424,4 +426,326 @@ final class UpdateServiceTests: XCTestCase {
         }
         XCTAssertEqual(errMsg, "Helper failed")
     }
+
+    // MARK: - 403/429 Fallbacks, ETag Caching, Cooldown & Markdown Rendering
+
+    func testUpdateCheckerFallsBackToStaticManifestOn403PreservingMarkdown() async throws {
+        let manifestJSON = """
+        {
+          "tag_name": "v1.4.14",
+          "name": "Musico v1.4.14",
+          "body": "## Musico v1.4.14\\n\\n- **Fallback**: Preserves `Markdown` notes & [PR #5](https://github.com/SEANPNEX/Musico/pull/5)",
+          "draft": false,
+          "prerelease": false,
+          "html_url": "https://github.com/SEANPNEX/Musico/releases/tag/v1.4.14",
+          "published_at": "2026-12-09T02:00:00Z",
+          "assets": [
+            {
+              "name": "Musico-1.4.14-macOS.dmg",
+              "browser_download_url": "https://github.com/SEANPNEX/Musico/releases/download/v1.4.14/Musico-1.4.14-macOS.dmg",
+              "size": 12345678
+            },
+            {
+              "name": "SHA256SUMS.txt",
+              "browser_download_url": "https://github.com/SEANPNEX/Musico/releases/download/v1.4.14/SHA256SUMS.txt",
+              "size": 256
+            }
+          ]
+        }
+        """
+
+        final class Box: @unchecked Sendable { var urls: [String] = [] }
+        let requested = Box()
+        let checker = UpdateChecker { request in
+            let url = request.url!.absoluteString
+            requested.urls.append(url)
+            if url == UpdateChecker.defaultEndpoint.absoluteString {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: ["X-RateLimit-Remaining": "0"])!
+                return (Data(), resp)
+            }
+            if url == UpdateChecker.defaultManifestEndpoint.absoluteString {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(manifestJSON.utf8), resp)
+            }
+            XCTFail("Unexpected request URL: \(url)")
+            return (Data(), HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!)
+        }
+
+        let fetched = try await checker.fetchLatestRelease()
+        let info = try XCTUnwrap(fetched)
+        XCTAssertEqual(requested.urls, [
+            UpdateChecker.defaultEndpoint.absoluteString,
+            UpdateChecker.defaultManifestEndpoint.absoluteString,
+        ])
+        XCTAssertEqual(info.version, AppVersion(major: 1, minor: 4, patch: 14))
+        XCTAssertEqual(info.dmgAsset?.name, "Musico-1.4.14-macOS.dmg")
+        XCTAssertEqual(info.dmgAsset?.size, 12_345_678)
+        XCTAssertEqual(info.sha256Asset?.name, "SHA256SUMS.txt")
+        XCTAssertTrue(info.body.contains("**Fallback**"))
+        XCTAssertTrue(info.body.contains("[PR #5](https://github.com/SEANPNEX/Musico/pull/5)"))
+    }
+
+    func testUpdateCheckerFallsBackToWebPageAndChecksumsWhenManifestMissing() async throws {
+        let htmlPage = """
+        <html>
+        <head><link rel="canonical" href="https://github.com/SEANPNEX/Musico/releases/tag/v1.4.13" /></head>
+        <body>
+          <div class="markdown-body my-3">
+            <h2>Musico v1.4.13</h2>
+            <p>Unified release with <strong>Markdown</strong> &amp; <code>SHA256SUMS.txt</code>.</p>
+            <ul>
+              <li><strong>Player</strong>: Fixed contrast and <a href="https://github.com/SEANPNEX/Musico/pull/5">PR #5</a></li>
+            </ul>
+          </div>
+        </body>
+        </html>
+        """
+        let fakeHash = String(repeating: "a", count: 64)
+        let sumsText = """
+        \(fakeHash)  Musico-1.4.13-macOS.dmg
+        \(fakeHash)  Musico-1.4.13-iOS-unsigned.ipa
+        """
+
+        let checker = UpdateChecker { request in
+            let url = request.url!.absoluteString
+            if url == UpdateChecker.defaultEndpoint.absoluteString {
+                return (Data(), HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!)
+            }
+            if url == UpdateChecker.defaultManifestEndpoint.absoluteString {
+                return (Data(), HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!)
+            }
+            if url == UpdateChecker.defaultWebLatestEndpoint.absoluteString {
+                let redirectedURL = URL(string: "https://github.com/SEANPNEX/Musico/releases/tag/v1.4.13")!
+                return (Data(htmlPage.utf8), HTTPURLResponse(url: redirectedURL, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            if url == "https://github.com/SEANPNEX/Musico/releases/download/v1.4.13/SHA256SUMS.txt" {
+                return (Data(sumsText.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            XCTFail("Unexpected URL: \(url)")
+            return (Data(), HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!)
+        }
+
+        let fetched = try await checker.fetchLatestRelease()
+        let info = try XCTUnwrap(fetched)
+        XCTAssertEqual(info.version, AppVersion(major: 1, minor: 4, patch: 13))
+        XCTAssertEqual(info.tagName, "v1.4.13")
+        XCTAssertEqual(info.dmgAsset?.name, "Musico-1.4.13-macOS.dmg")
+        XCTAssertEqual(info.dmgAsset?.browserDownloadURL.absoluteString, "https://github.com/SEANPNEX/Musico/releases/download/v1.4.13/Musico-1.4.13-macOS.dmg")
+        XCTAssertEqual(info.sha256Asset?.name, "SHA256SUMS.txt")
+        XCTAssertTrue(info.body.contains("## Musico v1.4.13"))
+        XCTAssertTrue(info.body.contains("**Player**"))
+        XCTAssertTrue(info.body.contains("`SHA256SUMS.txt`"))
+        XCTAssertTrue(info.body.contains("[PR #5](https://github.com/SEANPNEX/Musico/pull/5)"))
+    }
+
+    @MainActor
+    func testUpdateManagerETagNotModifiedAndAutoCheckCooldown() async throws {
+        let suiteName = "UpdateServiceTests.ETagCooldown.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let releaseJSON = """
+        {
+          "tag_name": "v1.4.14",
+          "name": "Musico v1.4.14",
+          "body": "### Highlights\\n- Cached ETag test",
+          "draft": false,
+          "prerelease": false,
+          "html_url": "https://github.com/SEANPNEX/Musico/releases/tag/v1.4.14",
+          "assets": [
+            {
+              "name": "Musico-1.4.14-macOS.dmg",
+              "browser_download_url": "https://example.com/Musico-1.4.14-macOS.dmg",
+              "size": 100
+            }
+          ]
+        }
+        """
+
+        final class StateBox: @unchecked Sendable {
+            var clock = Date(timeIntervalSince1970: 1_700_000_000)
+            var callCount = 0
+            var seenIfNoneMatch: [String?] = []
+        }
+        let box = StateBox()
+
+        let checker = UpdateChecker { request in
+            box.callCount += 1
+            let ifNoneMatch = request.value(forHTTPHeaderField: "If-None-Match")
+            box.seenIfNoneMatch.append(ifNoneMatch)
+            if ifNoneMatch == "\"etag-v1414\"" {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 304, httpVersion: nil, headerFields: ["ETag": "\"etag-v1414\""])!
+                return (Data(), resp)
+            }
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["ETag": "\"etag-v1414\""])!
+            return (Data(releaseJSON.utf8), resp)
+        }
+
+        let manager = UpdateManager(
+            checker: checker,
+            defaults: defaults,
+            currentVersion: AppVersion(major: 1, minor: 4, patch: 13),
+            cacheDirectory: makeTempDir(),
+            autoCheckInterval: 6 * 60 * 60,
+            now: { box.clock }
+        )
+
+        // 1. Initial auto-check fetches and stores ETag + JSON.
+        await manager.checkForUpdates(manual: false)
+        XCTAssertEqual(box.callCount, 1)
+        XCTAssertEqual(box.seenIfNoneMatch, [nil])
+        guard case .available(let first) = manager.state else {
+            return XCTFail("Expected .available, got \(manager.state)")
+        }
+        XCTAssertEqual(first.version, AppVersion(major: 1, minor: 4, patch: 14))
+
+        // 2. Second auto-check 1 hour later is served from cache without hitting network.
+        box.clock = box.clock.addingTimeInterval(60 * 60)
+        await manager.checkForUpdates(manual: false)
+        XCTAssertEqual(box.callCount, 1)
+
+        // 3. Manual check bypasses cooldown and sends If-None-Match, reusing cache on 304.
+        await manager.checkForUpdates(manual: true)
+        XCTAssertEqual(box.callCount, 2)
+        XCTAssertEqual(box.seenIfNoneMatch.last ?? nil, "\"etag-v1414\"")
+        guard case .available(let from304) = manager.state else {
+            return XCTFail("Expected .available after 304, got \(manager.state)")
+        }
+        XCTAssertEqual(from304.body, "### Highlights\n- Cached ETag test")
+
+        // 4. Auto-check after 7 hours hits network again with ETag.
+        box.clock = box.clock.addingTimeInterval(7 * 60 * 60)
+        await manager.checkForUpdates(manual: false)
+        XCTAssertEqual(box.callCount, 3)
+    }
+
+    func testReleaseNotesMarkdownParsingAndLinkSanitization() {
+        let md = """
+        ## Musico v1.4.14
+
+        Unified release across **macOS**, *iOS*, and `Windows`.
+
+        ### Highlights
+        - **Updater**: Added `release.json` fallback & [PR #5](https://github.com/SEANPNEX/Musico/pull/5)
+          - Nested bullet item
+        1. First ordered item
+        ---
+        Unsafe [click](javascript:alert(1)) link
+        """
+
+        let blocks = ReleaseNotesMarkdown.parseBlocks(md)
+        XCTAssertEqual(blocks, [
+            .heading(level: 2, text: "Musico v1.4.14"),
+            .paragraph(text: "Unified release across **macOS**, *iOS*, and `Windows`."),
+            .heading(level: 3, text: "Highlights"),
+            .bullet(indent: 0, text: "**Updater**: Added `release.json` fallback & [PR #5](https://github.com/SEANPNEX/Musico/pull/5)"),
+            .bullet(indent: 1, text: "Nested bullet item"),
+            .numbered(number: "1", text: "First ordered item"),
+            .divider,
+            .paragraph(text: "Unsafe [click](javascript:alert(1)) link"),
+        ])
+
+        let safeAttr = ReleaseNotesMarkdown.attributedInline(
+            "See [PR #5](https://github.com/SEANPNEX/Musico/pull/5) and `SHA256SUMS.txt`",
+            codeBackground: .gray.opacity(0.2),
+            linkColor: .red
+        )
+        let links = safeAttr.runs.compactMap(\.link)
+        XCTAssertEqual(links.map(\.absoluteString), ["https://github.com/SEANPNEX/Musico/pull/5"])
+
+        let unsafeAttr = ReleaseNotesMarkdown.attributedInline(
+            "Unsafe [click](javascript:alert(1)) link",
+            codeBackground: .gray.opacity(0.2),
+            linkColor: .red
+        )
+        XCTAssertTrue(unsafeAttr.runs.compactMap(\.link).isEmpty, "Non-http/https links must be stripped")
+    }
+
+    #if targetEnvironment(macCatalyst)
+    @MainActor
+    func testUpdateSheetRendersMarkdownReleaseNotesAcrossThemes() async throws {
+        let md = """
+        ## Musico v1.4.14
+
+        Unified release across **Windows 10/11**, **Android**, **macOS**, and **iOS**.
+
+        ### What's New (since v1.4.13)
+
+        #### macOS, iOS & iPadOS
+        - **403-Proof Update Checker**: Added `If-None-Match` ETag caching, 6-hour auto-check cooldown, and automatic fallback to `release.json` + web release pages.
+        - **Rendered Markdown Notes**: Headings, bullets, **bold**, *italic*, `inline code`, and [release links](https://github.com/SEANPNEX/Musico/releases/tag/v1.4.14) now render cleanly.
+
+        ---
+
+        Checksums are included in `SHA256SUMS.txt`.
+        """
+        let releaseJSON = """
+        {
+          "tag_name": "v1.4.14",
+          "name": "Musico v1.4.14",
+          "body": \(String(data: try JSONEncoder().encode(md), encoding: .utf8)!),
+          "draft": false,
+          "prerelease": false,
+          "html_url": "https://github.com/SEANPNEX/Musico/releases/tag/v1.4.14",
+          "assets": [
+            {
+              "name": "Musico-1.4.14-macOS.dmg",
+              "browser_download_url": "https://github.com/SEANPNEX/Musico/releases/download/v1.4.14/Musico-1.4.14-macOS.dmg",
+              "size": 12000000
+            }
+          ]
+        }
+        """
+
+        let themes: [(bg: BackgroundColorPreset, fg: ForegroundColorPreset)] = [
+            (.paper, .coral),
+            (.obsidian, .coral),
+        ]
+
+        for entry in themes {
+            let suiteName = "UpdateSheetUI.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let checker = UpdateChecker { request in
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(releaseJSON.utf8), resp)
+            }
+            let manager = UpdateManager(
+                checker: checker,
+                defaults: defaults,
+                currentVersion: AppVersion(major: 1, minor: 4, patch: 13),
+                cacheDirectory: makeTempDir()
+            )
+            await manager.checkForUpdates(manual: true)
+            XCTAssertTrue(manager.hasAvailableUpdate)
+
+            let themeManager = ThemeManager(directory: makeTempDir())
+            themeManager.setBackgroundPreset(entry.bg)
+            themeManager.setForegroundPreset(entry.fg)
+
+            let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(origin: .zero, size: CGSize(width: 640, height: 520))
+            window.rootViewController = UIHostingController(
+                rootView: UpdateSheet()
+                    .frame(width: 640, height: 520)
+                    .environment(\.updateManager, manager)
+                    .environment(\.languageManager, LanguageManager.shared)
+                    .environment(\.locale, LanguageManager.shared.effectiveLocale)
+                    .applyTheme(themeManager)
+            )
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+                window.windowScene = nil
+            }
+
+            try await Task.sleep(for: .milliseconds(250))
+            window.layoutIfNeeded()
+            XCTAssertNotNil(window.rootViewController?.view)
+        }
+    }
+    #endif
 }

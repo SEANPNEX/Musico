@@ -351,16 +351,16 @@ regenerate_release_checksums() {
   local tag="$1"
   local sums_dir="$2"
   mkdir -p "$sums_dir"
-  gh release view "$tag" --json assets > "$sums_dir/assets.json"
-  python3 - "$sums_dir/assets.json" "$sums_dir/SHA256SUMS.txt" <<'PY'
+  gh release view "$tag" --json tagName,name,body,isDraft,isPrerelease,url,publishedAt,assets > "$sums_dir/release-meta.json"
+  python3 - "$sums_dir/release-meta.json" "$sums_dir/SHA256SUMS.txt" <<'PY'
 import json, sys
-assets_path, out_path = sys.argv[1], sys.argv[2]
-with open(assets_path, "r", encoding="utf-8") as f:
+meta_path, out_path = sys.argv[1], sys.argv[2]
+with open(meta_path, "r", encoding="utf-8") as f:
     assets = json.load(f).get("assets", [])
 lines = []
 for asset in sorted(assets, key=lambda a: a.get("name", "")):
     name = asset.get("name", "")
-    if not name or name == "SHA256SUMS.txt":
+    if not name or name in ("SHA256SUMS.txt", "release.json"):
         continue
     digest = (asset.get("digest") or "").strip()
     if digest.startswith("sha256:"):
@@ -370,6 +370,58 @@ with open(out_path, "w", encoding="utf-8") as out:
 PY
   if [[ -s "$sums_dir/SHA256SUMS.txt" ]]; then
     gh release upload "$tag" "$sums_dir/SHA256SUMS.txt" --clobber
+  fi
+  python3 - "$sums_dir/release-meta.json" "$sums_dir/SHA256SUMS.txt" "$sums_dir/release.json" <<'PY'
+import json, os, sys
+meta_path, sums_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(meta_path, "r", encoding="utf-8") as f:
+    meta = json.load(f)
+tag_name = meta.get("tagName") or ""
+html_url = meta.get("url") or ""
+download_base = html_url.replace("/releases/tag/", "/releases/download/") if "/releases/tag/" in html_url else ""
+assets = []
+seen = set()
+for asset in sorted(meta.get("assets", []), key=lambda a: a.get("name", "")):
+    name = (asset.get("name") or "").strip()
+    url = (asset.get("url") or "").strip()
+    if not name or not url or name == "release.json":
+        continue
+    seen.add(name)
+    assets.append({
+        "name": name,
+        "browser_download_url": url,
+        "size": int(asset.get("size") or 0),
+    })
+if os.path.isfile(sums_path) and os.path.getsize(sums_path) > 0:
+    sums_size = os.path.getsize(sums_path)
+    if "SHA256SUMS.txt" in seen:
+        for item in assets:
+            if item["name"] == "SHA256SUMS.txt":
+                item["size"] = sums_size
+                break
+    elif download_base:
+        assets.append({
+            "name": "SHA256SUMS.txt",
+            "browser_download_url": f"{download_base}/SHA256SUMS.txt",
+            "size": sums_size,
+        })
+assets.sort(key=lambda a: a["name"])
+manifest = {
+    "tag_name": tag_name,
+    "name": meta.get("name") or tag_name,
+    "body": meta.get("body") or "",
+    "draft": bool(meta.get("isDraft", False)),
+    "prerelease": bool(meta.get("isPrerelease", False)),
+    "html_url": html_url,
+    "published_at": meta.get("publishedAt") or "",
+    "assets": assets,
+}
+with open(out_path, "w", encoding="utf-8") as out:
+    json.dump(manifest, out, ensure_ascii=False, indent=2)
+    out.write("\n")
+PY
+  if [[ -s "$sums_dir/release.json" ]]; then
+    gh release upload "$tag" "$sums_dir/release.json" --clobber
   fi
 }
 
