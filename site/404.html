@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en" data-page-order="3">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <style>
+    @view-transition { navigation: auto; }
+    html { background-color: #F5F4F1; color: #111216; }
+    html[data-theme="dark"] { background-color: #0B0C0F; color: #F5F4F1; }
+    html.is-booting, html.is-booting *, html.is-booting *::before, html.is-booting *::after { transition: none !important; }
+  </style>
+  <script>
+    (function () {
+      try {
+        var root = document.documentElement;
+        root.classList.add('is-booting');
+        var saved = localStorage.getItem('musico-theme');
+        var theme = saved || (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        root.dataset.theme = theme;
+        root.style.colorScheme = theme;
+        var p = new URLSearchParams(location.search).get('lang');
+        if (p === 'jp') p = 'ja';
+        var lang = p || localStorage.getItem('musico-lang') || 'en';
+        if (lang === 'zh' || lang === 'ja' || lang === 'fr') {
+          root.lang = lang === 'zh' ? 'zh-Hans' : lang;
+          var cached = sessionStorage.getItem('musico-i18n:20261209c:' + lang);
+          if (!cached) {
+            var base = location.pathname.indexOf('/musico') === 0 ? '/musico/' : '/';
+            var pre = document.createElement('link');
+            pre.rel = 'preload';
+            pre.as = 'script';
+            pre.href = base + 'assets/i18n/' + lang + '.js?v=20261209c';
+            document.head.appendChild(pre);
+          }
+        } else {
+          root.lang = 'en';
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <title>404 — Page Not Found · Musico</title>
+  <meta name="i18n-title" content="page.title.404">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@400;500&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,500;0,8..60,600;1,8..60,400&display=swap" rel="stylesheet">
+  <link id="err-favicon" rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32.png">
+  <link id="err-styles" rel="stylesheet" href="/assets/styles.css?v=20261209c">
+  <script>
+    (function () {
+      if (location.pathname.indexOf('/musico') === 0) {
+        var fav = document.getElementById('err-favicon');
+        if (fav) fav.href = '/musico/assets/favicon-32.png';
+        var st = document.getElementById('err-styles');
+        if (st) st.href = '/musico/assets/styles.css?v=20261209c';
+      }
+    })();
+  </script>
+</head>
+<body class="page-404">
+  <div class="ambient-field" aria-hidden="true">
+    <div class="ambient-orb ambient-orb--1"></div>
+    <div class="ambient-orb ambient-orb--2"></div>
+    <div class="ambient-orb ambient-orb--3"></div>
+    <div class="ambient-orb ambient-orb--4"></div>
+    <div class="ambient-grain"></div>
+  </div>
+  <a class="skip-link" href="#main" data-i18n="common.skip">Skip to content</a>
+
+  <header class="site-header site-header--solid">
+    <div class="container nav-inner">
+      <a id="err-brand" class="brand" href="/" data-internal-link>
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 18V5l10-2v13"/>
+            <circle cx="6" cy="18" r="3"/>
+            <circle cx="16" cy="16" r="3"/>
+          </svg>
+        </span>
+        <span>Musico</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary" data-i18n-aria="nav.primaryAria">
+        <a id="err-nav-home" href="/" data-internal-link data-i18n="nav.home">Home</a>
+        <a id="err-nav-guide" href="/guide/" data-internal-link data-i18n="nav.guide">User Guide</a>
+        <a id="err-nav-dev" href="/developers/" data-internal-link data-i18n="nav.devs">Developers</a>
+      </nav>
+
+      <div class="nav-actions">
+        <div class="lang-menu-wrap">
+          <button id="lang-btn" class="ctrl-pill lang-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Language" data-i18n-aria="nav.lang">
+            <span id="lang-label">EN</span>
+            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m6 9 6 6 6-6"/>
+            </svg>
+          </button>
+          <div id="lang-menu" class="lang-menu" role="listbox" aria-label="Language" data-i18n-aria="nav.lang" hidden>
+            <button type="button" class="lang-opt" role="option" data-lang-val="en" aria-selected="true">EN</button>
+            <button type="button" class="lang-opt" role="option" data-lang-val="zh" aria-selected="false">简体中文</button>
+            <button type="button" class="lang-opt" role="option" data-lang-val="ja" aria-selected="false">日本語</button>
+            <button type="button" class="lang-opt" role="option" data-lang-val="fr" aria-selected="false">Français</button>
+          </div>
+        </div>
+
+        <button id="theme-toggle" class="ctrl-pill" type="button" aria-pressed="false" aria-label="Switch appearance" data-i18n-aria="nav.themeAria">
+          <span class="theme-icon theme-icon--moon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+            </svg>
+          </span>
+          <span class="theme-icon theme-icon--sun" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+            </svg>
+          </span>
+          <span class="hide-xs" data-i18n="nav.theme">Theme</span>
+        </button>
+
+        <button id="mobile-menu-btn" class="ctrl-pill mobile-menu-btn" type="button" aria-expanded="false" aria-controls="mobile-drawer">
+          <span data-i18n="nav.menu">Menu</span>
+        </button>
+      </div>
+    </div>
+    <div class="scroll-progress-track" aria-hidden="true">
+      <div class="scroll-progress-bar"></div>
+    </div>
+  </header>
+
+  <div id="mobile-drawer" class="mobile-drawer" role="dialog" aria-label="Mobile navigation" data-i18n-aria="nav.mobileAria">
+    <a id="err-mob-home" href="/" data-internal-link><span data-i18n="nav.home">Home</span><span aria-hidden="true">→</span></a>
+    <a id="err-mob-guide" href="/guide/" data-internal-link><span data-i18n="nav.guide">User Guide</span><span aria-hidden="true">→</span></a>
+    <a id="err-mob-dev" href="/developers/" data-internal-link><span data-i18n="nav.devs">Developers</span><span aria-hidden="true">→</span></a>
+  </div>
+
+  <main id="main" class="notfound-stage">
+    <section class="notfound-panel">
+      <span class="notfound-code">404</span>
+      <h1 data-i18n="err404.title">Page not found</h1>
+      <p data-i18n="err404.desc">This link does not match any page in the Musico site. Head back home or open one of the guides below.</p>
+      <div class="notfound-actions">
+        <a id="err-home" class="btn-primary" href="/" data-internal-link data-i18n="err404.home">Back to Home</a>
+        <a id="err-guide" class="btn-secondary" href="/guide/" data-internal-link data-i18n="nav.guide">User Guide</a>
+        <a id="err-dev" class="btn-secondary" href="/developers/" data-internal-link data-i18n="nav.devs">Developers</a>
+      </div>
+    </section>
+  </main>
+
+  <div id="musico-toast" class="musico-toast" role="status" aria-live="polite"></div>
+  <script>
+    (function () {
+      var base = location.pathname.indexOf('/musico') === 0 ? '/musico/' : '/';
+      var links = {
+        'err-brand': base,
+        'err-nav-home': base,
+        'err-nav-guide': base + 'guide/',
+        'err-nav-dev': base + 'developers/',
+        'err-mob-home': base,
+        'err-mob-guide': base + 'guide/',
+        'err-mob-dev': base + 'developers/',
+        'err-home': base,
+        'err-guide': base + 'guide/',
+        'err-dev': base + 'developers/'
+      };
+      Object.keys(links).forEach(function (id) {
+        var el = document.getElementById(id);
+        if (el) el.href = links[id];
+      });
+
+      function loadScript(src, next) {
+        var s = document.createElement('script');
+        s.src = src;
+        if (next) {
+          s.onload = next;
+          s.onerror = next;
+        }
+        document.body.appendChild(s);
+      }
+
+      loadScript(base + 'assets/i18n/en.js?v=20261209c', function () {
+        loadScript(base + 'assets/studio-engines.js?v=20261209c', function () {
+          loadScript(base + 'assets/app.js?v=20261209c');
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

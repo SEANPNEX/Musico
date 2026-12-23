@@ -1,0 +1,661 @@
+<!doctype html>
+<html lang="en" data-page-order="0">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <style>
+    @view-transition { navigation: auto; }
+    html { background-color: #F5F4F1; color: #111216; }
+    html[data-theme="dark"] { background-color: #0B0C0F; color: #F5F4F1; }
+    html.is-booting, html.is-booting *, html.is-booting *::before, html.is-booting *::after { transition: none !important; }
+  </style>
+  <script>
+    (function () {
+      try {
+        var root = document.documentElement;
+        root.classList.add('is-booting');
+        var saved = localStorage.getItem('musico-theme');
+        var theme = saved || (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        root.dataset.theme = theme;
+        root.style.colorScheme = theme;
+        var p = new URLSearchParams(location.search).get('lang');
+        if (p === 'jp') p = 'ja';
+        var lang = p || localStorage.getItem('musico-lang') || 'en';
+        if (lang === 'zh' || lang === 'ja' || lang === 'fr') {
+          root.lang = lang === 'zh' ? 'zh-Hans' : lang;
+          var cached = sessionStorage.getItem('musico-i18n:20261209c:' + lang);
+          if (!cached) {
+            var base = location.pathname.indexOf('/musico') === 0 ? '/musico/' : '/';
+            var pre = document.createElement('link');
+            pre.rel = 'preload';
+            pre.as = 'script';
+            pre.href = base + 'assets/i18n/' + lang + '.js?v=20261209c';
+            document.head.appendChild(pre);
+          }
+        } else {
+          root.lang = 'en';
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <script src="./assets/latest-release.js?v=20261209c"></script>
+  <script type="speculationrules">
+    {
+      "prerender": [
+        { "source": "list", "urls": ["./guide/", "./developers/"], "eagerness": "moderate" }
+      ],
+      "prefetch": [
+        { "source": "list", "urls": ["./guide/", "./developers/"] }
+      ]
+    }
+  </script>
+  <title>Musico — Offline Music Player for Your Own Folders</title>
+  <meta name="i18n-title" content="page.title.home">
+  <meta name="description" content="An offline music player for Mac, iPhone, iPad, Android, and Windows. Keep your own folders intact, hold separate queues for every mood, and read lyrics alongside your music.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Musico — Offline Music Player for Your Own Folders">
+  <meta property="og:description" content="Keep your own folders intact, hold separate queues for every mood, and listen offline across Mac, iPhone, iPad, Android, and Windows.">
+  <meta property="og:url" content="https://musico.seanpnex.win/">
+  <meta property="og:image" content="https://musico.seanpnex.win/assets/og-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://musico.seanpnex.win/assets/og-preview.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@400;500&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,500;0,8..60,600;1,8..60,400&display=swap" rel="stylesheet">
+  <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png">
+  <link rel="stylesheet" href="./assets/styles.css?v=20261209c">
+</head>
+<body class="page-home">
+  <div class="ambient-field" aria-hidden="true">
+    <div class="ambient-orb ambient-orb--1"></div>
+    <div class="ambient-orb ambient-orb--2"></div>
+    <div class="ambient-orb ambient-orb--3"></div>
+    <div class="ambient-orb ambient-orb--4"></div>
+    <div class="ambient-grain"></div>
+  </div>
+  <a class="skip-link" href="#main" data-i18n="common.skip">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="./" data-internal-link>
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 18V5l10-2v13"/>
+            <circle cx="6" cy="18" r="3"/>
+            <circle cx="16" cy="16" r="3"/>
+          </svg>
+        </span>
+        <span>Musico</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary" data-i18n-aria="nav.primaryAria">
+        <a href="./" aria-current="page" data-internal-link data-i18n="nav.home">Home</a>
+        <a href="./guide/" data-internal-link data-i18n="nav.guide">User Guide</a>
+        <a href="./developers/" data-internal-link data-i18n="nav.devs">Developers</a>
+      </nav>
+
+      <div class="nav-actions">
+        <div class="lang-menu-wrap">
+          <button id="lang-btn" class="ctrl-pill lang-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Language" data-i18n-aria="nav.lang">
+            <span id="lang-label">EN</span>
+            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m6 9 6 6 6-6"/>
+            </svg>
+          </button>
+          <div id="lang-menu" class="lang-menu" role="listbox" aria-label="Language" data-i18n-aria="nav.lang" hidden>
+            <button type="button" class="lang-opt" role="option" data-lang-val="en" aria-selected="true">EN</button>
+            <button type="button" class="lang-opt" role="option" data-lang-val="zh" aria-selected="false">简体中文</button>
+            <button type="button" class="lang-opt" role="option" data-lang-val="ja" aria-selected="false">日本語</button>
+            <button type="button" class="lang-opt" role="option" data-lang-val="fr" aria-selected="false">Français</button>
+          </div>
+        </div>
+
+        <button id="theme-toggle" class="ctrl-pill" type="button" aria-pressed="false" aria-label="Switch appearance" data-i18n-aria="nav.themeAria">
+          <span class="theme-icon theme-icon--moon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+            </svg>
+          </span>
+          <span class="theme-icon theme-icon--sun" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+            </svg>
+          </span>
+          <span class="hide-xs" data-i18n="nav.theme">Theme</span>
+        </button>
+
+        <a class="ctrl-pill hide-xs" href="https://github.com/SEANPNEX/Musico" target="_blank" rel="noopener noreferrer">
+          <span>GitHub ↗</span>
+        </a>
+
+        <button id="mobile-menu-btn" class="ctrl-pill mobile-menu-btn" type="button" aria-expanded="false" aria-controls="mobile-drawer">
+          <span data-i18n="nav.menu">Menu</span>
+        </button>
+      </div>
+    </div>
+    <div class="scroll-progress-track" aria-hidden="true">
+      <div class="scroll-progress-bar"></div>
+    </div>
+  </header>
+
+  <div id="mobile-drawer" class="mobile-drawer" role="dialog" aria-label="Mobile navigation" data-i18n-aria="nav.mobileAria">
+    <a href="./" data-internal-link><span data-i18n="nav.home">Home</span><span aria-hidden="true">→</span></a>
+    <a href="./guide/" data-internal-link><span data-i18n="nav.guide">User Guide</span><span aria-hidden="true">→</span></a>
+    <a href="./developers/" data-internal-link><span data-i18n="nav.devs">Developers</span><span aria-hidden="true">→</span></a>
+    <a href="#downloads"><span data-i18n="home.hero.cta">Download Musico</span><span aria-hidden="true">↓</span></a>
+    <a href="https://github.com/SEANPNEX/Musico" target="_blank" rel="noopener noreferrer"><span>GitHub</span><span aria-hidden="true">↗</span></a>
+  </div>
+
+  <main id="main">
+    <!-- Section 1: Centered Cinema Hero -->
+    <section class="hero-stage">
+      <div class="hero-cinema-stack">
+        <div class="hero-copy">
+          <h1 data-i18n="home.hero.title">Your music folders, played the way you organized them.</h1>
+          <p class="hero-sub" data-i18n="home.hero.sub">An offline music player for Mac, iPhone, iPad, Android, and Windows. Keep every folder intact, hold separate queues for each mood, and read lyrics alongside your tracks.</p>
+          <div class="hero-actions">
+            <a class="btn-primary" href="#downloads" data-i18n="home.hero.cta">Download Musico</a>
+            <a class="btn-quiet" href="./guide/" data-internal-link data-i18n="home.hero.guide">Read the User Guide</a>
+          </div>
+          <div class="hero-meta">
+            <span class="release-pill tabular" data-release-tag>v1.4.9</span><script>(function(){var r=window.__MUSICO_LATEST_RELEASE__;if(r&&r.tag_name){document.currentScript.previousElementSibling.textContent=r.tag_name;}})();</script>
+            <span data-i18n="home.hero.platforms">Mac · iPhone · iPad · Android · Windows</span>
+          </div>
+        </div>
+
+        <div class="hero-cinema">
+          <video
+            id="hero-showcase-video"
+            class="hero-video"
+            autoplay
+            muted
+            loop
+            playsinline
+            preload="metadata"
+            poster="./assets/media/musico-showcase.webp?v=20261209c"
+            aria-label="Musico product showcase film"
+            data-i18n-aria="home.hero.filmAria">
+            <source src="./assets/media/musico-showcase.av1.mp4?v=20261209c" type='video/mp4; codecs="av01.0.12M.10"'>
+            <source src="./assets/media/musico-showcase.h264.mp4?v=20261209c" type="video/mp4">
+          </video>
+          <button
+            id="hero-play-toggle"
+            class="hero-play-toggle"
+            type="button"
+            aria-pressed="false"
+            aria-label="Pause showcase film"
+            data-i18n-aria="home.hero.pauseAria">
+            <svg id="hero-icon-pause" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="currentColor">
+              <rect x="6" y="5" width="4" height="14" rx="1"/>
+              <rect x="14" y="5" width="4" height="14" rx="1"/>
+            </svg>
+            <svg id="hero-icon-play" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="currentColor" hidden>
+              <path d="M8 5.14v13.72a1 1 0 0 0 1.52.85l10.65-6.86a1 1 0 0 0 0-1.7L9.52 4.29A1 1 0 0 0 8 5.14Z"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 2: Three Feature Pillars (Living Particle Cards) -->
+    <section class="pillars-section">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="home.pillars.title">Built for people who keep their own library</h2>
+          <p class="section-sub" data-i18n="home.pillars.sub">Three quiet details that make everyday listening calmer and easier to trust.</p>
+        </div>
+
+        <div class="particle-grid">
+          <article class="pcard pcard--obsidian" data-emblem="folders" tabindex="0" role="button" aria-pressed="false">
+            <canvas class="pcard-canvas" aria-hidden="true"></canvas>
+            <div class="pcard-copy">
+              <span class="pcard-kicker" data-i18n="home.p1.kicker">01 · Folders</span>
+              <h3 data-i18n="home.p1.title">Keep your own folders</h3>
+              <p data-i18n="home.p1.desc">Add any folder from your drive without flattening or duplicating your files. Move a drive later and point Musico to it without losing your play history.</p>
+            </div>
+          </article>
+
+          <article class="pcard pcard--vermilion" data-emblem="queues" tabindex="0" role="button" aria-pressed="false">
+            <canvas class="pcard-canvas" aria-hidden="true"></canvas>
+            <div class="pcard-copy">
+              <span class="pcard-kicker" data-i18n="home.p2.kicker">02 · Queues</span>
+              <h3 data-i18n="home.p2.title">Never lose your place</h3>
+              <p data-i18n="home.p2.desc">Hold separate queues for work, commuting, and late nights. Each queue remembers its own song, timestamp, shuffle, and repeat setting.</p>
+            </div>
+          </article>
+
+          <article class="pcard pcard--porcelain" data-emblem="devices" tabindex="0" role="button" aria-pressed="false">
+            <canvas class="pcard-canvas" aria-hidden="true"></canvas>
+            <div class="pcard-copy">
+              <span class="pcard-kicker" data-i18n="home.p3.kicker">03 · Devices</span>
+              <h3 data-i18n="home.p3.title">At home on every device</h3>
+              <p data-i18n="home.p3.desc">Built specifically for Mac, iPhone, iPad, Android, and Windows so controls, gestures, and shortcuts feel natural from the first song.</p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: Tactile Sound Craft Strip (Pattern 09) -->
+    <section id="tactile-strip" class="tactile-section">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="home.tactile.title">Sound and touch, tuned with care</h2>
+          <p class="section-sub" data-i18n="home.tactile.sub">Drag across the curve, scrub the glass track, or turn the sleep timer dial. Every control stays quiet until you touch it.</p>
+        </div>
+
+        <div class="tactile-matrix">
+          <!-- Bay 1 (Obsidian): Optical Curve Sound-Shaper -->
+          <article class="tactile-bay tactile-bay--dark">
+            <div class="tactile-head">
+              <span class="tactile-label" data-i18n="home.tactile.b1.label">Sound shape</span>
+              <span class="tactile-readout">
+                <span class="tactile-dot" aria-hidden="true"></span>
+                <span id="inst-curve-readout">Vocal</span>
+              </span>
+            </div>
+            <div class="tactile-stage">
+              <canvas
+                id="inst-curve-canvas"
+                class="tactile-canvas"
+                role="slider"
+                tabindex="0"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-valuenow="58"
+                aria-label="Sound tone curve slider"
+                data-i18n-aria="home.tactile.b1.aria"
+              ></canvas>
+            </div>
+            <div class="tactile-foot">
+              <h3 data-i18n="home.tactile.b1.title">Shape the tone</h3>
+              <p data-i18n="home.tactile.b1.desc">Slide smoothly between warm, balanced, vocal, and bright listening moods without wrestling with dense sliders.</p>
+            </div>
+          </article>
+
+          <!-- Bay 2 (Ceramic / Smoked Slate): Liquid Glass Seek Scrubber -->
+          <article class="tactile-bay tactile-bay--ceramic">
+            <div class="tactile-head">
+              <span class="tactile-label" data-i18n="home.tactile.b2.label">Track scrub</span>
+              <span id="inst-slider-readout" class="tactile-readout">2:24 / 3:45</span>
+            </div>
+            <div class="tactile-stage">
+              <canvas
+                id="inst-slider-canvas"
+                class="tactile-canvas"
+                role="slider"
+                tabindex="0"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-valuenow="64"
+                aria-label="Track position glass scrubber"
+                data-i18n-aria="home.tactile.b2.aria"
+              ></canvas>
+            </div>
+            <div class="tactile-foot">
+              <h3 data-i18n="home.tactile.b2.title">Land on the exact bar</h3>
+              <p data-i18n="home.tactile.b2.desc">A smooth glass scrubber responds immediately to your thumb or cursor, making long tracks easy to navigate.</p>
+            </div>
+          </article>
+
+          <!-- Bay 3 (Obsidian): Radial Glass Sleep Timer Dial -->
+          <article class="tactile-bay tactile-bay--dark">
+            <div class="tactile-head">
+              <span class="tactile-label" data-i18n="home.tactile.b3.label">Sleep timer</span>
+              <span id="inst-dial-readout" class="tactile-readout">30 min</span>
+            </div>
+            <div class="tactile-stage">
+              <canvas
+                id="inst-dial-canvas"
+                class="tactile-canvas"
+                role="slider"
+                tabindex="0"
+                aria-valuemin="0"
+                aria-valuemax="60"
+                aria-valuenow="30"
+                aria-valuetext="30 min"
+                aria-label="Sleep timer dial. Drag around the dial, scroll, or use arrow keys to adjust."
+                data-i18n-aria="home.tactile.b3.aria"
+              ></canvas>
+            </div>
+            <div class="tactile-foot">
+              <h3 data-i18n="home.tactile.b3.title">Set a quiet fade-out</h3>
+              <p data-i18n="home.tactile.b3.desc">Turn the glass dial to pause after a chosen span of minutes, or right when the current song finishes.</p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: Spatial Micro-Surfaces Screenshot Showcase (Deep Obsidian Stage) -->
+    <section class="showcase-section">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="home.showcase.title">A closer look across desktop and mobile</h2>
+          <p class="section-sub" data-i18n="home.showcase.sub">Browse all eight screens at their real proportions, or click any screen to inspect it full size.</p>
+        </div>
+
+        <div class="spatial-bays">
+          <!-- Bay A: Desktop & Tablet Fanned Deck -->
+          <div id="desktop-deck" class="spatial-bay spatial-bay--deck">
+            <div class="bay-head">
+              <div class="bay-label">
+                <span class="bay-num">01</span>
+                <span data-i18n="home.deck.label">Desktop &amp; Tablet</span>
+              </div>
+              <div class="bay-actions">
+                <span class="lightbox-counter tabular" data-deck-counter>01 / 04</span>
+                <button type="button" class="icon-nav-btn" data-deck-prev aria-label="Previous desktop screen" data-i18n-aria="home.deck.prevAria">
+                  <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="m15 18-6-6 6-6"/>
+                  </svg>
+                </button>
+                <button type="button" class="icon-nav-btn" data-deck-next aria-label="Next desktop screen" data-i18n-aria="home.deck.nextAria">
+                  <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="m9 18 6-6-6-6"/>
+                  </svg>
+                </button>
+                <button type="button" class="hairline-btn" data-deck-zoom data-i18n="home.showcase.zoom">Inspect</button>
+              </div>
+            </div>
+
+            <div class="deck-stage" tabindex="0" role="region" aria-label="Desktop and tablet screenshots" data-i18n-aria="home.deck.stageAria">
+              <button type="button" class="deck-card" data-deck-card="0" data-title-key="screen.macNow.title" data-desc-key="screen.macNow.desc" data-title="Now Playing on Mac" data-desc="Full-window playback on Mac with an artwork-tinted backdrop and timed lyrics.">
+                <img src="./assets/screens/macos-now-playing.webp" alt="Musico Now Playing screen on Mac">
+              </button>
+              <button type="button" class="deck-card" data-deck-card="1" data-title-key="screen.macWork.title" data-desc-key="screen.macWork.desc" data-title="Library & Queue on Mac" data-desc="Sidebar folders, playlist view, and a live queue panel side by side on Mac.">
+                <img src="./assets/screens/macos-workspace.webp" alt="Musico library and queue workspace on Mac">
+              </button>
+              <button type="button" class="deck-card" data-deck-card="2" data-title-key="screen.ipadLyrics.title" data-desc-key="screen.ipadLyrics.desc" data-title="Split Lyrics on iPad" data-desc="Widescreen iPad view pairing cover artwork on the left with scrolling timed lyrics on the right.">
+                <img src="./assets/screens/ipados-lyrics.webp" alt="Musico split lyrics screen on iPad">
+              </button>
+              <button type="button" class="deck-card" data-deck-card="3" data-title-key="screen.winPlayer.title" data-desc-key="screen.winPlayer.desc" data-title="Now Playing on Windows" data-desc="Clean Windows desktop player with soft backdrop blur and live scrolling lyrics.">
+                <img src="./assets/screens/windows-fluent.webp" alt="Musico Now Playing screen on Windows">
+              </button>
+            </div>
+
+            <div class="bay-footer">
+              <div class="bay-tabs" role="tablist" aria-label="Choose desktop or tablet screen" data-i18n-aria="home.deck.tabsAria">
+                <button type="button" class="bay-tab" role="tab" aria-selected="true" tabindex="0" data-deck-tab="0" data-i18n="screen.tab.macNow">Mac Player</button>
+                <button type="button" class="bay-tab" role="tab" aria-selected="false" tabindex="-1" data-deck-tab="1" data-i18n="screen.tab.macWork">Mac Library</button>
+                <button type="button" class="bay-tab" role="tab" aria-selected="false" tabindex="-1" data-deck-tab="2" data-i18n="screen.tab.ipadLyrics">iPad Lyrics</button>
+                <button type="button" class="bay-tab" role="tab" aria-selected="false" tabindex="-1" data-deck-tab="3" data-i18n="screen.tab.winPlayer">Windows</button>
+              </div>
+              <div class="bay-caption" aria-live="polite">
+                <h3 class="bay-caption-title" data-deck-title>Now Playing on Mac</h3>
+                <p class="bay-caption-desc" data-deck-desc>Full-window playback on Mac with an artwork-tinted backdrop and timed lyrics.</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Bay B: Phone Viewport-Portal Carousel -->
+          <div id="mobile-portal" class="spatial-bay spatial-bay--portal">
+            <div class="bay-head">
+              <div class="bay-label">
+                <span class="bay-num">02</span>
+                <span data-i18n="home.portal.label">Phone</span>
+              </div>
+              <div class="bay-actions">
+                <span class="lightbox-counter tabular" data-portal-counter>01 / 04</span>
+                <button type="button" class="icon-nav-btn" data-portal-prev aria-label="Previous phone screen" data-i18n-aria="home.portal.prevAria">
+                  <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="m15 18-6-6 6-6"/>
+                  </svg>
+                </button>
+                <button type="button" class="icon-nav-btn" data-portal-next aria-label="Next phone screen" data-i18n-aria="home.portal.nextAria">
+                  <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="m9 18 6-6-6-6"/>
+                  </svg>
+                </button>
+                <button type="button" class="hairline-btn" data-portal-zoom data-i18n="home.showcase.zoom">Inspect</button>
+              </div>
+            </div>
+
+            <div class="portal-stage" tabindex="0" role="region" aria-label="Phone screenshots" data-i18n-aria="home.portal.stageAria">
+              <div class="phone-frame">
+                <div class="phone-screen">
+                  <div class="portal-track" data-portal-track>
+                    <div class="portal-slide" data-portal-slide="0" data-title-key="screen.iosNow.title" data-desc-key="screen.iosNow.desc" data-title="Now Playing on iPhone" data-desc="Full-screen iPhone player with quick access to lyrics, queues, and playback controls.">
+                      <img src="./assets/screens/ios-now-playing.webp" alt="Musico Now Playing screen on iPhone">
+                    </div>
+                    <div class="portal-slide" data-portal-slide="1" data-title-key="screen.iosQueues.title" data-desc-key="screen.iosQueues.desc" data-title="Queues on iPhone" data-desc="Switch between independent listening queues above a compact floating mini-player.">
+                      <img src="./assets/screens/ios-queues.webp" alt="Musico queues screen on iPhone">
+                    </div>
+                    <div class="portal-slide" data-portal-slide="2" data-title-key="screen.andNow.title" data-desc-key="screen.andNow.desc" data-title="Now Playing on Android" data-desc="Album artwork colors tint the Android player, paired with clear playback controls.">
+                      <img src="./assets/screens/android-now-playing.webp" alt="Musico Now Playing screen on Android">
+                    </div>
+                    <div class="portal-slide" data-portal-slide="3" data-title-key="screen.andStats.title" data-desc-key="screen.andStats.desc" data-title="Listening Stats on Android" data-desc="Track your play counts, listening time, and favorite artists right on your phone.">
+                      <img src="./assets/screens/android-stats.webp" alt="Musico listening stats screen on Android">
+                    </div>
+                  </div>
+                  <div class="phone-sheen" aria-hidden="true"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="bay-footer">
+              <div class="bay-tabs" role="tablist" aria-label="Choose phone screen" data-i18n-aria="home.portal.tabsAria">
+                <button type="button" class="bay-tab" role="tab" aria-selected="true" tabindex="0" data-portal-tab="0" data-i18n="screen.tab.iosNow">iPhone Player</button>
+                <button type="button" class="bay-tab" role="tab" aria-selected="false" tabindex="-1" data-portal-tab="1" data-i18n="screen.tab.iosQueues">iPhone Queues</button>
+                <button type="button" class="bay-tab" role="tab" aria-selected="false" tabindex="-1" data-portal-tab="2" data-i18n="screen.tab.andNow">Android Player</button>
+                <button type="button" class="bay-tab" role="tab" aria-selected="false" tabindex="-1" data-portal-tab="3" data-i18n="screen.tab.andStats">Android Stats</button>
+              </div>
+              <div class="bay-caption" aria-live="polite">
+                <h3 class="bay-caption-title" data-portal-title>Now Playing on iPhone</h3>
+                <p class="bay-caption-desc" data-portal-desc>Full-screen iPhone player with quick access to lyrics, queues, and playback controls.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 5: 4-Column Quiet-Details Hairline Index -->
+    <section class="details-section">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="home.details.title">Quiet touches for daily listening</h2>
+          <p class="section-sub" data-i18n="home.details.sub">Everything else stays out of the way until the moment you reach for it.</p>
+        </div>
+
+        <div class="details-grid">
+          <a class="detail-item" href="./guide/#listening" data-internal-link>
+            <div class="detail-head">
+              <svg class="detail-glyph" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 6h16M4 12h10M4 18h13"/>
+                <circle cx="18.5" cy="14.5" r="2.5"/>
+                <path d="M21 14.5V8"/>
+              </svg>
+              <h3 data-i18n="home.details.d1.title">Lyrics in step with the song</h3>
+            </div>
+            <p data-i18n="home.details.d1.desc">Follow timed lines alongside cover art, or tap any line to jump straight back to a favorite verse.</p>
+            <span class="detail-link" data-i18n="home.details.d1.link">Lyrics &amp; sound →</span>
+          </a>
+
+          <a class="detail-item" href="./guide/#listening" data-internal-link>
+            <div class="detail-head">
+              <svg class="detail-glyph" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+              </svg>
+              <h3 data-i18n="home.details.d2.title">Drift off with a sleep timer</h3>
+            </div>
+            <p data-i18n="home.details.d2.desc">Set playback to pause after a chosen span of minutes or right when the current track finishes.</p>
+            <span class="detail-link" data-i18n="home.details.d2.link">Sleep timer →</span>
+          </a>
+
+          <a class="detail-item" href="./guide/#cloud" data-internal-link>
+            <div class="detail-head">
+              <svg class="detail-glyph" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M17.5 19H9a5 5 0 1 1 .9-9.92A6 6 0 0 1 21 12.5 4.5 4.5 0 0 1 17.5 19Z"/>
+              </svg>
+              <h3 data-i18n="home.details.d3.title">Cloud folders beside local files</h3>
+            </div>
+            <p data-i18n="home.details.d3.desc">Keep online playlists in the same folder list, or save favorite tracks locally so they play without a signal.</p>
+            <span class="detail-link" data-i18n="home.details.d3.link">Cloud folders →</span>
+          </a>
+
+          <a class="detail-item" href="./guide/#folders" data-internal-link>
+            <div class="detail-head">
+              <svg class="detail-glyph" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+              </svg>
+              <h3 data-i18n="home.details.d4.title">Private and offline by default</h3>
+            </div>
+            <p data-i18n="home.details.d4.desc">No account wall, no tracking, and no surprise uploads. Your music stays on the devices you choose.</p>
+            <span class="detail-link" data-i18n="home.details.d4.link">Folders &amp; library →</span>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 6: Downloads & Plain First-Open Notes -->
+    <section id="downloads" class="downloads-section">
+      <div class="container">
+        <div class="section-head">
+          <h2>
+            <span data-i18n="home.dl.title">Get the latest build</span>
+            <span class="release-pill tabular" data-release-tag>v1.4.9</span>
+          </h2>
+          <script>(function(){var r=window.__MUSICO_LATEST_RELEASE__;var el=r&&r.tag_name&&document.currentScript.previousElementSibling.querySelector('[data-release-tag]');if(el)el.textContent=r.tag_name;})();</script>
+          <p class="section-sub" data-i18n="home.dl.sub">Free and open source. Direct downloads from GitHub Releases, with built-in updates on Mac, Android, and Windows.</p>
+        </div>
+
+        <div class="dl-grid">
+          <article class="dl-card" data-dl-os="mac ios">
+            <div class="dl-card-head">
+              <h3 data-i18n="dl.apple.title">Apple</h3>
+              <span class="dl-os-meta" data-i18n="dl.apple.meta">Mac · iPhone · iPad</span>
+            </div>
+            <p data-i18n="dl.apple.desc">Drag into Applications on Mac, or install the iPhone and iPad package using your own Apple account.</p>
+            <div class="dl-links">
+              <a class="dl-btn" href="https://github.com/SEANPNEX/Musico/releases/latest" data-dl-asset="-macOS.dmg" data-liner-os="mac">
+                <span data-i18n="dl.btn.mac">Mac (.dmg)</span>
+                <span class="dl-size" data-dl-size></span>
+              </a>
+              <a class="dl-btn dl-btn--secondary" href="https://github.com/SEANPNEX/Musico/releases/latest" data-dl-asset="-iOS-unsigned.ipa" data-liner-os="ios">
+                <span data-i18n="dl.btn.ios">iPhone &amp; iPad (.ipa)</span>
+                <span class="dl-size" data-dl-size></span>
+              </a>
+            </div>
+          </article>
+
+          <article class="dl-card" data-dl-os="and">
+            <div class="dl-card-head">
+              <h3 data-i18n="dl.android.title">Android</h3>
+              <span class="dl-os-meta" data-i18n="dl.android.meta">Android 8.0+</span>
+            </div>
+            <p data-i18n="dl.android.desc">Standard release package for Android phones and tablets, ready for direct updates inside the app.</p>
+            <div class="dl-links">
+              <a class="dl-btn" href="https://github.com/SEANPNEX/Musico/releases/latest" data-dl-asset="-release.apk" data-liner-os="and">
+                <span data-i18n="dl.btn.and">Android (.apk)</span>
+                <span class="dl-size" data-dl-size></span>
+              </a>
+              <a class="dl-btn dl-btn--secondary" href="https://github.com/SEANPNEX/Musico/releases/latest" target="_blank" rel="noopener noreferrer">
+                <span data-i18n="dl.btn.allReleases">All GitHub Releases</span>
+                <span class="dl-size" aria-hidden="true">↗</span>
+              </a>
+            </div>
+          </article>
+
+          <article class="dl-card" data-dl-os="win">
+            <div class="dl-card-head">
+              <h3 data-i18n="dl.win.title">Windows</h3>
+              <span class="dl-os-meta" data-i18n="dl.win.meta">Windows 10 / 11</span>
+            </div>
+            <p data-i18n="dl.win.desc">Pick the standard installer or a portable folder archive that keeps all your settings alongside the app.</p>
+            <div class="dl-links">
+              <a class="dl-btn" href="https://github.com/SEANPNEX/Musico/releases/latest" data-dl-asset="-win-x64-Setup.exe" data-liner-os="win">
+                <span data-i18n="dl.btn.winSetup">Windows Installer (.exe)</span>
+                <span class="dl-size" data-dl-size></span>
+              </a>
+              <a class="dl-btn dl-btn--secondary" href="https://github.com/SEANPNEX/Musico/releases/latest" data-dl-asset="-win-x64-portable.zip" data-liner-os="win">
+                <span data-i18n="dl.btn.winPortable">Portable Archive (.zip)</span>
+                <span class="dl-size" data-dl-size></span>
+              </a>
+            </div>
+          </article>
+        </div>
+
+        <aside class="liner-notes" data-liner-notes aria-live="polite">
+          <div class="liner-head">
+            <p class="liner-title" data-i18n="liner.heading">First-open notes</p>
+            <div class="liner-tabs" role="tablist" aria-label="Platform install notes" data-i18n-aria="liner.tabsAria">
+              <button type="button" class="liner-tab" role="tab" aria-selected="true" tabindex="0" data-liner-tab="mac" data-i18n="liner.tab.mac">Mac</button>
+              <button type="button" class="liner-tab" role="tab" aria-selected="false" tabindex="-1" data-liner-tab="win" data-i18n="liner.tab.win">Windows</button>
+              <button type="button" class="liner-tab" role="tab" aria-selected="false" tabindex="-1" data-liner-tab="and" data-i18n="liner.tab.and">Android</button>
+              <button type="button" class="liner-tab" role="tab" aria-selected="false" tabindex="-1" data-liner-tab="ios" data-i18n="liner.tab.ios">iPhone &amp; iPad</button>
+            </div>
+          </div>
+          <p class="liner-body" data-liner-body></p>
+        </aside>
+      </div>
+    </section>
+
+    <!-- Section 5: Next Steps Handoff -->
+    <section class="next-steps-section">
+      <div class="container">
+        <div class="handoff-grid">
+          <a class="handoff-link" href="./guide/" data-internal-link>
+            <span class="kicker" data-i18n="home.next.guideKicker">For listeners</span>
+            <h3 data-i18n="home.next.guideTitle">User Guide</h3>
+            <p data-i18n="home.next.guideDesc">Learn how to add folders, manage multiple queues, tune sound and lyrics, and use keyboard shortcuts.</p>
+            <span class="handoff-arrow" data-i18n="home.next.guideCta">Open User Guide →</span>
+          </a>
+
+          <a class="handoff-link" href="./developers/" data-internal-link>
+            <span class="kicker" data-i18n="home.next.devKicker">For makers</span>
+            <h3 data-i18n="home.next.devTitle">Developer Docs</h3>
+            <p data-i18n="home.next.devDesc">Build custom music sources or lyric lookups that work across Mac, iPhone, Android, and Windows.</p>
+            <span class="handoff-arrow" data-i18n="home.next.devCta">Open Developer Docs →</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p data-i18n-html="footer.copy">Musico · MIT License · Built by Sean Guo · Inspired by <a class="inline-link" href="https://krosbits.in/musicolet/" target="_blank" rel="noopener noreferrer">Musicolet</a> and <a class="inline-link" href="https://github.com/YRRLYB/Aria" target="_blank" rel="noopener noreferrer">YRRLYB/Aria</a>.</p>
+      <div class="footer-links">
+        <a href="./guide/" data-internal-link data-i18n="nav.guide">User Guide</a>
+        <a href="./developers/" data-internal-link data-i18n="nav.devs">Developers</a>
+        <a href="https://github.com/SEANPNEX/Musico" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+      </div>
+    </div>
+  </footer>
+
+  <dialog id="screen-lightbox" class="studio-dialog" aria-label="Full-size app screenshot" data-i18n-aria="lightbox.aria">
+    <div class="lightbox-head">
+      <div class="lightbox-meta">
+        <h2 class="lightbox-title" data-lightbox-title>Now Playing on Mac</h2>
+        <p class="lightbox-desc" data-lightbox-desc></p>
+      </div>
+      <div class="lightbox-controls">
+        <span class="lightbox-counter tabular" data-lightbox-counter>01 / 08</span>
+        <button type="button" class="icon-nav-btn" data-lightbox-prev aria-label="Previous screenshot" data-i18n-aria="lightbox.prevAria">
+          <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m15 18-6-6 6-6"/>
+          </svg>
+        </button>
+        <button type="button" class="icon-nav-btn" data-lightbox-next aria-label="Next screenshot" data-i18n-aria="lightbox.nextAria">
+          <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m9 18 6-6-6-6"/>
+          </svg>
+        </button>
+        <button type="button" class="hairline-btn" data-lightbox-close data-i18n="common.close">Close</button>
+      </div>
+    </div>
+    <div class="lightbox-body">
+      <img data-lightbox-img src="./assets/screens/macos-now-playing.webp" alt="">
+    </div>
+  </dialog>
+
+  <div id="musico-toast" class="musico-toast" role="status" aria-live="polite"></div>
+  <script src="./assets/i18n/en.js?v=20261209c"></script>
+  <script src="./assets/studio-engines.js?v=20261209c"></script>
+  <script src="./assets/app.js?v=20261209c"></script>
+</body>
+</html>

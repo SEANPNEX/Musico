@@ -1,0 +1,528 @@
+<!doctype html>
+<html lang="en" data-page-order="1">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <style>
+    @view-transition { navigation: auto; }
+    html { background-color: #F5F4F1; color: #111216; }
+    html[data-theme="dark"] { background-color: #0B0C0F; color: #F5F4F1; }
+    html.is-booting, html.is-booting *, html.is-booting *::before, html.is-booting *::after { transition: none !important; }
+  </style>
+  <script>
+    (function () {
+      try {
+        var root = document.documentElement;
+        root.classList.add('is-booting');
+        var saved = localStorage.getItem('musico-theme');
+        var theme = saved || (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        root.dataset.theme = theme;
+        root.style.colorScheme = theme;
+        var p = new URLSearchParams(location.search).get('lang');
+        if (p === 'jp') p = 'ja';
+        var lang = p || localStorage.getItem('musico-lang') || 'en';
+        if (lang === 'zh' || lang === 'ja' || lang === 'fr') {
+          root.lang = lang === 'zh' ? 'zh-Hans' : lang;
+          var cached = sessionStorage.getItem('musico-i18n:20261209c:' + lang);
+          if (!cached) {
+            var base = location.pathname.indexOf('/musico') === 0 ? '/musico/' : '/';
+            var pre = document.createElement('link');
+            pre.rel = 'preload';
+            pre.as = 'script';
+            pre.href = base + 'assets/i18n/' + lang + '.js?v=20261209c';
+            document.head.appendChild(pre);
+          }
+        } else {
+          root.lang = 'en';
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <script src="../assets/latest-release.js?v=20261209c"></script>
+  <script type="speculationrules">
+    {
+      "prerender": [
+        { "source": "list", "urls": ["../", "../developers/"], "eagerness": "moderate" }
+      ],
+      "prefetch": [
+        { "source": "list", "urls": ["../", "../developers/"] }
+      ]
+    }
+  </script>
+  <title>User Guide — Musico</title>
+  <meta name="i18n-title" content="page.title.guide">
+  <meta name="description" content="Plain-language guide to Musico: installing and updating, folders and library management, multiple queues, lyrics and equalizer, cloud folders, and shortcuts.">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="User Guide — Musico">
+  <meta property="og:image" content="https://musico.seanpnex.win/assets/og-preview.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@400;500&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,500;0,8..60,600;1,8..60,400&display=swap" rel="stylesheet">
+  <link rel="icon" type="image/png" sizes="32x32" href="../assets/favicon-32.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="../assets/apple-touch-icon.png">
+  <link rel="stylesheet" href="../assets/styles.css?v=20261209c">
+</head>
+<body class="page-guide">
+  <div class="ambient-field" aria-hidden="true">
+    <div class="ambient-orb ambient-orb--1"></div>
+    <div class="ambient-orb ambient-orb--2"></div>
+    <div class="ambient-orb ambient-orb--3"></div>
+    <div class="ambient-orb ambient-orb--4"></div>
+    <div class="ambient-grain"></div>
+  </div>
+  <a class="skip-link" href="#main" data-i18n="common.skip">Skip to content</a>
+
+  <header class="site-header site-header--solid">
+    <div class="container nav-inner">
+      <a class="brand" href="../" data-internal-link>
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 18V5l10-2v13"/>
+            <circle cx="6" cy="18" r="3"/>
+            <circle cx="16" cy="16" r="3"/>
+          </svg>
+        </span>
+        <span>Musico</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary" data-i18n-aria="nav.primaryAria">
+        <a href="../" data-internal-link data-i18n="nav.home">Home</a>
+        <a href="./" aria-current="page" data-internal-link data-i18n="nav.guide">User Guide</a>
+        <a href="../developers/" data-internal-link data-i18n="nav.devs">Developers</a>
+      </nav>
+
+      <div class="nav-actions">
+        <div class="lang-menu-wrap">
+          <button id="lang-btn" class="ctrl-pill lang-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Language" data-i18n-aria="nav.lang">
+            <span id="lang-label">EN</span>
+            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m6 9 6 6 6-6"/>
+            </svg>
+          </button>
+          <div id="lang-menu" class="lang-menu" role="listbox" aria-label="Language" data-i18n-aria="nav.lang" hidden>
+            <button type="button" class="lang-opt" role="option" data-lang-val="en" aria-selected="true">EN</button>
+            <button type="button" class="lang-opt" role="option" data-lang-val="zh" aria-selected="false">简体中文</button>
+            <button type="button" class="lang-opt" role="option" data-lang-val="ja" aria-selected="false">日本語</button>
+            <button type="button" class="lang-opt" role="option" data-lang-val="fr" aria-selected="false">Français</button>
+          </div>
+        </div>
+
+        <button id="theme-toggle" class="ctrl-pill" type="button" aria-pressed="false" aria-label="Switch appearance" data-i18n-aria="nav.themeAria">
+          <span class="theme-icon theme-icon--moon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+            </svg>
+          </span>
+          <span class="theme-icon theme-icon--sun" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+            </svg>
+          </span>
+          <span class="hide-xs" data-i18n="nav.theme">Theme</span>
+        </button>
+
+        <a class="ctrl-pill hide-xs" href="https://github.com/SEANPNEX/Musico/releases/latest" target="_blank" rel="noopener noreferrer">
+          <span data-i18n="nav.releases">Releases ↗</span>
+        </a>
+
+        <button id="mobile-menu-btn" class="ctrl-pill mobile-menu-btn" type="button" aria-expanded="false" aria-controls="mobile-drawer">
+          <span data-i18n="nav.menu">Menu</span>
+        </button>
+      </div>
+    </div>
+    <div class="scroll-progress-track" aria-hidden="true">
+      <div class="scroll-progress-bar"></div>
+    </div>
+  </header>
+
+  <div id="mobile-drawer" class="mobile-drawer" role="dialog" aria-label="Mobile navigation" data-i18n-aria="nav.mobileAria">
+    <a href="../" data-internal-link><span data-i18n="nav.home">Home</span><span aria-hidden="true">→</span></a>
+    <a href="./" data-internal-link><span data-i18n="nav.guide">User Guide</span><span aria-hidden="true">→</span></a>
+    <a href="../developers/" data-internal-link><span data-i18n="nav.devs">Developers</span><span aria-hidden="true">→</span></a>
+    <a href="https://github.com/SEANPNEX/Musico/releases/latest" target="_blank" rel="noopener noreferrer"><span data-i18n="nav.releases">Releases ↗</span></a>
+  </div>
+
+  <div class="docs-layout">
+    <div class="docs-sidebar-shell">
+      <aside id="docs-sidebar" class="docs-sidebar" aria-label="User Guide navigation" data-i18n-aria="guide.sidebarAria">
+        <div class="sidebar-tools">
+          <button type="button" class="quick-jump-btn" data-palette-open>
+            <span data-i18n="docs.searchBtn">Jump…</span>
+            <kbd>⌘K</kbd>
+          </button>
+          <button type="button" class="sidebar-toggle-btn" data-sidebar-toggle aria-expanded="true" aria-label="Toggle sidebar" data-i18n-aria="docs.toggleSidebar">
+            <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="16" rx="2"/>
+              <path d="M9 4v16"/>
+            </svg>
+          </button>
+        </div>
+
+        <div class="sidebar-tree-wrap">
+          <span class="rail-pill" aria-hidden="true"></span>
+
+          <div class="sidebar-group">
+            <div class="sidebar-title" data-i18n="guide.sb.start">Setup &amp; Library</div>
+            <ul class="sidebar-nav">
+              <li><a href="#install" class="active" aria-current="location" data-i18n="guide.sb.install">Install &amp; Updates</a></li>
+              <li>
+                <a href="#folders" data-i18n="guide.sb.folders">Folders &amp; Your Library</a>
+                <ul>
+                  <li><a href="#audio-formats" data-i18n="guide.sb.formats">Supported Formats</a></li>
+                  <li><a href="#library-views" data-i18n="guide.sb.views">Views &amp; Tag Editor</a></li>
+                </ul>
+              </li>
+            </ul>
+          </div>
+
+          <div class="sidebar-group">
+            <div class="sidebar-title" data-i18n="guide.sb.playback">Listening</div>
+            <ul class="sidebar-nav">
+              <li>
+                <a href="#queues" data-i18n="guide.sb.queues">Queues &amp; Everyday Playback</a>
+                <ul>
+                  <li><a href="#mobile-swipes" data-i18n="guide.sb.swipes">Phone Swipes &amp; Undo</a></li>
+                </ul>
+              </li>
+              <li><a href="#listening" data-i18n="guide.sb.listening">Lyrics, Sound &amp; Sleep Timer</a></li>
+            </ul>
+          </div>
+
+          <div class="sidebar-group">
+            <div class="sidebar-title" data-i18n="guide.sb.more">Cloud &amp; Personalization</div>
+            <ul class="sidebar-nav">
+              <li><a href="#cloud" data-i18n="guide.sb.cloud">Cloud Folders &amp; Add-ons</a></li>
+              <li>
+                <a href="#appearance" data-i18n="guide.sb.appearance">Appearance &amp; Shortcuts</a>
+                <ul>
+                  <li><a href="#shortcuts-table" data-i18n="guide.sb.shortcuts">Keyboard Shortcuts</a></li>
+                </ul>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <main id="main" class="docs-main">
+      <div class="docs-toolbar">
+        <button type="button" class="docs-expand-btn" data-sidebar-toggle aria-expanded="true">
+          <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="18" height="16" rx="2"/>
+            <path d="M9 4v16"/>
+          </svg>
+          <span data-i18n="docs.contents">Contents</span>
+        </button>
+        <button type="button" class="hairline-btn" data-palette-open>
+          <span data-i18n="docs.quickJump">Quick Jump</span>
+          <kbd class="kbd-key">⌘K</kbd>
+        </button>
+      </div>
+
+      <header class="docs-header">
+        <div class="docs-header-inner">
+          <h1 data-i18n="guide.hero.t">How to use Musico</h1>
+          <p data-i18n="guide.hero.d">Plain instructions for installing Musico, organizing folders without flattening them, running multiple queues, and setting up lyrics, sound, and cloud folders.</p>
+        </div>
+      </header>
+
+      <!-- Chapter 1: Install & Updates -->
+      <section id="install" class="doc-section">
+        <h2>
+          <span data-i18n="guide.install.t">Install &amp; Updates</span>
+          <span class="release-pill tabular" data-release-tag>v1.4.9</span>
+        </h2>
+        <script>(function(){var r=window.__MUSICO_LATEST_RELEASE__;var el=r&&r.tag_name&&document.currentScript.previousElementSibling.querySelector('[data-release-tag]');if(el)el.textContent=r.tag_name;})();</script>
+        <p data-i18n="guide.install.p">Download the latest build for your device below or from GitHub Releases. Mac, Android, and Windows can check for new releases directly inside Settings.</p>
+
+        <div class="guide-dl-grid">
+          <a class="dl-btn" href="https://github.com/SEANPNEX/Musico/releases/latest" data-dl-asset="-macOS.dmg">
+            <span data-i18n="guide.dl.macDmg">Mac (.dmg)</span>
+            <span class="dl-size" data-dl-size></span>
+          </a>
+          <a class="dl-btn dl-btn--secondary" href="https://github.com/SEANPNEX/Musico/releases/latest" data-dl-asset="-iOS-unsigned.ipa">
+            <span data-i18n="guide.dl.iosIpa">iPhone &amp; iPad (.ipa)</span>
+            <span class="dl-size" data-dl-size></span>
+          </a>
+          <a class="dl-btn" href="https://github.com/SEANPNEX/Musico/releases/latest" data-dl-asset="-release.apk">
+            <span data-i18n="guide.dl.andRelease">Android (.apk)</span>
+            <span class="dl-size" data-dl-size></span>
+          </a>
+          <a class="dl-btn" href="https://github.com/SEANPNEX/Musico/releases/latest" data-dl-asset="-win-x64-Setup.exe">
+            <span data-i18n="guide.dl.winSetup">Windows Installer (.exe)</span>
+            <span class="dl-size" data-dl-size></span>
+          </a>
+          <a class="dl-btn dl-btn--secondary" href="https://github.com/SEANPNEX/Musico/releases/latest" data-dl-asset="-win-x64-portable.zip">
+            <span data-i18n="guide.dl.winPortable">Windows Portable (.zip)</span>
+            <span class="dl-size" data-dl-size></span>
+          </a>
+        </div>
+
+        <details class="guide-accordion">
+          <summary data-i18n="guide.install.advSummary">Android Debug Build</summary>
+          <div class="guide-accordion-body">
+            <div class="guide-dl-grid">
+              <a class="dl-btn dl-btn--secondary" href="https://github.com/SEANPNEX/Musico/releases/latest" data-dl-asset="-debug.apk">
+                <span data-i18n="guide.dl.andDebug">Android Debug (.apk)</span>
+                <span class="dl-size" data-dl-size></span>
+              </a>
+            </div>
+          </div>
+        </details>
+
+        <div id="install-switcher" class="install-switcher">
+          <div class="install-switcher-head">
+            <h3 style="margin:0;" data-i18n="guide.installTabs.t">First-time setup by platform</h3>
+            <div class="segmented" role="tablist" aria-label="Choose platform for setup steps" data-i18n-aria="guide.installTabs.aria">
+              <button type="button" role="tab" aria-selected="true" tabindex="0" data-install-tab="apple" data-i18n="guide.installTabs.apple">Apple</button>
+              <button type="button" role="tab" aria-selected="false" tabindex="-1" data-install-tab="android" data-i18n="guide.installTabs.android">Android</button>
+              <button type="button" role="tab" aria-selected="false" tabindex="-1" data-install-tab="windows" data-i18n="guide.installTabs.windows">Windows</button>
+            </div>
+          </div>
+
+          <div class="note-callout" data-install-panel="apple">
+            <strong data-i18n="guide.installPanel.appleT">Mac, iPhone, and iPad</strong>
+            <p data-i18n-html="guide.installPanel.appleP"><strong>Mac:</strong> Open the disk image and drag Musico into Applications. If macOS pauses your first launch, open <strong>System Settings → Privacy &amp; Security → Open Anyway</strong>.<br><strong>iPhone &amp; iPad:</strong> Install the unsigned package using your own Apple account via your preferred signing tool (such as AltStore, SideStore, Sideloadly, or Xcode).</p>
+          </div>
+
+          <div class="note-callout" data-install-panel="android" hidden>
+            <strong data-i18n="guide.installPanel.androidT">Android 8.0 and newer</strong>
+            <p data-i18n-html="guide.installPanel.androidP">Open the downloaded release package on your phone and allow installs from your browser once. Because every release shares the same signing key, future updates install cleanly on top without losing your library or queues.</p>
+          </div>
+
+          <div class="note-callout" data-install-panel="windows" hidden>
+            <strong data-i18n="guide.installPanel.windowsT">Windows 10 and 11</strong>
+            <p data-i18n-html="guide.installPanel.windowsP">Run the Windows installer to set up Musico normally (if Windows pauses an independent app, click <em>More info → Run anyway</em>). For Portable mode, unzip the archive anywhere and keep <code>portable.txt</code> next to <code>MusicoWindows.exe</code> so all data stays inside <code>.\Data\</code>.</p>
+          </div>
+        </div>
+
+        <h3 data-i18n="guide.install.upT">In-App Updates</h3>
+        <ol>
+          <li data-i18n-html="guide.install.up1"><strong>Automatic or manual checks:</strong> Mac, Windows, and Android check GitHub Releases automatically, or you can check manually anytime in <strong>Settings</strong>.</li>
+          <li data-i18n-html="guide.install.up2"><strong>Update or skip:</strong> Tap <strong>Skip Version</strong> to dismiss a release notice, or download to launch the Windows installer, self-replacing Portable update, Android installer, or Mac disk image.</li>
+          <li data-i18n-html="guide.install.up3"><strong>iPhone &amp; iPad updates:</strong> Personal-account packages cannot replace themselves in place; sign and install the new package when you want to upgrade.</li>
+        </ol>
+      </section>
+
+      <!-- Chapter 2: Folders & Your Library -->
+      <section id="folders" class="doc-section">
+        <h2 data-i18n="guide.folders.t">Folders &amp; Your Library</h2>
+        <p data-i18n="guide.folders.p">Musico reads the folder hierarchy you already maintain on disk instead of copying everything into a hidden library.</p>
+        <p data-i18n-html="guide.folders.roots"><strong>Default starting folders:</strong> Mac starts with your <strong>Music</strong> folder; iPhone and iPad watch <strong>Files › On My iPhone/iPad › Musico</strong>; Android starts with its <strong>Musico</strong> folder plus any folder you grant access to; Windows starts with <strong>My Music</strong> (or <code>.\Data\</code> in Portable mode).</p>
+
+        <h3 data-i18n="guide.folders.stepsT">Working with Folders</h3>
+        <ol>
+          <li data-i18n-html="guide.folders.s1"><strong>Add folders:</strong> Open <strong>Folders → Add Folder</strong> to include any local directory without copying or rearranging its subfolders.</li>
+          <li data-i18n-html="guide.folders.s2"><strong>Rescan for new tracks:</strong> Use <strong>Rescan</strong> (or pull to refresh on phones) whenever you add new audio files.</li>
+          <li data-i18n-html="guide.folders.s3"><strong>Desktop drag-and-drop:</strong> Drop a folder onto Musico on Mac or Windows to mount it in <strong>Folders</strong>, or drop individual audio files to start playing right away.</li>
+          <li data-i18n-html="guide.folders.s4"><strong>Reconnect moved folders:</strong> Moved a folder or switched external drives? Choose <strong>Locate Again… (Relocate)</strong> to reconnect the folder while keeping your playlists, queues, and play counts intact. You can also bring back hidden subfolders via <strong>Restore Removed Subfolders</strong>.</li>
+          <li data-i18n-html="guide.folders.s5"><strong>Hide vs. delete files:</strong> Removing a song or folder asks whether you want to <strong>Remove from Library</strong> (hides it from Musico only) or move the actual files to your system Trash, Recycle Bin, or device deletion.</li>
+        </ol>
+
+        <h3 id="audio-formats" data-i18n="guide.formats.t">Supported Audio Formats</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="guide.tbl.platform">Platform</th>
+                <th data-i18n="guide.tbl.formats">Audio Formats</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td data-i18n-html="guide.tbl.apple"><strong>Apple</strong> (Mac, iPhone, iPad)</td>
+                <td><code>mp3</code>, <code>m4a</code>, <code>aac</code>, <code>flac</code>, <code>wav</code>, <code>aif</code>, <code>aiff</code>, <code>caf</code>, <code>alac</code></td>
+              </tr>
+              <tr>
+                <td data-i18n-html="guide.tbl.android"><strong>Android</strong> (8.0+)</td>
+                <td><code>mp3</code>, <code>m4a</code>, <code>aac</code>, <code>flac</code>, <code>wav</code>, <code>aif</code>, <code>aiff</code>, <code>caf</code>, <code>alac</code>, <code>ogg</code>, <code>opus</code>, <code>webm</code></td>
+              </tr>
+              <tr>
+                <td data-i18n-html="guide.tbl.windows"><strong>Windows</strong> (10 / 11)</td>
+                <td><code>mp3</code>, <code>m4a</code>, <code>aac</code>, <code>flac</code>, <code>wav</code>, <code>aif</code>, <code>aiff</code>, <code>wma</code>, <code>ogg</code>, <code>opus</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3 id="library-views" data-i18n="guide.browsing.viewsT">Library Views &amp; Tag Editor</h3>
+        <ul>
+          <li data-i18n-html="guide.browsing.v1"><strong>Folders:</strong> Browse your exact folder tree and drag tracks by their <code>≡</code> handle.</li>
+          <li data-i18n-html="guide.browsing.v2"><strong>Songs:</strong> Sort by title, artist, album, or date added, and filter instantly (accents and casing are matched flexibly).</li>
+          <li data-i18n-html="guide.browsing.v3"><strong>Albums &amp; Artists:</strong> Grouped cleanly by disc number and track number so multi-disc releases play in order.</li>
+          <li data-i18n-html="guide.browsing.v4"><strong>Playlists &amp; Favourites:</strong> Build custom playlists alongside a dedicated <strong>Favourites</strong> list.</li>
+          <li data-i18n-html="guide.browsing.v5"><strong>Track Menu &amp; Song Info:</strong> Open the menu (<code>···</code>) or right-click any song for <strong>Play Next</strong>, queue actions, playlists, Favourites, or <strong>Song Info</strong>. Inside Song Info you can inspect audio details and edit title, artist, album, genre, and cover art inline.</li>
+        </ul>
+      </section>
+
+      <!-- Chapter 3: Queues & Everyday Playback -->
+      <section id="queues" class="doc-section">
+        <h2 data-i18n="guide.queues.t">Queues &amp; Everyday Playback</h2>
+        <p data-i18n="guide.queues.p">Keep separate queues running side by side—for work, commuting, or an album you want to finish later. Each queue stores its own track list, playback position, shuffle state, and repeat mode.</p>
+
+        <ol>
+          <li data-i18n-html="guide.queues.s1"><strong>Multiple independent queues:</strong> Create, rename, reorder, clear, or delete queues anytime in <strong>Queues</strong> (or the desktop Queue side panel). Repeat can be set per queue to <strong>Off</strong>, <strong>All</strong>, or <strong>One</strong>.</li>
+          <li data-i18n-html="guide.queues.s2"><strong>Smart Play Next:</strong> Choosing <strong>Play Next</strong> places a song right after the current track. If that song is already waiting later in the queue, Musico moves it up instead of adding a duplicate.</li>
+          <li data-i18n-html="guide.queues.s3"><strong>Clean drag reordering:</strong> Grab the <code>≡</code> handle in Folders or Queues to reorder tracks without triggering side swipes.</li>
+        </ol>
+
+        <h3 id="mobile-swipes" data-i18n="guide.queues.swipeT">Phone Swipe Actions &amp; Undo</h3>
+        <p data-i18n="guide.queues.swipeP">On iPhone and Android, quick swipes let you queue or remove songs while protecting against accidental taps:</p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="guide.tbl.screen">List</th>
+                <th data-i18n="guide.tbl.swipeRight">Swipe Right</th>
+                <th data-i18n="guide.tbl.swipeLeft">Swipe Left</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td data-i18n-html="guide.queues.sw1.scr"><strong>Folders</strong></td>
+                <td data-i18n="guide.queues.sw1.r">—</td>
+                <td data-i18n="guide.queues.sw1.l">Remove after confirmation so folders are never dropped by accident</td>
+              </tr>
+              <tr>
+                <td data-i18n-html="guide.queues.sw2.scr"><strong>Library Songs</strong></td>
+                <td data-i18n-html="guide.queues.sw2.r"><strong>Play Next</strong></td>
+                <td data-i18n-html="guide.queues.sw2.l">Opens the <strong>Remove / Delete</strong> choice</td>
+              </tr>
+              <tr>
+                <td data-i18n-html="guide.queues.sw3.scr"><strong>Queues, Playlists &amp; Favourites</strong></td>
+                <td data-i18n-html="guide.queues.sw3.r"><strong>Play Next</strong></td>
+                <td data-i18n-html="guide.queues.sw3.l">Removes immediately with an <strong>Undo</strong> bar that restores exact order and playback position</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Chapter 4: Lyrics, Sound & Sleep Timer -->
+      <section id="listening" class="doc-section">
+        <h2 data-i18n="guide.listening.t">Lyrics, Sound &amp; Sleep Timer</h2>
+
+        <h3 data-i18n="guide.listening.lyrT">Offline-First Lyrics</h3>
+        <ol>
+          <li data-i18n-html="guide.listening.l1"><strong>Automatic local lookup:</strong> During playback, Musico never reaches out to the internet on its own. It checks imported lyrics, a matching lyric file next to the song, close filename matches in the same folder, and lyrics stored inside the audio file.</li>
+          <li data-i18n-html="guide.listening.l2"><strong>Reading &amp; seeking:</strong> Tap any timed line to jump to that moment, or tap <strong>Sync to current line</strong> after scrolling ahead. You can also adjust lyric font size and text alignment to suit your screen.</li>
+          <li data-i18n-html="guide.listening.l3"><strong>On-demand online search:</strong> Open <strong>Search Online…</strong> inside the lyrics sheet to look up lyrics from built-in LRCLIB or an enabled lyrics add-on, preview results, toggle bilingual lines, and save them locally.</li>
+        </ol>
+
+        <div class="note-callout">
+          <strong data-i18n="guide.listening.noteT">Lyric files &amp; text encodings</strong>
+          <p data-i18n-html="guide.listening.noteP">Musico reads <code>.lrc</code> and <code>.txt</code> sidecar files—including multi-timestamp lyrics—encoded in UTF-8, UTF-16, or GB18030, and can export a sibling <code>.lrc</code> file when you save online lyrics.</p>
+        </div>
+
+        <h3 data-i18n="guide.listening.eqT">10-Band Equalizer</h3>
+        <p data-i18n-html="guide.listening.eqP">Turn on the equalizer to adjust preamp gain (<code>-12 dB</code> to <code>+12 dB</code>) and 10 frequency bands. Choose from 8 built-in presets (<strong>Flat</strong>, <strong>Bass Boost</strong>, <strong>Treble Boost</strong>, <strong>Rock</strong>, <strong>Pop</strong>, <strong>Jazz</strong>, <strong>Classical</strong>, <strong>Vocal</strong>) or save a <strong>Custom</strong> curve.</p>
+
+        <h3 data-i18n="guide.listening.extraT">Sleep Timer, Stats &amp; Media Controls</h3>
+        <p data-i18n-html="guide.listening.extraP">Set a <strong>Sleep Timer</strong> for 5 to 90 minutes, a custom duration, or <strong>End of current song</strong>. Check <strong>Stats</strong> for Recent plays, total Plays, Top Artists, Top Albums, Not Lately, and Never Played. Playback integrates directly with Lock Screen, Control Center, and system media keys.</p>
+      </section>
+
+      <!-- Chapter 5: Cloud Folders & Add-ons -->
+      <section id="cloud" class="doc-section">
+        <h2 data-i18n="guide.cloud.t">Cloud Folders &amp; Add-ons</h2>
+        <p data-i18n-html="guide.cloud.p">Mount remote folders and playlists right alongside your local directories inside <strong>Folders</strong>, and save tracks offline whenever you want them on disk.</p>
+
+        <ol>
+          <li data-i18n-html="guide.cloud.s1"><strong>Add a Cloud Folder:</strong> Open <strong>Folders → Add Cloud Folder</strong> and paste a link or share message. Musico detects the source automatically—Google Drive works out of the box for public and shared links with no sign-in required.</li>
+          <li data-i18n-html="guide.cloud.s2"><strong>Save offline &amp; keep synced:</strong> Choose <strong>Save to Local Folder…</strong> on any cloud folder or track (with a quality picker when offered). Later, use <strong>Update from Cloud</strong> to download only newly added tracks.</li>
+          <li data-i18n-html="guide.cloud.s3"><strong>Install optional add-ons:</strong> Open <strong>Extensions</strong> (sidebar on Mac/Windows, or the puzzle icon in Folders on iPhone/Android) to import an add-on from a local file or an <code>https://</code> link. Newly imported add-ons stay off until you review which websites they can contact and tap <strong>Approve &amp; Enable</strong>.</li>
+          <li data-i18n-html="guide.cloud.s4"><strong>Sign-in &amp; opt-in search:</strong> Add-ons that support accounts offer QR Code Login, a temporary sign-in window, or per-folder cookies. Enabling a search add-on adds a source switcher in <strong>Songs</strong> (defaulting to Local); search previews play in a temporary queue that never clutters your Library or Stats.</li>
+        </ol>
+
+        <div class="note-callout">
+          <strong data-i18n="guide.cloud.noteT">Files &amp; technical details</strong>
+          <p data-i18n-html="guide.cloud.noteP">Offline-synced cloud directories keep a <code>.musico-cloud.json</code> file so incremental updates skip tracks you already have. Add-ons come as <code>.musico.js</code>, <code>.musicoext</code>, or <code>.zip</code> packages. Masked <code>cookies.txt</code> import keeps each Cloud Folder's cookie separate and diagnostic logs redact sensitive values; on Windows, Settings also supports an optional HTTP proxy (for example <code>7890</code> or <code>http://127.0.0.1:7890</code>).</p>
+        </div>
+
+        <details class="guide-accordion">
+          <summary data-i18n="guide.cloud.oauthSummary">Optional: Sign in to private Google Drive folders (6 steps)</summary>
+          <div class="guide-accordion-body">
+            <p data-i18n-html="guide.cloud.oauthWhy">Public and shared Google Drive links need no sign-in. To browse private Drive folders or skip large-file warnings, create a free personal <strong>Desktop app</strong> OAuth client in Google Cloud:</p>
+            <ol>
+              <li data-i18n-html="guide.cloud.oauth1">Open <a href="https://console.cloud.google.com/" target="_blank" rel="noopener noreferrer">Google Cloud Console</a> and create or pick a project.</li>
+              <li data-i18n-html="guide.cloud.oauth2">Go to <strong>APIs &amp; Services → Library</strong>, find <strong>Google Drive API</strong>, and click <strong>Enable</strong>.</li>
+              <li data-i18n-html="guide.cloud.oauth3">In <strong>Google Auth Platform</strong> (or <strong>OAuth consent screen</strong>), choose <strong>External</strong>, stay in <strong>Testing</strong>, add your Gmail under <strong>Test users</strong>, and add scopes <code>https://www.googleapis.com/auth/drive.readonly</code> and <code>https://www.googleapis.com/auth/userinfo.email</code>.</li>
+              <li data-i18n-html="guide.cloud.oauth4">Under <strong>Clients → + Create Client</strong> (or <strong>Credentials → OAuth client ID</strong>), choose <strong>Desktop app</strong> and copy your <strong>Client ID</strong> and <strong>Client Secret</strong>.</li>
+              <li data-i18n-html="guide.cloud.oauth5">In Musico, open <strong>Settings → Google Drive Account</strong>, paste your Client ID and Secret, and tap <strong>Sign In with Google</strong>.</li>
+              <li data-i18n-html="guide.cloud.oauth6">Google Testing tokens refresh for 7 days—when prompted, tap <strong>Reconnect Google Drive</strong> in Settings.</li>
+            </ol>
+          </div>
+        </details>
+
+        <p>
+          <a class="btn-secondary" href="../developers/" data-internal-link data-i18n="guide.cloud.devCta">Build your own add-on in Developer Docs →</a>
+        </p>
+      </section>
+
+      <!-- Chapter 6: Appearance & Shortcuts -->
+      <section id="appearance" class="doc-section">
+        <h2 data-i18n="guide.appearance.t">Appearance &amp; Shortcuts</h2>
+        <p data-i18n-html="guide.appearance.p">Open <strong>Settings</strong> (<code>Cmd+,</code> on Mac or <code>Ctrl+,</code> on Windows) to adjust language, colors, backgrounds, and desktop windows:</p>
+        <ol>
+          <li data-i18n-html="guide.appearance.s1"><strong>Language &amp; Light/Dark mode:</strong> Switch live between English, Simplified Chinese, or Follow System, and pick System, Light, or Dark mode.</li>
+          <li data-i18n-html="guide.appearance.s2"><strong>Colors &amp; automatic contrast check:</strong> Pick a preset or custom color while watching the live Now Playing preview. If text contrast drops too low, Musico warns you and offers one-click <strong>Auto-fix Contrast</strong>.</li>
+          <li data-i18n-html="guide.appearance.s3"><strong>Background image &amp; desktop translucency:</strong> Add a custom background with adjustable visibility and blur, plus independent sidebar styling on Mac and Windows 11.</li>
+          <li data-i18n-html="guide.appearance.s4"><strong>Command Palette &amp; Floating Mini-Player:</strong> Press <code>Cmd+K</code> / <code>Ctrl+K</code> to jump anywhere quickly, or <code>Cmd+Shift+N</code> / <code>Ctrl+Shift+N</code> to pop out the compact Floating Mini-Player.</li>
+        </ol>
+
+        <h3 id="shortcuts-table" data-i18n="guide.shortcuts.t">Keyboard Shortcuts</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="guide.tbl.platform">Platform</th>
+                <th data-i18n="guide.tbl.shortcut">Shortcut</th>
+                <th data-i18n="guide.tbl.action">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td data-i18n="guide.sc.apple">Mac / iPad</td><td data-i18n-html="guide.sc.r1.key"><code>Cmd+1</code> to <code>Cmd+8</code></td><td data-i18n="guide.sc.r1.act">Switch between Folders, Songs, Albums, Artists, Playlists, Queues, Stats, and Extensions</td></tr>
+              <tr><td data-i18n="guide.sc.apple">Mac / iPad</td><td><code>Cmd+K</code> / <code>Cmd+,</code> / <code>Cmd+Shift+N</code></td><td data-i18n="guide.sc.r2.act">Open Command Palette / Settings / Floating Mini-Player</td></tr>
+              <tr><td data-i18n="guide.sc.apple">Mac / iPad</td><td><code>Cmd+F</code> / <code>Cmd+R</code></td><td data-i18n="guide.sc.r3.act">Jump to Songs search / Rescan library</td></tr>
+              <tr><td data-i18n="guide.sc.apple">Mac / iPad</td><td><code>Cmd+P</code> / <code>Cmd+Left</code> / <code>Cmd+Right</code> / <code>Cmd+Shift+Left</code> / <code>Cmd+Shift+Right</code></td><td data-i18n="guide.sc.r4.act">Play or Pause / Previous or Next track / Seek -10s or +10s</td></tr>
+              <tr><td data-i18n="guide.sc.apple">Mac / iPad</td><td><code>Cmd+Up</code> / <code>Cmd+Down</code> / <code>Cmd+Shift+M</code></td><td data-i18n="guide.sc.r5.act">Volume +5% / -5% / Mute</td></tr>
+              <tr><td data-i18n="guide.sc.apple">Mac / iPad</td><td><code>Cmd+Shift+P</code> / <code>Cmd+Shift+L</code> / <code>Cmd+Shift+Q</code> / <code>Cmd+Shift+S</code> / <code>Cmd+Shift+R</code></td><td data-i18n="guide.sc.r6.act">Now Playing / Lyrics / Queue / Shuffle / Repeat (Esc closes)</td></tr>
+              <tr><td data-i18n="guide.sc.win">Windows</td><td><code>Ctrl+K</code> / <code>Ctrl+,</code> / <code>Ctrl+Shift+N</code></td><td data-i18n="guide.sc.r7.act">Open Command Palette / Settings / Floating Mini-Player</td></tr>
+              <tr><td data-i18n="guide.sc.win">Windows</td><td><code>Space</code> / <code>Ctrl+Left</code> / <code>Ctrl+Right</code> / <code>Shift+Left</code> / <code>Shift+Right</code></td><td data-i18n="guide.sc.r8.act">Play or Pause (outside text fields) / Previous or Next track / Seek -10s or +10s</td></tr>
+              <tr><td data-i18n="guide.sc.win">Windows</td><td><code>Ctrl+Up</code> / <code>Ctrl+Down</code> / <code>Ctrl+Shift+M</code> / <code>M</code></td><td data-i18n="guide.sc.r9.act">Volume +5% / -5% / Mute</td></tr>
+              <tr><td data-i18n="guide.sc.win">Windows</td><td><code>Ctrl+F</code> / <code>Ctrl+Shift+L</code> (<code>L</code>) / <code>Ctrl+Shift+Q</code> (<code>Q</code>) / <code>Esc</code></td><td data-i18n="guide.sc.r10.act">Jump to Songs search / Lyrics / Queue / Close active sheet</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p data-i18n="guide.shortcuts.p">Hardware media keys and headphone buttons also work automatically on Mac, iPad, and Windows.</p>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="docs-palette" class="studio-dialog" aria-label="Quick Jump" data-i18n-aria="docs.paletteAria">
+    <div class="palette-head">
+      <input type="search" class="palette-input" data-palette-input placeholder="Jump to a section…" data-i18n-placeholder="docs.palettePh" aria-label="Filter sections" data-i18n-aria="docs.paletteInputAria">
+      <button type="button" class="hairline-btn" data-palette-close data-i18n="common.close">Close</button>
+    </div>
+    <div class="palette-list" data-palette-list></div>
+  </dialog>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p data-i18n-html="footer.copy">Musico · MIT License · Built by Sean Guo · Inspired by <a class="inline-link" href="https://krosbits.in/musicolet/" target="_blank" rel="noopener noreferrer">Musicolet</a> and <a class="inline-link" href="https://github.com/YRRLYB/Aria" target="_blank" rel="noopener noreferrer">YRRLYB/Aria</a>.</p>
+      <div class="footer-links">
+        <a href="../" data-internal-link data-i18n="nav.home">Home</a>
+        <a href="../developers/" data-internal-link data-i18n="nav.devs">Developers</a>
+        <a href="https://github.com/SEANPNEX/Musico" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+      </div>
+    </div>
+  </footer>
+
+  <div id="musico-toast" class="musico-toast" role="status" aria-live="polite"></div>
+  <script src="../assets/i18n/en.js?v=20261209c"></script>
+  <script src="../assets/studio-engines.js?v=20261209c"></script>
+  <script src="../assets/app.js?v=20261209c"></script>
+</body>
+</html>
