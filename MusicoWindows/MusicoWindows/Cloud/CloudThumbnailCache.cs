@@ -273,15 +273,18 @@ public sealed class CloudThumbnailCache
         }
     }
 
+    private static readonly TimeSpan DownloadTimeout = TimeSpan.FromSeconds(15);
+
     private async Task<byte[]?> DownloadAndStoreAsync(string url, Action<HttpRequestMessage>? configureRequest = null)
     {
         try
         {
-            using var client = CloudHttpHelper.CreateClient(proxyUrl: null, _handler, TimeSpan.FromSeconds(15));
+            using var lease = CloudHttpHelper.AcquireClient(proxyUrl: null, _handler);
+            using var timeoutCts = CloudHttpHelper.CreateTimeoutCts(CancellationToken.None, DownloadTimeout);
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.TryAddWithoutValidation("User-Agent", DefaultUserAgent);
             configureRequest?.Invoke(req);
-            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None)
+            using var resp = await lease.Client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token)
                 .ConfigureAwait(false);
 
             if (!resp.IsSuccessStatusCode)
@@ -300,11 +303,11 @@ public sealed class CloudThumbnailCache
                 return null;
             }
 
-            await using var stream = await resp.Content.ReadAsStreamAsync(CancellationToken.None).ConfigureAwait(false);
+            await using var stream = await resp.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
             using var ms = new MemoryStream();
             byte[] buffer = new byte[16384];
             int read;
-            while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), CancellationToken.None).ConfigureAwait(false)) > 0)
+            while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), timeoutCts.Token).ConfigureAwait(false)) > 0)
             {
                 if (ms.Length + read > MaxSingleImageBytes)
                 {

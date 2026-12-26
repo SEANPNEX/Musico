@@ -156,6 +156,7 @@ public sealed class CloudAudioCache
     internal const long ParallelChunkThresholdBytes = 4L * 1024L * 1024L;
     internal const long ChunkSizeBytes = 4L * 1024L * 1024L;
     internal const int MaxParallelChunks = 4;
+    private static readonly TimeSpan DownloadRequestTimeout = TimeSpan.FromMinutes(3);
 
     private readonly long _maxBytes;
     private readonly HttpMessageHandler? _handler;
@@ -543,7 +544,8 @@ public sealed class CloudAudioCache
         string targetPath = Path.Combine(DirectoryPath, $"{BuildCacheFileStem(trackId, quality)}{ext}");
         string tempPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
 
-        using var http = CloudHttpHelper.CreateClient(proxyUrl, _handler, TimeSpan.FromMinutes(3));
+        using var lease = CloudHttpHelper.AcquireClient(proxyUrl, _handler);
+        var http = lease.Client;
 
         Exception? lastError = null;
         for (int idx = 0; idx < candidateUrls.Count; idx++)
@@ -639,7 +641,8 @@ public sealed class CloudAudioCache
             }
         }
 
-        using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
+        using var timeoutCts = CloudHttpHelper.CreateTimeoutCts(ct, DownloadRequestTimeout);
+        using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token)
             .ConfigureAwait(false);
         if (resp.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.PartialContent))
         {
@@ -651,7 +654,7 @@ public sealed class CloudAudioCache
         long? totalBytes = streamInfo.ContentLength ?? resp.Content.Headers.ContentLength;
         var meter = new DownloadSpeedMeter(totalBytes);
 
-        await using var remote = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await using var remote = await resp.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
         await using var local = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
 
         byte[] buffer = ArrayPool<byte>.Shared.Rent(81920);
@@ -659,7 +662,7 @@ public sealed class CloudAudioCache
         {
             while (true)
             {
-                int read = await remote.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
+                int read = await remote.ReadAsync(buffer.AsMemory(0, buffer.Length), timeoutCts.Token).ConfigureAwait(false);
                 if (read <= 0) break;
 
                 await local.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
@@ -802,7 +805,8 @@ public sealed class CloudAudioCache
         }
         req.Headers.Range = new RangeHeaderValue(start, end);
 
-        using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
+        using var timeoutCts = CloudHttpHelper.CreateTimeoutCts(ct, DownloadRequestTimeout);
+        using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token)
             .ConfigureAwait(false);
 
         if (resp.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.PartialContent))
@@ -825,7 +829,7 @@ public sealed class CloudAudioCache
                 $"Server ignored Range header for chunk [{start}-{end}] (returned HTTP 200 with Content-Length {fullLen}).");
         }
 
-        await using var remote = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await using var remote = await resp.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
         long writeOffset = start;
         long bytesWritten = 0;
         byte[] buffer = ArrayPool<byte>.Shared.Rent(81920);
@@ -833,7 +837,7 @@ public sealed class CloudAudioCache
         {
             while (true)
             {
-                int read = await remote.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
+                int read = await remote.ReadAsync(buffer.AsMemory(0, buffer.Length), timeoutCts.Token).ConfigureAwait(false);
                 if (read <= 0) break;
 
                 if (bytesWritten + read > expectedLength)

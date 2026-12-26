@@ -98,8 +98,85 @@ internal sealed class InMemoryExtensionHostServices : IExtensionHostServices
 public sealed class JintExtensionRuntime
 {
     public const long MemoryLimitBytes = 32_000_000;
+    public const int MaxPreparedScriptCacheEntries = 64;
     public static readonly TimeSpan DefaultShortHookTimeout = TimeSpan.FromSeconds(15);
     public static readonly TimeSpan DefaultLongHookTimeout = TimeSpan.FromSeconds(60);
+
+    private static readonly Lazy<Prepared<Acornima.Ast.Script>> PreparedBootstrapFactory = new(
+        () => Engine.PrepareScript(BootstrapFactoryScript, "musico-bootstrap.js"));
+
+    private static readonly object PreparedScriptCacheLock = new();
+    private static readonly Dictionary<string, LinkedListNode<(string Hash, Prepared<Acornima.Ast.Script> Script)>> PreparedScriptMap =
+        new(StringComparer.Ordinal);
+    private static readonly LinkedList<(string Hash, Prepared<Acornima.Ast.Script> Script)> PreparedScriptLru = new();
+    private static long _preparedScriptCacheHits;
+    private static long _preparedScriptCacheMisses;
+
+    internal static int PreparedScriptCacheCount
+    {
+        get
+        {
+            lock (PreparedScriptCacheLock)
+            {
+                return PreparedScriptMap.Count;
+            }
+        }
+    }
+
+    internal static long PreparedScriptCacheHits => Interlocked.Read(ref _preparedScriptCacheHits);
+    internal static long PreparedScriptCacheMisses => Interlocked.Read(ref _preparedScriptCacheMisses);
+
+    internal static void ClearPreparedScriptCache()
+    {
+        lock (PreparedScriptCacheLock)
+        {
+            PreparedScriptMap.Clear();
+            PreparedScriptLru.Clear();
+        }
+        Interlocked.Exchange(ref _preparedScriptCacheHits, 0);
+        Interlocked.Exchange(ref _preparedScriptCacheMisses, 0);
+    }
+
+    private static Prepared<Acornima.Ast.Script> GetOrPrepareExtensionScript(string scriptSource)
+    {
+        string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(scriptSource)));
+        lock (PreparedScriptCacheLock)
+        {
+            if (PreparedScriptMap.TryGetValue(hash, out var existing))
+            {
+                PreparedScriptLru.Remove(existing);
+                PreparedScriptLru.AddFirst(existing);
+                Interlocked.Increment(ref _preparedScriptCacheHits);
+                return existing.Value.Script;
+            }
+        }
+
+        string wrapped = $"(function(exports, module, console) {{\n{scriptSource}\n}})";
+        Prepared<Acornima.Ast.Script> prepared = Engine.PrepareScript(wrapped, "extension.js");
+
+        lock (PreparedScriptCacheLock)
+        {
+            if (PreparedScriptMap.TryGetValue(hash, out var existing))
+            {
+                PreparedScriptLru.Remove(existing);
+                PreparedScriptLru.AddFirst(existing);
+                Interlocked.Increment(ref _preparedScriptCacheHits);
+                return existing.Value.Script;
+            }
+
+            Interlocked.Increment(ref _preparedScriptCacheMisses);
+            var node = PreparedScriptLru.AddFirst((hash, prepared));
+            PreparedScriptMap[hash] = node;
+
+            while (PreparedScriptMap.Count > MaxPreparedScriptCacheEntries && PreparedScriptLru.Last is { } oldest)
+            {
+                PreparedScriptLru.RemoveLast();
+                PreparedScriptMap.Remove(oldest.Value.Hash);
+            }
+        }
+
+        return prepared;
+    }
 
     private const string BootstrapFactoryScript = """
 (function(__hostHttp, __hostCrypto, __hostKv, __hostSettings, __hostLog, __envJson, __scriptLoader) {
@@ -829,7 +906,7 @@ public sealed class JintExtensionRuntime
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             linkedCts.CancelAfter(timeout);
 
-            var engine = new Engine(opts =>
+            using var engine = new Engine(opts =>
             {
                 opts.LimitMemory(MemoryLimitBytes);
                 opts.TimeoutInterval(timeout);
@@ -850,8 +927,10 @@ public sealed class JintExtensionRuntime
 
             try
             {
-                JsValue factory = engine.Evaluate(BootstrapFactoryScript);
-                JsValue scriptLoader = engine.Evaluate($"(function(exports, module, console) {{\n{scriptSource}\n}})");
+                Prepared<Acornima.Ast.Script> preparedBootstrap = PreparedBootstrapFactory.Value;
+                JsValue factory = engine.Evaluate(in preparedBootstrap);
+                Prepared<Acornima.Ast.Script> preparedScript = GetOrPrepareExtensionScript(scriptSource);
+                JsValue scriptLoader = engine.Evaluate(in preparedScript);
 
                 JsValue runnerVal = engine.Invoke(
                     factory,

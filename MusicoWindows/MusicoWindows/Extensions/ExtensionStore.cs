@@ -26,10 +26,13 @@ public sealed record PendingExtensionUpdate(
     public bool HasPermissionEscalation => AddedCapabilities.Count > 0 || AddedHosts.Count > 0;
 }
 
-public sealed class ExtensionStore : IExtensionHostServices
+public sealed class ExtensionStore : IExtensionHostServices, IDisposable
 {
     public const int MaxLogEntriesPerExtension = 200;
+    public const int MaxKvKeysPerExtension = 256;
+    public const int MaxKvBytesPerExtension = 1024 * 1024;
     public static readonly TimeSpan AutoUpdateInterval = TimeSpan.FromHours(6);
+    private static readonly TimeSpan DownloadTimeout = TimeSpan.FromSeconds(30);
 
     private sealed class ExtensionStateFile
     {
@@ -49,11 +52,13 @@ public sealed class ExtensionStore : IExtensionHostServices
     private readonly Dictionary<string, PendingExtensionUpdate> _pendingUpdates = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<ExtensionLogEntry>> _logs = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Dictionary<string, ExtensionKvEntry>> _kvCache = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DebouncedPersistence<Dictionary<string, ExtensionKvEntry>>> _kvWriters = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _probedAccountCookieById = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _refreshingAccountIds = new(StringComparer.OrdinalIgnoreCase);
     private bool _autoUpdateEnabled = true;
     private DateTimeOffset? _lastUpdateCheckUtc;
     private CloudProviderRegistry? _registry;
+    private bool _disposed;
 
     public ExtensionStore(
         string? stateDirectory = null,
@@ -948,10 +953,13 @@ public sealed class ExtensionStore : IExtensionHostServices
             throw new ArgumentException("Extension id is required.", nameof(extensionId));
         }
 
+        string trimmedId = extensionId.Trim();
+        FlushKv(trimmedId);
+
         InstalledExtension applied;
         lock (_stateLock)
         {
-            if (!_pendingUpdates.TryGetValue(extensionId.Trim(), out var pending))
+            if (!_pendingUpdates.TryGetValue(trimmedId, out var pending))
             {
                 throw new KeyNotFoundException($"No pending update for extension '{extensionId}'.");
             }
@@ -1063,6 +1071,8 @@ public sealed class ExtensionStore : IExtensionHostServices
                     RemoteVersion: remotePkg.Manifest.Version);
             }
 
+            FlushKv(installed.Id);
+
             lock (_stateLock)
             {
                 ApplyPackageUpdateLocked(installed.Id, remotePkg, clearPendingReview: false);
@@ -1119,13 +1129,14 @@ public sealed class ExtensionStore : IExtensionHostServices
         }
 
         string? cleanToken = NormalizeAuthToken(authToken);
-        using var http = CloudHttpHelper.CreateClient(proxyUrl, _httpHandler, TimeSpan.FromSeconds(30));
+        using var lease = CloudHttpHelper.AcquireClient(proxyUrl, _httpHandler);
+        using var timeoutCts = CloudHttpHelper.CreateTimeoutCts(ct, DownloadTimeout);
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
         if (cleanToken is not null)
         {
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", cleanToken);
         }
-        using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        using var resp = await lease.Client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
 
         if (resp.RequestMessage?.RequestUri is Uri finalUri &&
@@ -1134,13 +1145,13 @@ public sealed class ExtensionStore : IExtensionHostServices
             throw new InvalidDataException("Extension download redirected to a non-HTTPS URL.");
         }
 
-        await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await using var stream = await resp.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
         using var ms = new MemoryStream();
         byte[] buffer = new byte[16384];
         long total = 0;
         while (true)
         {
-            int read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
+            int read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), timeoutCts.Token).ConfigureAwait(false);
             if (read <= 0) break;
             total += read;
             if (total > ExtensionPackageLoader.MaxUncompressedBytes)
@@ -1213,6 +1224,7 @@ public sealed class ExtensionStore : IExtensionHostServices
     {
         ArgumentNullException.ThrowIfNull(pkg);
         string extDir = GetExtensionDirectory(pkg.Manifest.Id);
+        FlushKv(pkg.Manifest.Id);
         ExtensionPackageLoader.InstallToDirectory(pkg, extDir);
 
         string? normalizedSourceUrl = TryNormalizeHttpsUrl(sourceUrl, out string? su)
@@ -1359,10 +1371,13 @@ public sealed class ExtensionStore : IExtensionHostServices
         {
             _logs.Remove(extensionId);
         }
+        DebouncedPersistence<Dictionary<string, ExtensionKvEntry>>? removedWriter = null;
         lock (_kvLock)
         {
             _kvCache.Remove(extensionId);
+            _kvWriters.Remove(extensionId, out removedWriter);
         }
+        removedWriter?.Dispose();
 
         if (!string.IsNullOrWhiteSpace(dirToDelete) && Directory.Exists(dirToDelete))
         {
@@ -1469,7 +1484,7 @@ public sealed class ExtensionStore : IExtensionHostServices
         Changed?.Invoke();
     }
 
-    // TTL-capable KV store (kv.json)
+    // TTL-capable KV store (kv.json) with quota & debounced persistence
 
     public string? KvGet(string extensionId, string key)
     {
@@ -1482,7 +1497,7 @@ public sealed class ExtensionStore : IExtensionHostServices
             if (entry.ExpiresAtMs is long exp && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= exp)
             {
                 dict.Remove(key);
-                SaveKvDictLocked(extensionId, dict);
+                ScheduleKvSaveLocked(extensionId);
                 return null;
             }
             return entry.Value;
@@ -1492,15 +1507,37 @@ public sealed class ExtensionStore : IExtensionHostServices
     public void KvSet(string extensionId, string key, string value, double? ttlSeconds = null)
     {
         if (string.IsNullOrWhiteSpace(extensionId) || string.IsNullOrWhiteSpace(key)) return;
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         long? expiresAtMs = ttlSeconds is double ttl && !double.IsNaN(ttl) && !double.IsInfinity(ttl) && ttl > 0
-            ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + (long)Math.Round(ttl * 1000.0)
+            ? nowMs + (long)Math.Round(ttl * 1000.0)
             : null;
+        string safeValue = value ?? string.Empty;
 
         lock (_kvLock)
         {
             var dict = LoadKvDictLocked(extensionId);
-            dict[key] = new ExtensionKvEntry(value ?? string.Empty, expiresAtMs);
-            SaveKvDictLocked(extensionId, dict);
+            bool prunedAny = PruneExpiredKvEntriesLocked(dict, nowMs);
+
+            bool isNewKey = !dict.ContainsKey(key);
+            if (isNewKey && dict.Count + 1 > MaxKvKeysPerExtension)
+            {
+                if (prunedAny) ScheduleKvSaveLocked(extensionId);
+                throw new InvalidOperationException(
+                    $"Extension KV quota exceeded: maximum {MaxKvKeysPerExtension} keys per extension.");
+            }
+
+            long totalBytes = ComputeKvBytesLocked(dict, excludeKey: key)
+                              + Encoding.UTF8.GetByteCount(key)
+                              + Encoding.UTF8.GetByteCount(safeValue);
+            if (totalBytes > MaxKvBytesPerExtension)
+            {
+                if (prunedAny) ScheduleKvSaveLocked(extensionId);
+                throw new InvalidOperationException(
+                    $"Extension KV quota exceeded: maximum {MaxKvBytesPerExtension} bytes per extension.");
+            }
+
+            dict[key] = new ExtensionKvEntry(safeValue, expiresAtMs);
+            ScheduleKvSaveLocked(extensionId);
         }
     }
 
@@ -1512,9 +1549,55 @@ public sealed class ExtensionStore : IExtensionHostServices
             var dict = LoadKvDictLocked(extensionId);
             if (dict.Remove(key))
             {
-                SaveKvDictLocked(extensionId, dict);
+                ScheduleKvSaveLocked(extensionId);
             }
         }
+    }
+
+    /// <summary>
+    /// Synchronously flushes pending debounced <c>kv.json</c> writes to disk.
+    /// Must not be called while holding <c>_kvLock</c>.
+    /// </summary>
+    public void FlushKv(string? extensionId = null)
+    {
+        List<DebouncedPersistence<Dictionary<string, ExtensionKvEntry>>> writers;
+        lock (_kvLock)
+        {
+            if (!string.IsNullOrWhiteSpace(extensionId))
+            {
+                string trimmed = extensionId.Trim();
+                writers = _kvWriters.TryGetValue(trimmed, out var single)
+                    ? [single]
+                    : [];
+            }
+            else
+            {
+                writers = _kvWriters.Values.ToList();
+            }
+        }
+
+        foreach (var writer in writers)
+        {
+            writer.Flush();
+        }
+    }
+
+    public void Dispose()
+    {
+        List<DebouncedPersistence<Dictionary<string, ExtensionKvEntry>>> writers;
+        lock (_kvLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            writers = _kvWriters.Values.ToList();
+            _kvWriters.Clear();
+        }
+
+        foreach (var writer in writers)
+        {
+            writer.Dispose();
+        }
+        _updateLock.Dispose();
     }
 
     // 200-entry ring buffer logs
@@ -1604,6 +1687,8 @@ public sealed class ExtensionStore : IExtensionHostServices
             foreach (var state in stateFile.Extensions)
             {
                 if (string.IsNullOrWhiteSpace(state.Id)) continue;
+                state.Cookie = SecretProtector.Unprotect(state.Cookie);
+                state.SourceAuthToken = SecretProtector.Unprotect(state.SourceAuthToken);
                 if (string.IsNullOrWhiteSpace(state.SourceUrl) &&
                     TryNormalizeHttpsUrl(state.SourceLocation, out string? migratedSourceUrl))
                 {
@@ -1677,12 +1762,31 @@ public sealed class ExtensionStore : IExtensionHostServices
     {
         var stateFile = new ExtensionStateFile
         {
-            Extensions = _extensions.Select(e => e.State).ToList(),
+            Extensions = _extensions.Select(e => ProtectStateForPersistence(e.State)).ToList(),
             AutoUpdateEnabled = _autoUpdateEnabled,
             LastUpdateCheckUtc = _lastUpdateCheckUtc
         };
         Persistence.Save(stateFile, StateFilePath);
     }
+
+    private static ExtensionStateRecord ProtectStateForPersistence(ExtensionStateRecord source) =>
+        new()
+        {
+            Id = source.Id,
+            Enabled = source.Enabled,
+            PendingPermissionReview = source.PendingPermissionReview,
+            Format = source.Format,
+            SourceLocation = source.SourceLocation,
+            SourceUrl = source.SourceUrl,
+            SourceAuthToken = SecretProtector.Protect(source.SourceAuthToken),
+            SourceAuthHost = source.SourceAuthHost,
+            InstalledUtc = source.InstalledUtc,
+            Cookie = SecretProtector.Protect(source.Cookie),
+            AccountName = source.AccountName,
+            Settings = source.Settings,
+            StreamQualityId = source.StreamQualityId,
+            DownloadQualityId = source.DownloadQualityId
+        };
 
     private Dictionary<string, ExtensionKvEntry> LoadKvDictLocked(string extensionId)
     {
@@ -1699,18 +1803,68 @@ public sealed class ExtensionStore : IExtensionHostServices
         return normalized;
     }
 
-    private void SaveKvDictLocked(string extensionId, Dictionary<string, ExtensionKvEntry> dict)
+    private static bool PruneExpiredKvEntriesLocked(Dictionary<string, ExtensionKvEntry> dict, long nowMs)
     {
+        List<string>? expiredKeys = null;
+        foreach (var kvp in dict)
+        {
+            if (kvp.Value.ExpiresAtMs is long exp && nowMs >= exp)
+            {
+                expiredKeys ??= new List<string>();
+                expiredKeys.Add(kvp.Key);
+            }
+        }
+
+        if (expiredKeys is null) return false;
+        foreach (string expired in expiredKeys)
+        {
+            dict.Remove(expired);
+        }
+        return true;
+    }
+
+    private static long ComputeKvBytesLocked(Dictionary<string, ExtensionKvEntry> dict, string? excludeKey)
+    {
+        long total = 0;
+        foreach (var kvp in dict)
+        {
+            if (excludeKey is not null && string.Equals(kvp.Key, excludeKey, StringComparison.Ordinal))
+            {
+                continue;
+            }
+            total += Encoding.UTF8.GetByteCount(kvp.Key);
+            total += Encoding.UTF8.GetByteCount(kvp.Value.Value ?? string.Empty);
+        }
+        return total;
+    }
+
+    private void ScheduleKvSaveLocked(string extensionId)
+    {
+        if (_disposed) return;
         string extDir = GetExtensionDirectory(extensionId);
         if (!Directory.Exists(extDir)) return;
-        string kvPath = Path.Combine(extDir, "kv.json");
-        try
+
+        if (!_kvWriters.TryGetValue(extensionId, out var writer))
         {
-            Persistence.Save(dict, kvPath);
+            string kvPath = Path.Combine(extDir, "kv.json");
+            writer = new DebouncedPersistence<Dictionary<string, ExtensionKvEntry>>(
+                kvPath,
+                snapshotFactory: () => SnapshotKvDict(extensionId),
+                debounce: DebouncedPersistence<Dictionary<string, ExtensionKvEntry>>.DefaultDebounce,
+                swallowExceptions: true);
+            _kvWriters[extensionId] = writer;
         }
-        catch
+
+        writer.Schedule();
+    }
+
+    private Dictionary<string, ExtensionKvEntry> SnapshotKvDict(string extensionId)
+    {
+        lock (_kvLock)
         {
-            // Best-effort KV persistence.
+            return _kvCache.TryGetValue(extensionId, out var dict)
+                ? new Dictionary<string, ExtensionKvEntry>(dict, StringComparer.Ordinal)
+                : new Dictionary<string, ExtensionKvEntry>(StringComparer.Ordinal);
         }
     }
 }

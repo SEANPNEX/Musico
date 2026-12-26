@@ -386,9 +386,9 @@ public sealed class GoogleDriveClient
             target = new GoogleDriveTarget(GoogleDriveTargetKind.Folder, trimmed, null);
         }
 
-        using var http = CloudHttpHelper.CreateClient(proxyUrl, _handler);
+        using var lease = CloudHttpHelper.AcquireClient(proxyUrl, _handler);
         var (title, entries) = await FetchSingleFolderCoreAsync(
-            http,
+            lease.Client,
             target.Id,
             target.ResourceKey,
             cookie,
@@ -409,7 +409,8 @@ public sealed class GoogleDriveClient
         CancellationToken ct = default)
     {
         var target = ParseInput(sourceUrl);
-        var http = CloudHttpHelper.CreateClient(proxyUrl, _handler);
+        var lease = CloudHttpHelper.AcquireClient(proxyUrl, _handler);
+        var http = lease.Client;
         bool keepHttpAlive = false;
 
         try
@@ -431,7 +432,7 @@ public sealed class GoogleDriveClient
                 target = resolvedTarget;
             }
 
-            var session = await StartFolderTreeSessionAsync(http, target, cookie, ct).ConfigureAwait(false);
+            var session = await StartFolderTreeSessionAsync(lease, target, cookie, ct).ConfigureAwait(false);
             keepHttpAlive = session.HasMoreSubfolders;
             return session;
         }
@@ -439,7 +440,7 @@ public sealed class GoogleDriveClient
         {
             if (!keepHttpAlive)
             {
-                http.Dispose();
+                lease.Dispose();
             }
         }
     }
@@ -524,11 +525,12 @@ public sealed class GoogleDriveClient
         bool HasParsedTrackNumber);
 
     private async Task<GoogleDriveInitialSession> StartFolderTreeSessionAsync(
-        HttpClient http,
+        PooledHttpClientLease lease,
         GoogleDriveTarget rootTarget,
         string? cookie,
         CancellationToken ct)
     {
+        var http = lease.Client;
         var gate = new object();
         var pendingQueue = new LinkedList<FolderWorkItem>();
         var visitedFolders = new HashSet<string>(StringComparer.Ordinal) { rootTarget.Id };
@@ -806,7 +808,7 @@ public sealed class GoogleDriveClient
             hasMoreSubfolders: true,
             traversalHandle: handle,
             continueRemaining: ContinueRemainingAsync,
-            disposeAction: http.Dispose);
+            disposeAction: lease.Dispose);
     }
 
     private static FolderWorkItem? DequeueNextFolderLocked(
@@ -1384,17 +1386,21 @@ public sealed class GoogleDriveClient
         }
     }
 
+    private static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(60);
+
     private static async Task<HttpResponseMessage> SendWithRetryAsync(
         HttpClient http,
         Func<HttpRequestMessage> requestFactory,
-        CancellationToken ct)
+        CancellationToken ct,
+        HttpCompletionOption completionOption = HttpCompletionOption.ResponseContentRead)
     {
         const int maxAttempts = 3;
         for (int attempt = 0; ; attempt++)
         {
             ct.ThrowIfCancellationRequested();
             using var req = requestFactory();
-            var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
+            using var reqTimeoutCts = CloudHttpHelper.CreateTimeoutCts(ct, DefaultRequestTimeout);
+            var resp = await http.SendAsync(req, completionOption, reqTimeoutCts.Token).ConfigureAwait(false);
             int code = (int)resp.StatusCode;
             if (attempt < maxAttempts - 1 && (resp.StatusCode == HttpStatusCode.TooManyRequests || code >= 500))
             {
@@ -1432,9 +1438,10 @@ public sealed class GoogleDriveClient
         // Try file view page first for title/filename metadata.
         try
         {
+            using var viewTimeoutCts = CloudHttpHelper.CreateTimeoutCts(ct, DefaultRequestTimeout);
             using var viewReq = CreateRequest(HttpMethod.Get, canonicalUrl, cookie);
-            using var viewResp = await http.SendAsync(viewReq, ct).ConfigureAwait(false);
-            string viewBody = await viewResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            using var viewResp = await http.SendAsync(viewReq, viewTimeoutCts.Token).ConfigureAwait(false);
+            string viewBody = await viewResp.Content.ReadAsStringAsync(viewTimeoutCts.Token).ConfigureAwait(false);
 
             ThrowIfAccessDeniedOrNotFound(viewResp, viewBody);
 
@@ -1472,15 +1479,16 @@ public sealed class GoogleDriveClient
             string probeUrl = BuildDownloadUrl("https://drive.usercontent.google.com/download", target.Id, target.ResourceKey, "t");
             try
             {
+                using var probeTimeoutCts = CloudHttpHelper.CreateTimeoutCts(ct, DefaultRequestTimeout);
                 using var probeReq = CreateRequest(HttpMethod.Get, probeUrl, cookie);
                 probeReq.Headers.Range = new RangeHeaderValue(0, 0);
-                using var probeResp = await http.SendAsync(probeReq, HttpCompletionOption.ResponseHeadersRead, ct)
+                using var probeResp = await http.SendAsync(probeReq, HttpCompletionOption.ResponseHeadersRead, probeTimeoutCts.Token)
                     .ConfigureAwait(false);
 
                 string? probeHtml = null;
                 if (IsHtmlResponse(probeResp))
                 {
-                    probeHtml = await probeResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                    probeHtml = await probeResp.Content.ReadAsStringAsync(probeTimeoutCts.Token).ConfigureAwait(false);
                 }
 
                 if (IsSignInResponse(probeResp, probeHtml) ||
@@ -1592,7 +1600,8 @@ public sealed class GoogleDriveClient
         string? fallbackExtension = null)
     {
         var (fileId, resourceKey) = DecodeRemoteTrackId(remoteTrackId);
-        using var http = CloudHttpHelper.CreateClient(proxyUrl, _handler);
+        using var lease = CloudHttpHelper.AcquireClient(proxyUrl, _handler);
+        var http = lease.Client;
 
         var oauthStream = await ResolveAuthorizedAudioStreamAsync(http, fileId, resourceKey, ct, fallbackExtension).ConfigureAwait(false);
         if (oauthStream is not null)
@@ -1612,14 +1621,15 @@ public sealed class GoogleDriveClient
         {
             try
             {
+                using var candidateTimeoutCts = CloudHttpHelper.CreateTimeoutCts(ct, DefaultRequestTimeout);
                 using var req = CreateRequest(HttpMethod.Get, candidateUrl, cookie);
                 req.Headers.Range = new RangeHeaderValue(0, 0);
-                using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
+                using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, candidateTimeoutCts.Token)
                     .ConfigureAwait(false);
 
                 bool isHtml = IsHtmlResponse(resp);
                 string? html = isHtml
-                    ? await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false)
+                    ? await resp.Content.ReadAsStringAsync(candidateTimeoutCts.Token).ConfigureAwait(false)
                     : null;
 
                 if (IsSignInResponse(resp, html))
@@ -1691,14 +1701,15 @@ public sealed class GoogleDriveClient
     {
         try
         {
+            using var confirmTimeoutCts = CloudHttpHelper.CreateTimeoutCts(ct, DefaultRequestTimeout);
             using var confirmReq = CreateRequest(HttpMethod.Get, confirmUrl, cookie);
             confirmReq.Headers.Range = new RangeHeaderValue(0, 0);
-            using var confirmResp = await http.SendAsync(confirmReq, HttpCompletionOption.ResponseHeadersRead, ct)
+            using var confirmResp = await http.SendAsync(confirmReq, HttpCompletionOption.ResponseHeadersRead, confirmTimeoutCts.Token)
                 .ConfigureAwait(false);
 
             bool confirmIsHtml = IsHtmlResponse(confirmResp);
             string? confirmHtml = confirmIsHtml
-                ? await confirmResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false)
+                ? await confirmResp.Content.ReadAsStringAsync(confirmTimeoutCts.Token).ConfigureAwait(false)
                 : null;
 
             if (IsSignInResponse(confirmResp, confirmHtml))
@@ -1862,9 +1873,6 @@ public sealed class GoogleDriveClient
             return (false, new List<GoogleDriveEntry>(), null);
         }
     }
-
-    private static bool HasDriveIvdPayload(string html) =>
-        ParseDriveIvdPage(html).HasValidPayload;
 
     private static string? ExtractDriveIvdJson(string html)
     {
@@ -2566,8 +2574,11 @@ public sealed class GoogleDriveClient
             return req;
         }
 
+        var completionOption = rangeProbe
+            ? HttpCompletionOption.ResponseHeadersRead
+            : HttpCompletionOption.ResponseContentRead;
         string activeToken = firstToken;
-        var resp = await SendWithRetryAsync(http, () => BuildReq(activeToken), ct).ConfigureAwait(false);
+        var resp = await SendWithRetryAsync(http, () => BuildReq(activeToken), ct, completionOption).ConfigureAwait(false);
         if (resp.StatusCode == HttpStatusCode.Unauthorized)
         {
             string? refreshed = await _oauthTokenProvider(true, ct).ConfigureAwait(false);
@@ -2575,7 +2586,7 @@ public sealed class GoogleDriveClient
             {
                 resp.Dispose();
                 activeToken = refreshed;
-                resp = await SendWithRetryAsync(http, () => BuildReq(activeToken), ct).ConfigureAwait(false);
+                resp = await SendWithRetryAsync(http, () => BuildReq(activeToken), ct, completionOption).ConfigureAwait(false);
             }
         }
         return (resp, activeToken);

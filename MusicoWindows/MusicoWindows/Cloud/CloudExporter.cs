@@ -82,7 +82,6 @@ public sealed class CloudExporter
     };
 
     private readonly CloudAudioCache _cloudCache;
-    private readonly GoogleDriveClient _googleDrive;
     private readonly CloudProviderRegistry _providerRegistry;
     private readonly ArtworkCache? _artworkCache;
     private readonly ExtensionStore? _extensions;
@@ -99,7 +98,6 @@ public sealed class CloudExporter
     {
         _cloudCache = cloudCache ?? throw new ArgumentNullException(nameof(cloudCache));
         _providerRegistry = providerRegistry ?? throw new ArgumentNullException(nameof(providerRegistry));
-        _googleDrive = _providerRegistry.GoogleDrive;
         _artworkCache = artworkCache;
         _extensions = extensions;
         _thumbnailCache = thumbnailCache ?? new CloudThumbnailCache(maxEntries: 16);

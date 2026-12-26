@@ -13,6 +13,8 @@ public sealed class LrclibClient
         PropertyNameCaseInsensitive = true
     };
 
+    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
+
     private readonly HttpMessageHandler? _customHandler;
     private readonly string _userAgent;
 
@@ -34,7 +36,8 @@ public sealed class LrclibClient
             throw CloudLyricsException.EmptyQuery();
         }
 
-        using var http = CloudHttpHelper.CreateClient(proxyUrl, _customHandler, TimeSpan.FromSeconds(15));
+        using var lease = CloudHttpHelper.AcquireClient(proxyUrl, _customHandler);
+        var http = lease.Client;
         var collected = new List<LrclibRecord>();
         var seenIds = new HashSet<int>();
 
@@ -138,9 +141,10 @@ public sealed class LrclibClient
         using var req = new HttpRequestMessage(HttpMethod.Get, url);
         req.Headers.TryAddWithoutValidation("User-Agent", _userAgent);
         req.Headers.TryAddWithoutValidation("Accept", "application/json");
+        using var timeoutCts = CloudHttpHelper.CreateTimeoutCts(ct, RequestTimeout);
         try
         {
-            return await http.SendAsync(req, ct).ConfigureAwait(false);
+            return await http.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

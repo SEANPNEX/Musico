@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -374,11 +375,38 @@ public static class CloudUrlClassifier
     }
 }
 
+internal readonly struct PooledHttpClientLease : IDisposable
+{
+    private readonly bool _ownsClient;
+
+    internal PooledHttpClientLease(HttpClient client, bool ownsClient)
+    {
+        Client = client;
+        _ownsClient = ownsClient;
+    }
+
+    public HttpClient Client { get; }
+
+    public void Dispose()
+    {
+        if (_ownsClient)
+        {
+            Client.Dispose();
+        }
+    }
+}
+
 internal static class CloudHttpHelper
 {
     public const int MaxExtensionRedirectHops = 10;
     public const int MaxExtensionBodyBytes = 8 * 1024 * 1024;
     public const int InlineBase64ThresholdBytes = 1024 * 1024;
+    internal static readonly TimeSpan PooledConnectionLifetime = TimeSpan.FromMinutes(5);
+
+    private readonly record struct PoolKey(string NormalizedProxyUrl, bool AllowAutoRedirect);
+
+    private static readonly ConcurrentDictionary<PoolKey, SocketsHttpHandler> PooledHandlers = new();
+    private static readonly ConcurrentDictionary<PoolKey, HttpClient> PooledClients = new();
 
     public static void ConfigureProxy(HttpClientHandler handler, string? proxyUrl)
     {
@@ -388,6 +416,70 @@ internal static class CloudHttpHelper
             handler.Proxy = new WebProxy(normalized);
             handler.UseProxy = true;
         }
+    }
+
+    private static SocketsHttpHandler GetOrCreatePooledHandler(string? proxyUrl, bool allowAutoRedirect)
+    {
+        string? normalized = CloudProxyUtils.NormalizeProxyUrl(proxyUrl);
+        var key = new PoolKey(normalized ?? string.Empty, allowAutoRedirect);
+        return PooledHandlers.GetOrAdd(key, static k =>
+        {
+            var handler = new SocketsHttpHandler
+            {
+                PooledConnectionLifetime = PooledConnectionLifetime,
+                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
+                AllowAutoRedirect = k.AllowAutoRedirect
+            };
+            if (!string.IsNullOrEmpty(k.NormalizedProxyUrl))
+            {
+                handler.Proxy = new WebProxy(k.NormalizedProxyUrl);
+                handler.UseProxy = true;
+            }
+            return handler;
+        });
+    }
+
+    private static HttpClient GetOrCreatePooledClient(string? proxyUrl, bool allowAutoRedirect)
+    {
+        string? normalized = CloudProxyUtils.NormalizeProxyUrl(proxyUrl);
+        var key = new PoolKey(normalized ?? string.Empty, allowAutoRedirect);
+        return PooledClients.GetOrAdd(key, static k =>
+        {
+            var handler = GetOrCreatePooledHandler(
+                string.IsNullOrEmpty(k.NormalizedProxyUrl) ? null : k.NormalizedProxyUrl,
+                k.AllowAutoRedirect);
+            return new HttpClient(handler, disposeHandler: false)
+            {
+                Timeout = Timeout.InfiniteTimeSpan
+            };
+        });
+    }
+
+    public static PooledHttpClientLease AcquireClient(
+        string? proxyUrl,
+        HttpMessageHandler? customHandler,
+        bool allowAutoRedirect = true)
+    {
+        if (customHandler is not null)
+        {
+            var customClient = new HttpClient(customHandler, disposeHandler: false)
+            {
+                Timeout = Timeout.InfiniteTimeSpan
+            };
+            return new PooledHttpClientLease(customClient, ownsClient: true);
+        }
+
+        return new PooledHttpClientLease(GetOrCreatePooledClient(proxyUrl, allowAutoRedirect), ownsClient: false);
+    }
+
+    public static CancellationTokenSource CreateTimeoutCts(CancellationToken ct, TimeSpan timeout)
+    {
+        var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (timeout > TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
+        {
+            linked.CancelAfter(timeout);
+        }
+        return linked;
     }
 
     public static HttpClient CreateClient(string? proxyUrl, HttpMessageHandler? customHandler, TimeSpan? timeout = null)
@@ -400,14 +492,8 @@ internal static class CloudHttpHelper
             };
         }
 
-        var handler = new HttpClientHandler
-        {
-            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
-            AllowAutoRedirect = true
-        };
-        ConfigureProxy(handler, proxyUrl);
-
-        return new HttpClient(handler, disposeHandler: true)
+        var handler = GetOrCreatePooledHandler(proxyUrl, allowAutoRedirect: true);
+        return new HttpClient(handler, disposeHandler: false)
         {
             Timeout = timeout ?? TimeSpan.FromSeconds(60)
         };
@@ -423,14 +509,8 @@ internal static class CloudHttpHelper
             };
         }
 
-        var handler = new HttpClientHandler
-        {
-            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
-            AllowAutoRedirect = false
-        };
-        ConfigureProxy(handler, proxyUrl);
-
-        return new HttpClient(handler, disposeHandler: true)
+        var handler = GetOrCreatePooledHandler(proxyUrl, allowAutoRedirect: false);
+        return new HttpClient(handler, disposeHandler: false)
         {
             Timeout = timeout ?? TimeSpan.FromSeconds(60)
         };
@@ -447,10 +527,10 @@ internal static class CloudHttpHelper
 
         int effectiveTimeoutMs = request.TimeoutMs > 0 ? Math.Min(request.TimeoutMs, 120_000) : 15_000;
         var timeoutSpan = TimeSpan.FromMilliseconds(effectiveTimeoutMs);
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        linkedCts.CancelAfter(timeoutSpan);
+        using var linkedCts = CreateTimeoutCts(ct, timeoutSpan);
 
-        using var http = CreateManualRedirectClient(proxyUrl, customHandler, Timeout.InfiniteTimeSpan);
+        using var lease = AcquireClient(proxyUrl, customHandler, allowAutoRedirect: false);
+        var http = lease.Client;
 
         string currentMethod = string.IsNullOrWhiteSpace(request.Method)
             ? "GET"
@@ -592,7 +672,7 @@ internal static class CloudHttpHelper
                     Headers = lowerHeaders,
                     SetCookies = ExtractSetCookies(resp),
                     Text = Encoding.UTF8.GetString(cappedBytes),
-                    BytesBase64 = request.ReturnBytes || cappedBytes.Length <= InlineBase64ThresholdBytes
+                    BytesBase64 = request.ReturnBytes
                         ? Convert.ToBase64String(cappedBytes)
                         : null
                 };

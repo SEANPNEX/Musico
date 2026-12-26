@@ -50,6 +50,7 @@ public sealed class CloudMetadataProbeSettingsStore
 public sealed class CloudMetadataProber : IDisposable
 {
     public const int MaxWorkers = 2;
+    private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(25);
 
     private readonly CloudProviderRegistry _providerRegistry;
     private readonly ExtensionStore? _extensions;
@@ -67,7 +68,6 @@ public sealed class CloudMetadataProber : IDisposable
     private readonly List<string> _pendingIds = new();
     private readonly HashSet<string> _queuedOrRunningIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _failedIds = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, HttpClient> _httpClients = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _disposeCts = new();
 
     private Guid? _priorityRootId;
@@ -408,14 +408,15 @@ public sealed class CloudMetadataProber : IDisposable
         string? proxy = provider.SupportsProxy && !string.IsNullOrWhiteSpace(root?.ProxyUrl)
             ? root.ProxyUrl
             : null;
-        var http = GetOrCreateHttpClient(proxy);
+        using var lease = CloudHttpHelper.AcquireClient(proxy, _httpHandler);
+        using var timeoutCts = CloudHttpHelper.CreateTimeoutCts(ct, ProbeTimeout);
 
         var probeResult = await AudioHeaderParser.ParseFromHttpRangeAsync(
-            http,
+            lease.Client,
             streamInfo.Url,
             streamInfo.Headers,
             knownFileSize: streamInfo.ContentLength ?? track.RemoteFileSize,
-            ct: ct).ConfigureAwait(false);
+            ct: timeoutCts.Token).ConfigureAwait(false);
 
         if (probeResult is null || !HasUsefulMetadata(probeResult.Metadata))
         {
@@ -449,27 +450,8 @@ public sealed class CloudMetadataProber : IDisposable
         return path.Replace('\\', '/').Trim().Trim('/');
     }
 
-    private HttpClient GetOrCreateHttpClient(string? proxyUrl)
-    {
-        string key = proxyUrl?.Trim() ?? string.Empty;
-        lock (_lock)
-        {
-            if (_httpClients.TryGetValue(key, out var existing))
-            {
-                return existing;
-            }
-            var created = CloudHttpHelper.CreateClient(
-                string.IsNullOrEmpty(key) ? null : key,
-                _httpHandler,
-                TimeSpan.FromSeconds(25));
-            _httpClients[key] = created;
-            return created;
-        }
-    }
-
     public void Dispose()
     {
-        List<HttpClient> clientsToDispose;
         lock (_lock)
         {
             if (_disposed) return;
@@ -479,17 +461,11 @@ public sealed class CloudMetadataProber : IDisposable
                 _queuedOrRunningIds.Remove(id);
             }
             _pendingIds.Clear();
-            clientsToDispose = _httpClients.Values.ToList();
-            _httpClients.Clear();
             _idleTcs?.TrySetResult(true);
             _idleTcs = null;
         }
 
         _disposeCts.Cancel();
         _disposeCts.Dispose();
-        foreach (var client in clientsToDispose)
-        {
-            client.Dispose();
-        }
     }
 }

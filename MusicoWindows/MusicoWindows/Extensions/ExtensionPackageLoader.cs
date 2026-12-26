@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
@@ -24,6 +25,12 @@ public static class ExtensionPackageLoader
     public const int MaxArchiveEntries = 512;
     public const long MaxUncompressedBytes = 32L * 1024 * 1024;
     private const long ValidationMemoryLimitBytes = 32_000_000;
+
+    private static readonly ConcurrentDictionary<string, object> InstallLocks =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Test-only hook to observe or inject failures into directory swap moves.</summary>
+    internal static Action<string, string>? DirectoryMoveOverride { get; set; }
 
     public static LoadedExtensionPackage LoadFromFile(string filePath)
     {
@@ -289,7 +296,7 @@ public static class ExtensionPackageLoader
         ExtensionManifest manifest;
         try
         {
-            var engine = CreateValidationEngine();
+            using var engine = CreateValidationEngine();
             ObjectInstance exports = EvaluateCommonJsModule(engine, scriptSource);
 
             JsValue manifestVal = exports.Get("manifest");
@@ -344,76 +351,132 @@ public static class ExtensionPackageLoader
             throw new ArgumentException("Target directory is required.", nameof(targetDirectory));
         }
 
-        string? parentDir = Path.GetDirectoryName(targetDirectory);
-        if (!string.IsNullOrEmpty(parentDir))
+        string normalizedTarget = Path.GetFullPath(targetDirectory)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        object installGate = InstallLocks.GetOrAdd(normalizedTarget, static _ => new object());
+
+        lock (installGate)
         {
-            Directory.CreateDirectory(parentDir);
-        }
-
-        string stagingDir = $"{targetDirectory}.staging.{Guid.NewGuid():N}";
-        try
-        {
-            Directory.CreateDirectory(stagingDir);
-
-            var indentedOptions = new JsonSerializerOptions(ExtensionJson.Options) { WriteIndented = true };
-            byte[] manifestJson = JsonSerializer.SerializeToUtf8Bytes(package.Manifest, indentedOptions);
-            File.WriteAllBytes(Path.Combine(stagingDir, "manifest.json"), manifestJson);
-
-            string entryRel = package.Manifest.EffectiveEntry.Replace('\\', '/').TrimStart('/');
-            string entryDest = Path.Combine(stagingDir, entryRel.Replace('/', Path.DirectorySeparatorChar));
-            string? entryDir = Path.GetDirectoryName(entryDest);
-            if (!string.IsNullOrEmpty(entryDir))
+            string? parentDir = Path.GetDirectoryName(normalizedTarget);
+            if (!string.IsNullOrEmpty(parentDir))
             {
-                Directory.CreateDirectory(entryDir);
-            }
-            File.WriteAllText(entryDest, package.EntryScriptSource, Encoding.UTF8);
-
-            if (package.IconBytes is { Length: > 0 })
-            {
-                File.WriteAllBytes(Path.Combine(stagingDir, "icon.png"), package.IconBytes);
+                Directory.CreateDirectory(parentDir);
             }
 
-            if (package.AdditionalFiles is not null)
+            string stagingDir = $"{normalizedTarget}.staging.{Guid.NewGuid():N}";
+            string backupDir = $"{normalizedTarget}.bak.{Guid.NewGuid():N}";
+            bool movedTargetToBackup = false;
+            bool movedStagingToTarget = false;
+
+            try
             {
-                foreach (var kvp in package.AdditionalFiles)
+                Directory.CreateDirectory(stagingDir);
+
+                var indentedOptions = new JsonSerializerOptions(ExtensionJson.Options) { WriteIndented = true };
+                byte[] manifestJson = JsonSerializer.SerializeToUtf8Bytes(package.Manifest, indentedOptions);
+                File.WriteAllBytes(Path.Combine(stagingDir, "manifest.json"), manifestJson);
+
+                string entryRel = package.Manifest.EffectiveEntry.Replace('\\', '/').TrimStart('/');
+                string entryDest = Path.Combine(stagingDir, entryRel.Replace('/', Path.DirectorySeparatorChar));
+                string? entryDir = Path.GetDirectoryName(entryDest);
+                if (!string.IsNullOrEmpty(entryDir))
                 {
-                    string safeRel = ValidateAndNormalizeEntryPath(kvp.Key, out bool isDir);
-                    if (isDir) continue;
-                    string dest = Path.Combine(stagingDir, safeRel.Replace('/', Path.DirectorySeparatorChar));
-                    string? destParent = Path.GetDirectoryName(dest);
-                    if (!string.IsNullOrEmpty(destParent))
+                    Directory.CreateDirectory(entryDir);
+                }
+                File.WriteAllText(entryDest, package.EntryScriptSource, Encoding.UTF8);
+
+                if (package.IconBytes is { Length: > 0 })
+                {
+                    File.WriteAllBytes(Path.Combine(stagingDir, "icon.png"), package.IconBytes);
+                }
+
+                if (package.AdditionalFiles is not null)
+                {
+                    foreach (var kvp in package.AdditionalFiles)
                     {
-                        Directory.CreateDirectory(destParent);
+                        string safeRel = ValidateAndNormalizeEntryPath(kvp.Key, out bool isDir);
+                        if (isDir) continue;
+                        string dest = Path.Combine(stagingDir, safeRel.Replace('/', Path.DirectorySeparatorChar));
+                        string? destParent = Path.GetDirectoryName(dest);
+                        if (!string.IsNullOrEmpty(destParent))
+                        {
+                            Directory.CreateDirectory(destParent);
+                        }
+                        File.WriteAllBytes(dest, kvp.Value);
                     }
-                    File.WriteAllBytes(dest, kvp.Value);
                 }
-            }
 
-            if (Directory.Exists(targetDirectory))
-            {
-                // Preserve existing kv.json across extension updates if present.
-                string existingKv = Path.Combine(targetDirectory, "kv.json");
-                if (File.Exists(existingKv))
+                if (Directory.Exists(normalizedTarget))
                 {
-                    File.Copy(existingKv, Path.Combine(stagingDir, "kv.json"), overwrite: true);
+                    // Preserve existing kv.json across extension updates if present.
+                    string existingKv = Path.Combine(normalizedTarget, "kv.json");
+                    if (File.Exists(existingKv))
+                    {
+                        File.Copy(existingKv, Path.Combine(stagingDir, "kv.json"), overwrite: true);
+                    }
+
+                    MoveDirectory(normalizedTarget, backupDir);
+                    movedTargetToBackup = true;
                 }
-                Directory.Delete(targetDirectory, recursive: true);
+
+                MoveDirectory(stagingDir, normalizedTarget);
+                movedStagingToTarget = true;
+            }
+            catch
+            {
+                if (movedTargetToBackup && !movedStagingToTarget)
+                {
+                    try
+                    {
+                        if (!Directory.Exists(normalizedTarget) && Directory.Exists(backupDir))
+                        {
+                            Directory.Move(backupDir, normalizedTarget);
+                        }
+                    }
+                    catch
+                    {
+                        // Best-effort rollback; keep backupDir if rollback cannot complete.
+                    }
+                }
+
+                try
+                {
+                    if (!movedStagingToTarget && Directory.Exists(stagingDir))
+                    {
+                        Directory.Delete(stagingDir, recursive: true);
+                    }
+                }
+                catch
+                {
+                    // Best-effort staging cleanup.
+                }
+
+                throw;
             }
 
-            Directory.Move(stagingDir, targetDirectory);
+            if (movedTargetToBackup && Directory.Exists(backupDir))
+            {
+                try { Directory.Delete(backupDir, recursive: true); } catch { /* best effort */ }
+            }
         }
-        catch
+    }
+
+    private static void MoveDirectory(string sourceDirName, string destDirName)
+    {
+        var hook = DirectoryMoveOverride;
+        if (hook is not null)
         {
-            try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, recursive: true); } catch { /* best effort */ }
-            throw;
+            hook(sourceDirName, destDirName);
+            return;
         }
+        Directory.Move(sourceDirName, destDirName);
     }
 
     private static void ValidateScriptExports(ExtensionManifest manifest, string scriptSource)
     {
         try
         {
-            var engine = CreateValidationEngine();
+            using var engine = CreateValidationEngine();
             ObjectInstance exports = EvaluateCommonJsModule(engine, scriptSource);
             AssertRequiredHooks(exports, manifest);
         }

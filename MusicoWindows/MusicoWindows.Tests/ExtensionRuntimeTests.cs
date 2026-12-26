@@ -339,6 +339,7 @@ public sealed class ExtensionRuntimeTests
         Assert.Equal(["https://edge2.cdn.fixture.test/audio/t1.mp3"], stream.FallbackUrls);
 
         // Reload ExtensionStore from disk: state, settings, and kv survive restart
+        store.FlushKv();
         var reloadedStore = new ExtensionStore(stateDir, handler, runtime);
         var reloaded = reloadedStore.GetById(imported.Id);
         Assert.NotNull(reloaded);
@@ -830,11 +831,25 @@ public sealed class ExtensionRuntimeTests
 
         Assert.Equal(200, resp.Status);
         Assert.Equal("https://next.example.com/2", resp.FinalUrl);
-        Assert.NotNull(resp.BytesBase64); // <= 1 MB includes bytesBase64 automatically
+        Assert.Null(resp.BytesBase64); // BytesBase64 is omitted unless ReturnBytes == true
         Assert.Equal(2, seenHeadersPerRequest.Count);
         Assert.True(seenHeadersPerRequest[0].HasCookie && seenHeadersPerRequest[0].HasAuth);
         Assert.False(seenHeadersPerRequest[1].HasCookie);
         Assert.False(seenHeadersPerRequest[1].HasAuth);
+
+        // ReturnBytes == true populates BytesBase64 for small payloads
+        var smallWithBytes = await CloudHttpHelper.SendExtensionRequestAsync(
+            new ExtensionHttpRequest
+            {
+                Method = "GET",
+                Url = "https://next.example.com/2",
+                ReturnBytes = true
+            },
+            allowed,
+            customHandler: handler);
+        Assert.Equal(200, smallWithBytes.Status);
+        Assert.NotNull(smallWithBytes.BytesBase64);
+        Assert.Equal(smallWithBytes.Text, Encoding.UTF8.GetString(Convert.FromBase64String(smallWithBytes.BytesBase64!)));
 
         // Max 10 redirect hops enforced
         var tooManyEx = await Assert.ThrowsAsync<CloudServiceException>(() =>

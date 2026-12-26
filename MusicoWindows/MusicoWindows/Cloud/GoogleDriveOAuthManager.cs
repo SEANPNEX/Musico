@@ -89,16 +89,31 @@ public sealed class DpapiGoogleDriveOAuthStorage : IGoogleDriveOAuthStorage
     {
         lock (_lock)
         {
+            string tempPath = $"{_filePath}.{Guid.NewGuid():N}.tmp";
             try
             {
+                string? dir = Path.GetDirectoryName(_filePath);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+
                 byte[] plain = JsonSerializer.SerializeToUtf8Bytes(record);
                 byte[] stored = OperatingSystem.IsWindows()
                     ? ProtectedData.Protect(plain, null, DataProtectionScope.CurrentUser)
                     : plain;
-                File.WriteAllBytes(_filePath, stored);
+
+                using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+                {
+                    fs.Write(stored, 0, stored.Length);
+                    fs.Flush(flushToDisk: true);
+                }
+
+                File.Move(tempPath, _filePath, overwrite: true);
             }
             catch
             {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { /* best-effort cleanup */ }
                 // Ignore persistence errors
             }
         }
@@ -482,18 +497,21 @@ public sealed class GoogleDriveOAuthManager
         return PostTokenRequestAsync(list, handler, ct);
     }
 
+    private static readonly TimeSpan OAuthHttpTimeout = TimeSpan.FromSeconds(60);
+
     private static async Task<GoogleDriveTokenResponse> PostTokenRequestAsync(
         List<KeyValuePair<string, string>> formParams,
         HttpMessageHandler? handler,
         CancellationToken ct)
     {
-        using var http = CloudHttpHelper.CreateClient(null, handler);
+        using var lease = CloudHttpHelper.AcquireClient(null, handler);
+        using var timeoutCts = CloudHttpHelper.CreateTimeoutCts(ct, OAuthHttpTimeout);
         using var req = new HttpRequestMessage(HttpMethod.Post, TokenEndpoint)
         {
             Content = new FormUrlEncodedContent(formParams)
         };
-        using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
-        string jsonText = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        using var resp = await lease.Client.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
+        string jsonText = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
 
         using var doc = string.IsNullOrWhiteSpace(jsonText) ? null : JsonDocument.Parse(jsonText);
         if (doc is not null && doc.RootElement.ValueKind == JsonValueKind.Object)
@@ -539,12 +557,13 @@ public sealed class GoogleDriveOAuthManager
     {
         try
         {
-            using var http = CloudHttpHelper.CreateClient(null, handler);
+            using var lease = CloudHttpHelper.AcquireClient(null, handler);
+            using var timeoutCts = CloudHttpHelper.CreateTimeoutCts(ct, OAuthHttpTimeout);
             using var req = new HttpRequestMessage(HttpMethod.Get, UserInfoEndpoint);
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-            using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
+            using var resp = await lease.Client.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode) return null;
-            string jsonText = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            string jsonText = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(jsonText);
             if (doc.RootElement.TryGetProperty("email", out var emailEl) &&
                 emailEl.ValueKind == JsonValueKind.String)

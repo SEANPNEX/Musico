@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -14,6 +13,7 @@ namespace MusicoWindows.Cloud;
 /// </summary>
 public static class CloudStreamResolver
 {
+    public const int MaxCacheEntries = 512;
     private static readonly TimeSpan DefaultUrlCacheTtl = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan ExpirySafetyMargin = TimeSpan.FromSeconds(30);
 
@@ -28,7 +28,143 @@ public static class CloudStreamResolver
 
     private sealed record CachedStreamEntry(CloudAudioStream Stream, DateTimeOffset ExpiresAtUtc);
 
-    private static readonly ConditionalWeakTable<CloudProviderRegistry, ConcurrentDictionary<StreamCacheKey, CachedStreamEntry>> CacheByRegistry = new();
+    private sealed class StreamLruCache
+    {
+        private readonly object _lock = new();
+        private readonly Dictionary<StreamCacheKey, LinkedListNode<(StreamCacheKey Key, CachedStreamEntry Entry)>> _map = new();
+        private readonly LinkedList<(StreamCacheKey Key, CachedStreamEntry Entry)> _lru = new();
+
+        public int Count
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _map.Count;
+                }
+            }
+        }
+
+        public bool TryGet(StreamCacheKey key, DateTimeOffset now, out CloudAudioStream? stream)
+        {
+            lock (_lock)
+            {
+                if (!_map.TryGetValue(key, out var node))
+                {
+                    stream = null;
+                    return false;
+                }
+
+                if (node.Value.Entry.ExpiresAtUtc <= now)
+                {
+                    _lru.Remove(node);
+                    _map.Remove(key);
+                    stream = null;
+                    return false;
+                }
+
+                _lru.Remove(node);
+                _lru.AddFirst(node);
+                stream = node.Value.Entry.Stream;
+                return true;
+            }
+        }
+
+        public void Set(StreamCacheKey key, CachedStreamEntry entry, DateTimeOffset now)
+        {
+            lock (_lock)
+            {
+                PurgeExpiredLocked(now);
+
+                if (entry.ExpiresAtUtc <= now)
+                {
+                    RemoveLocked(key);
+                    return;
+                }
+
+                if (_map.TryGetValue(key, out var existing))
+                {
+                    _lru.Remove(existing);
+                    _map.Remove(key);
+                }
+
+                var node = _lru.AddFirst((key, entry));
+                _map[key] = node;
+
+                while (_map.Count > MaxCacheEntries && _lru.Last is { } oldest)
+                {
+                    _lru.RemoveLast();
+                    _map.Remove(oldest.Value.Key);
+                }
+            }
+        }
+
+        public void Remove(StreamCacheKey key)
+        {
+            lock (_lock)
+            {
+                RemoveLocked(key);
+            }
+        }
+
+        public void RemoveByRemoteTrackId(string remoteTrackId)
+        {
+            lock (_lock)
+            {
+                var node = _lru.First;
+                while (node is not null)
+                {
+                    var next = node.Next;
+                    if (string.Equals(node.Value.Key.RemoteTrackId, remoteTrackId, StringComparison.Ordinal))
+                    {
+                        _lru.Remove(node);
+                        _map.Remove(node.Value.Key);
+                    }
+                    node = next;
+                }
+            }
+        }
+
+        public void Clear()
+        {
+            lock (_lock)
+            {
+                _map.Clear();
+                _lru.Clear();
+            }
+        }
+
+        private void RemoveLocked(StreamCacheKey key)
+        {
+            if (_map.Remove(key, out var existing))
+            {
+                _lru.Remove(existing);
+            }
+        }
+
+        private void PurgeExpiredLocked(DateTimeOffset now)
+        {
+            var node = _lru.First;
+            while (node is not null)
+            {
+                var next = node.Next;
+                if (node.Value.Entry.ExpiresAtUtc <= now)
+                {
+                    _lru.Remove(node);
+                    _map.Remove(node.Value.Key);
+                }
+                node = next;
+            }
+        }
+    }
+
+    private static readonly ConditionalWeakTable<CloudProviderRegistry, StreamLruCache> CacheByRegistry = new();
+
+    internal static int GetCacheCount(CloudProviderRegistry registry)
+    {
+        ArgumentNullException.ThrowIfNull(registry);
+        return CacheByRegistry.TryGetValue(registry, out var cache) ? cache.Count : 0;
+    }
 
     public static ICloudSourceProvider? GetProvider(
         CloudProviderRegistry registry,
@@ -131,15 +267,9 @@ public static class CloudStreamResolver
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(track);
         if (string.IsNullOrWhiteSpace(track.RemoteTrackId)) return;
-        if (!CacheByRegistry.TryGetValue(registry, out var dict)) return;
+        if (!CacheByRegistry.TryGetValue(registry, out var cache)) return;
 
-        foreach (var key in dict.Keys)
-        {
-            if (string.Equals(key.RemoteTrackId, track.RemoteTrackId, StringComparison.Ordinal))
-            {
-                dict.TryRemove(key, out _);
-            }
-        }
+        cache.RemoveByRemoteTrackId(track.RemoteTrackId);
     }
 
     public static async Task<CloudAudioStream> ResolveAsync(
@@ -189,10 +319,10 @@ public static class CloudStreamResolver
             ProxyUrl: proxy ?? string.Empty);
 
         if (!forceRefresh &&
-            cache.TryGetValue(cacheKey, out var cached) &&
-            cached.ExpiresAtUtc > DateTimeOffset.UtcNow)
+            cache.TryGet(cacheKey, DateTimeOffset.UtcNow, out var cachedStream) &&
+            cachedStream is not null)
         {
-            return cached.Stream;
+            return cachedStream;
         }
 
         var resolved = await provider.ResolveAudioStreamAsync(
@@ -211,16 +341,16 @@ public static class CloudStreamResolver
             DateTimeOffset safeExpiry = explicitExpiry - ExpirySafetyMargin;
             if (safeExpiry > now)
             {
-                cache[cacheKey] = new CachedStreamEntry(resolved, safeExpiry);
+                cache.Set(cacheKey, new CachedStreamEntry(resolved, safeExpiry), now);
             }
             else
             {
-                cache.TryRemove(cacheKey, out _);
+                cache.Remove(cacheKey);
             }
         }
         else
         {
-            cache[cacheKey] = new CachedStreamEntry(resolved, now + DefaultUrlCacheTtl);
+            cache.Set(cacheKey, new CachedStreamEntry(resolved, now + DefaultUrlCacheTtl), now);
         }
         return resolved;
     }

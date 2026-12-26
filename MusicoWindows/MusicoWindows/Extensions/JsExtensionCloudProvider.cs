@@ -117,19 +117,7 @@ public sealed class JsExtensionCloudProvider : ICloudSourceProvider
         return new CloudCanHandleResult(res.Matched, res.NormalizedUrl, res.RemoteId, res.Kind);
     }
 
-    public string? TryExtractRemoteId(string url)
-    {
-        if (string.IsNullOrWhiteSpace(url)) return null;
-        try
-        {
-            var match = Task.Run(() => TryMatchAsync(url, url, CancellationToken.None)).GetAwaiter().GetResult();
-            return match.Matched ? match.RemoteId : null;
-        }
-        catch
-        {
-            return null;
-        }
-    }
+    public string? TryExtractRemoteId(string url) => null;
 
     public async Task<CloudPlaylistResult> FetchPlaylistAsync(
         string sourceUrl,
