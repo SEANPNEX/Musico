@@ -22,10 +22,32 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.musico.audio.PlaybackProgress
 import com.musico.ui.components.formatTime
 import com.musico.ui.theme.LocalReduceMotion
 import com.musico.ui.theme.MusicoMotion
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.max
+
+@Composable
+fun PlaybackScrubber(
+    progressFlow: StateFlow<PlaybackProgress>,
+    enabled: Boolean,
+    onSeek: (Double) -> Unit,
+    modifier: Modifier = Modifier,
+    inline: Boolean = false
+) {
+    val progress by progressFlow.collectAsStateWithLifecycle()
+    PlaybackScrubber(
+        currentTimeSec = progress.currentTimeSec,
+        durationSec = progress.durationSec,
+        enabled = enabled,
+        onSeek = onSeek,
+        modifier = modifier,
+        inline = inline,
+    )
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

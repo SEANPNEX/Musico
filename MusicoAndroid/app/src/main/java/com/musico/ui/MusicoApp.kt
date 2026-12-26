@@ -326,6 +326,7 @@ private fun MusicoAppContent(
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 MiniPlayer(
                                     playerState = miniPlayerState,
+                                    progressFlow = playerController.progress,
                                     artworkCache = libraryStore.artwork,
                                     onTogglePlayPause = { playerController.togglePlayPause() },
                                     onNext = { playerController.next() },
@@ -579,6 +580,7 @@ private fun MusicoAppContent(
                     ) {
                         MiniPlayer(
                             playerState = miniPlayerState,
+                            progressFlow = playerController.progress,
                             artworkCache = libraryStore.artwork,
                             onTogglePlayPause = { playerController.togglePlayPause() },
                             onNext = { playerController.next() },

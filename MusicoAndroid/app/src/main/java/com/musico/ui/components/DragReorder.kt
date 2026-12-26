@@ -61,6 +61,8 @@ class DragReorderState<T>(
     internal var pendingCommitToken by mutableIntStateOf(0)
         private set
 
+    private var lastSyncedSource: List<T>? = null
+
     val isDragging: Boolean
         get() = activeUid != null
 
@@ -69,6 +71,7 @@ class DragReorderState<T>(
 
     fun syncSource(source: List<T>, keyOf: (T) -> String) {
         if (activeUid != null) return
+        if (source === lastSyncedSource && pendingCommitKeys == null) return
         val incomingKeys = source.map(keyOf)
         val pending = pendingCommitKeys
         if (pending != null) {
@@ -106,6 +109,7 @@ class DragReorderState<T>(
                     items[idx].value == source[idx]
             }
         ) {
+            lastSyncedSource = source
             return
         }
 
@@ -115,6 +119,7 @@ class DragReorderState<T>(
             items = items.mapIndexed { idx, existing ->
                 existing.copy(originalIndex = idx, value = source[idx])
             }
+            lastSyncedSource = source
             return
         }
 
@@ -129,6 +134,7 @@ class DragReorderState<T>(
                 value = value,
             )
         }
+        lastSyncedSource = source
     }
 
     fun startDrag(uid: String) {
@@ -201,6 +207,7 @@ class DragReorderState<T>(
         }
         if (moved && uidPresent) {
             val keyOf = keyOfProvider()
+            lastSyncedSource = null
             pendingCommitKeys = snapshot.map { keyOf(it.value) }
             pendingCommitToken += 1
             onCommitProvider().invoke(snapshot)
@@ -212,6 +219,7 @@ class DragReorderState<T>(
         val mutable = items.toMutableList()
         val moved = mutable.removeAt(fromIndex)
         mutable.add(toIndex, moved)
+        lastSyncedSource = null
         items = mutable
     }
 
@@ -225,6 +233,7 @@ class DragReorderState<T>(
     internal fun clearPendingCommitIfMatching(token: Int) {
         if (pendingCommitToken == token) {
             pendingCommitKeys = null
+            lastSyncedSource = null
         }
     }
 

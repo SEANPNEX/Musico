@@ -185,8 +185,7 @@ fun PlayerBar(
                     }
 
                     PlaybackScrubber(
-                        currentTimeSec = playerState.currentTimeSec,
-                        durationSec = playerState.durationSec,
+                        progressFlow = playerController.progress,
                         enabled = track != null,
                         onSeek = { playerController.seek(it) },
                         inline = true

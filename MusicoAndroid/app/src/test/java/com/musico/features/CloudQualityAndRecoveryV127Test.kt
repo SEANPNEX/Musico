@@ -543,7 +543,7 @@ class CloudQualityAndRecoveryV127Test {
             assertEquals("highest", controller.state.value.currentStreamQualityId)
             assertEquals("FLAC", controller.state.value.currentStreamQualityLabel)
             assertEquals(42.5, engine.currentTimeSec, 0.01)
-            assertEquals(42.5, controller.state.value.currentTimeSec, 0.01)
+            assertEquals(42.5, controller.progress.value.currentTimeSec, 0.01)
             assertEquals("https://cdn.pq.test/rt1/highest.m4a", engine.loadedStreamUrls.last())
 
             // Root default streamQualityId was NOT mutated

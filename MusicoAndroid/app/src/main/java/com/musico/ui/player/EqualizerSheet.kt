@@ -37,6 +37,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -310,9 +311,11 @@ private fun VerticalBandSlider(
     val trackColor = MaterialTheme.colorScheme.surfaceVariant
     val tickColor = MaterialTheme.colorScheme.outlineVariant
     val density = LocalDensity.current
+    val currentOnValueChange by rememberUpdatedState(onValueChange)
+    val currentValue by rememberUpdatedState(value)
 
     fun yToValue(y: Float, heightPx: Float): Float {
-        if (heightPx <= 0f) return value
+        if (heightPx <= 0f) return currentValue
         val clamped = y.coerceIn(0f, heightPx)
         val raw = min + (1f - clamped / heightPx) * (max - min)
         return ((raw * 2f).roundToInt() / 2f).coerceIn(min, max)
@@ -323,14 +326,14 @@ private fun VerticalBandSlider(
             .pointerInput(enabled) {
                 if (!enabled) return@pointerInput
                 detectTapGestures { offset ->
-                    onValueChange(yToValue(offset.y, size.height.toFloat()))
+                    currentOnValueChange(yToValue(offset.y, size.height.toFloat()))
                 }
             }
             .pointerInput(enabled) {
                 if (!enabled) return@pointerInput
                 detectVerticalDragGestures { change, _ ->
                     change.consume()
-                    onValueChange(yToValue(change.position.y, size.height.toFloat()))
+                    currentOnValueChange(yToValue(change.position.y, size.height.toFloat()))
                 }
             }
     ) {

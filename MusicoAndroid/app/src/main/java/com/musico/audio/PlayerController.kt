@@ -17,6 +17,7 @@ import com.musico.cloud.CloudSourceException
 import com.musico.cloud.CloudStreamPurpose
 import com.musico.cloud.CloudStreamResolver
 import com.musico.cloud.ResolvedStream
+import com.musico.core.CoalescingJsonWriter
 import com.musico.core.Persistence
 import com.musico.model.EqSettings
 import com.musico.model.PlayQueue
@@ -38,6 +39,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -61,11 +63,14 @@ data class RemovedQueueEntry(
     val wasPlaying: Boolean,
 )
 
+data class PlaybackProgress(
+    val currentTimeSec: Double = 0.0,
+    val durationSec: Double = 0.0,
+)
+
 data class PlayerUiState(
     val currentTrack: Track? = null,
     val isPlaying: Boolean = false,
-    val durationSec: Double = 0.0,
-    val currentTimeSec: Double = 0.0,
     val errorMessage: String? = null,
     val playbackError: PlaybackError? = null,
     val sleepMode: SleepMode = SleepMode.Off,
@@ -89,11 +94,17 @@ class PlayerController(
     private val engine: AudioPlaybackEngine,
     private val settingsFile: File,
     private val cloudResolver: CloudStreamResolver = CloudStreamResolver(),
+    settingsPersistenceDebounceMs: Long = 0L,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val _state: MutableStateFlow<PlayerUiState>
     val state: StateFlow<PlayerUiState>
+
+    private val _progress = MutableStateFlow(PlaybackProgress())
+    val progress: StateFlow<PlaybackProgress> = _progress.asStateFlow()
+
+    private val settingsWriter: CoalescingJsonWriter<EqSettings>
 
     private var listenedSec = 0.0
     private var playCounted = false
@@ -115,7 +126,6 @@ class PlayerController(
     private var currentStreamHeaders: Map<String, String> = emptyMap()
     private var currentStreamMetadata: MediaMetadata? = null
     private var currentStreamExpiresAtEpochMs: Long = 0L
-    private var currentStreamLoadedAtEpochMs: Long = 0L
     private var pausedAtEpochMs: Long = 0L
     private var streamNeedsReloadOnResume: Boolean = false
     private var localRetryCount: Int = 0
@@ -131,11 +141,17 @@ class PlayerController(
         engine.applyEq(loadedEq)
         _state = MutableStateFlow(PlayerUiState(eq = loadedEq))
         state = _state.asStateFlow()
+        settingsWriter = CoalescingJsonWriter(
+            file = settingsFile,
+            debounceMs = settingsPersistenceDebounceMs,
+            snapshotProvider = { _state.value.eq },
+            writeFn = { value, target -> Persistence.save(value, target) },
+        )
 
         engine.onTrackEnded = { trackDidEnd() }
         engine.onDurationChanged = { dur ->
             if (dur > 0.0) {
-                _state.value = _state.value.copy(durationSec = dur)
+                _progress.update { it.copy(durationSec = dur) }
             }
         }
         engine.onIsPlayingChanged = { playing ->
@@ -149,7 +165,7 @@ class PlayerController(
                     streamNeedsReloadOnResume = false
                 }
                 if (_state.value.isPlaying != playing) {
-                    _state.value = _state.value.copy(isPlaying = playing)
+                    _state.update { it.copy(isPlaying = playing) }
                 }
             }
         }
@@ -165,12 +181,14 @@ class PlayerController(
                 if (current?.isCloud == true) {
                     streamNeedsReloadOnResume = true
                 }
-                _state.value = _state.value.copy(
-                    isPlaying = false,
-                    isLoadingCloud = false,
-                    isCloudAutoplayPending = false,
-                    currentTimeSec = resumePos,
-                )
+                _progress.update { it.copy(currentTimeSec = resumePos) }
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        isLoadingCloud = false,
+                        isCloudAutoplayPending = false,
+                    )
+                }
                 stopTicker()
             } else if (current != null && current.isCloud) {
                 var loadedFallback = false
@@ -183,7 +201,7 @@ class PlayerController(
                         val attemptOk = runCatching {
                             engine.unload()
                             engine.loadStream(nextUrl, currentStreamHeaders, metadata)
-                            val dur = _state.value.durationSec
+                            val dur = _progress.value.durationSec
                             if (resumePos > 0.0 && (dur <= 0.0 || resumePos < dur - 1.0)) {
                                 engine.seekTo(resumePos)
                             }
@@ -195,13 +213,15 @@ class PlayerController(
                                 stopTicker()
                             }
                             isLoaded = true
-                            _state.value = _state.value.copy(
-                                isPlaying = shouldPlay,
-                                isLoadingCloud = false,
-                                isCloudAutoplayPending = false,
-                                errorMessage = null,
-                                playbackError = null,
-                            )
+                            _state.update {
+                                it.copy(
+                                    isPlaying = shouldPlay,
+                                    isLoadingCloud = false,
+                                    isCloudAutoplayPending = false,
+                                    errorMessage = null,
+                                    playbackError = null,
+                                )
+                            }
                         }.isSuccess
                         if (attemptOk) {
                             loadedFallback = true
@@ -225,14 +245,16 @@ class PlayerController(
                     engine.unload()
                     isLoaded = false
                     streamNeedsReloadOnResume = true
-                    _state.value = _state.value.copy(
-                        isPlaying = false,
-                        isLoadingCloud = false,
-                        isCloudAutoplayPending = false,
-                        currentTimeSec = resumePos,
-                        errorMessage = message,
-                        playbackError = PlaybackError.EngineError(message),
-                    )
+                    _progress.update { it.copy(currentTimeSec = resumePos) }
+                    _state.update {
+                        it.copy(
+                            isPlaying = false,
+                            isLoadingCloud = false,
+                            isCloudAutoplayPending = false,
+                            errorMessage = message,
+                            playbackError = PlaybackError.EngineError(message),
+                        )
+                    }
                     stopTicker()
                 }
             } else {
@@ -243,14 +265,16 @@ class PlayerController(
                 if (!recoveredLocal) {
                     engine.unload()
                     isLoaded = false
-                    _state.value = _state.value.copy(
-                        isPlaying = false,
-                        isLoadingCloud = false,
-                        isCloudAutoplayPending = false,
-                        currentTimeSec = resumePos,
-                        errorMessage = message,
-                        playbackError = PlaybackError.EngineError(message),
-                    )
+                    _progress.update { it.copy(currentTimeSec = resumePos) }
+                    _state.update {
+                        it.copy(
+                            isPlaying = false,
+                            isLoadingCloud = false,
+                            isCloudAutoplayPending = false,
+                            errorMessage = message,
+                            playbackError = PlaybackError.EngineError(message),
+                        )
+                    }
                     stopTicker()
                 }
             }
@@ -276,7 +300,6 @@ class PlayerController(
         currentStreamHeaders = emptyMap()
         currentStreamMetadata = null
         currentStreamExpiresAtEpochMs = 0L
-        currentStreamLoadedAtEpochMs = 0L
     }
 
     fun shutdown() {
@@ -289,6 +312,7 @@ class PlayerController(
         stopTicker()
         sleepJob?.cancel()
         sleepJob = null
+        settingsWriter.close()
         mediaControllerFuture?.let { future ->
             runCatching { MediaController.releaseFuture(future) }
         }
@@ -299,7 +323,7 @@ class PlayerController(
         engine.onIsPlayingChanged = null
         engine.onPlaybackError = null
         engine.unload()
-        _state.value = _state.value.copy(isPlaying = false, isCloudAutoplayPending = false)
+        _state.update { it.copy(isPlaying = false, isCloudAutoplayPending = false) }
         scope.cancel()
     }
 
@@ -355,18 +379,18 @@ class PlayerController(
     }
 
     private fun bestCurrentPosition(): Double {
-        val stateVal = _state.value
+        val progressVal = _progress.value
         val candidate = if (isLoaded && !engine.needsReloadToPlay) {
             val engTime = engine.currentTimeSec
-            if (engTime > 0.0 || stateVal.currentTimeSec == 0.0) engTime else stateVal.currentTimeSec
-        } else if (stateVal.currentTimeSec > 0.0) {
-            stateVal.currentTimeSec
+            if (engTime > 0.0 || progressVal.currentTimeSec == 0.0) engTime else progressVal.currentTimeSec
+        } else if (progressVal.currentTimeSec > 0.0) {
+            progressVal.currentTimeSec
         } else {
             queues.active.positionSec
         }
         if (!candidate.isFinite()) return 0.0
         val clamped = candidate.coerceAtLeast(0.0)
-        return if (stateVal.durationSec > 0.0) clamped.coerceAtMost(stateVal.durationSec) else clamped
+        return if (progressVal.durationSec > 0.0) clamped.coerceAtMost(progressVal.durationSec) else clamped
     }
 
     private fun shouldRefreshCloudStreamOnResume(): Boolean {
@@ -404,14 +428,18 @@ class PlayerController(
         val id = queues.active.currentTrackId ?: return false
         val track = library.track(id) ?: return false
 
-        _state.value = _state.value.copy(
-            currentTrack = track,
-            durationSec = track.durationSec,
+        _progress.value = PlaybackProgress(
             currentTimeSec = 0.0,
-            currentStreamQualityLabel = null,
-            currentStreamQualityId = null,
-            availableStreamQualities = emptyList(),
+            durationSec = track.durationSec,
         )
+        _state.update {
+            it.copy(
+                currentTrack = track,
+                currentStreamQualityLabel = null,
+                currentStreamQualityId = null,
+                availableStreamQualities = emptyList(),
+            )
+        }
 
         val uri = library.uriFor(track)
         val localFile = if (uri == null) library.localFileFor(track) else null
@@ -452,14 +480,18 @@ class PlayerController(
                 stopTicker()
             }
 
-            _state.value = _state.value.copy(
-                currentTrack = track,
-                durationSec = resolvedDur,
+            _progress.value = PlaybackProgress(
                 currentTimeSec = currentPos,
-                isPlaying = autoplay,
-                isLoadingCloud = false,
-                isCloudAutoplayPending = false,
+                durationSec = resolvedDur,
             )
+            _state.update {
+                it.copy(
+                    currentTrack = track,
+                    isPlaying = autoplay,
+                    isLoadingCloud = false,
+                    isCloudAutoplayPending = false,
+                )
+            }
         } finally {
             suppressTransientNotPlaying = prevSuppress
         }
@@ -554,17 +586,21 @@ class PlayerController(
             }
         }
 
-        _state.value = _state.value.copy(
-            currentTrack = track,
-            durationSec = track.durationSec,
+        _progress.value = PlaybackProgress(
             currentTimeSec = positionSec.coerceAtLeast(0.0),
-            isPlaying = false,
-            isLoadingCloud = true,
-            isCloudAutoplayPending = autoplay,
-            currentStreamQualityLabel = initialTargetLabel,
-            currentStreamQualityId = initialTargetQualityId,
-            availableStreamQualities = initialQualities,
+            durationSec = track.durationSec,
         )
+        _state.update {
+            it.copy(
+                currentTrack = track,
+                isPlaying = false,
+                isLoadingCloud = true,
+                isCloudAutoplayPending = autoplay,
+                currentStreamQualityLabel = initialTargetLabel,
+                currentStreamQualityId = initialTargetQualityId,
+                availableStreamQualities = initialQualities,
+            )
+        }
 
         cloudLoadJob = scope.launch {
             val root = library.rootFor(track)
@@ -652,7 +688,6 @@ class PlayerController(
                         }
                         isLoaded = true
                         currentStreamExpiresAtEpochMs = stream.expiresAtEpochMs
-                        currentStreamLoadedAtEpochMs = clockMs()
                         streamNeedsReloadOnResume = false
                         if (autoplay) pausedAtEpochMs = 0L
                         listenedSec = 0.0
@@ -685,17 +720,21 @@ class PlayerController(
                                 }
                         }
 
-                        _state.value = _state.value.copy(
-                            currentTrack = effectiveTrack,
-                            durationSec = resolvedDur,
+                        _progress.value = PlaybackProgress(
                             currentTimeSec = currentPos,
-                            isPlaying = autoplay,
-                            isLoadingCloud = false,
-                            isCloudAutoplayPending = false,
-                            currentStreamQualityLabel = qualityLabel,
-                            currentStreamQualityId = actualQualityId,
-                            availableStreamQualities = availableQualities,
+                            durationSec = resolvedDur,
                         )
+                        _state.update {
+                            it.copy(
+                                currentTrack = effectiveTrack,
+                                isPlaying = autoplay,
+                                isLoadingCloud = false,
+                                isCloudAutoplayPending = false,
+                                currentStreamQualityLabel = qualityLabel,
+                                currentStreamQualityId = actualQualityId,
+                                availableStreamQualities = availableQualities,
+                            )
+                        }
                     } finally {
                         suppressTransientNotPlaying = prevSuppress
                     }
@@ -793,7 +832,7 @@ class PlayerController(
         val cleanId = qualityId.trim()
         if (available.none { it.id == cleanId }) return
 
-        val resumePos = (if (isLoaded) engine.currentTimeSec else _state.value.currentTimeSec).coerceAtLeast(0.0)
+        val resumePos = (if (isLoaded) engine.currentTimeSec else _progress.value.currentTimeSec).coerceAtLeast(0.0)
         val shouldPlay = isActiveOrLoadingToPlay
         trackQualityOverrides[current.id] = cleanId
         cloudRetryCount = 0
@@ -817,17 +856,18 @@ class PlayerController(
         engine.unload()
         stopTicker()
         isLoaded = false
-        _state.value = _state.value.copy(
-            currentTrack = null,
-            isPlaying = false,
-            isLoadingCloud = false,
-            isCloudAutoplayPending = false,
-            durationSec = 0.0,
-            currentTimeSec = 0.0,
-            currentStreamQualityLabel = null,
-            currentStreamQualityId = null,
-            availableStreamQualities = emptyList(),
-        )
+        _progress.value = PlaybackProgress()
+        _state.update {
+            it.copy(
+                currentTrack = null,
+                isPlaying = false,
+                isLoadingCloud = false,
+                isCloudAutoplayPending = false,
+                currentStreamQualityLabel = null,
+                currentStreamQualityId = null,
+                availableStreamQualities = emptyList(),
+            )
+        }
     }
 
     fun play(ids: List<String>, startAt: Int) {
@@ -896,39 +936,47 @@ class PlayerController(
     }
 
     fun onFolderAdded(folderName: String, trackIds: List<String>) {
-        val active = queues.active
-        if (trackIds.isNotEmpty() && active.name == folderName) {
-            val currentId = active.currentTrackId
-            if (currentId != null && currentId in trackIds && (isLoaded || _state.value.isLoadingCloud || _state.value.isPlaying)) {
-                if (active.trackIds != trackIds) {
-                    val nextIndex = trackIds.indexOf(currentId)
-                    queues.update(active.id) { queue ->
-                        queue.copy(
-                            trackIds = trackIds.toList(),
-                            currentIndex = nextIndex,
-                        ).withShuffle(queue.shuffle)
+        scope.launch {
+            val active = queues.active
+            if (trackIds.isNotEmpty() && active.name == folderName) {
+                val currentId = active.currentTrackId
+                if (currentId != null && currentId in trackIds && (isLoaded || _state.value.isLoadingCloud || _state.value.isPlaying)) {
+                    if (active.trackIds != trackIds) {
+                        val nextIndex = trackIds.indexOf(currentId)
+                        queues.update(active.id) { queue ->
+                            queue.copy(
+                                trackIds = trackIds.toList(),
+                                currentIndex = nextIndex,
+                            ).withShuffle(queue.shuffle)
+                        }
                     }
+                    return@launch
                 }
-                return
             }
-        }
-        val (_, wasActive) = queues.createOrReplaceQueue(
-            name = folderName,
-            trackIds = trackIds,
-            startAt = 0,
-        )
-        if (wasActive) {
-            if (trackIds.isEmpty()) {
-                clearPlayback()
-            } else {
-                startCurrent(autoplay = isActiveOrLoadingToPlay)
+            val (_, wasActive) = queues.createOrReplaceQueue(
+                name = folderName,
+                trackIds = trackIds,
+                startAt = 0,
+            )
+            if (wasActive) {
+                if (trackIds.isEmpty()) {
+                    clearPlayback()
+                } else {
+                    startCurrent(autoplay = isActiveOrLoadingToPlay)
+                }
             }
         }
     }
 
-    private fun onTrackUpdated(updatedTrack: Track) {
-        if (_state.value.currentTrack?.id == updatedTrack.id) {
-            _state.value = _state.value.copy(currentTrack = updatedTrack)
+    internal fun onTrackUpdated(updatedTrack: Track) {
+        scope.launch {
+            _state.update { current ->
+                if (current.currentTrack?.id == updatedTrack.id) {
+                    current.copy(currentTrack = updatedTrack)
+                } else {
+                    current
+                }
+            }
         }
     }
 
@@ -1056,11 +1104,13 @@ class PlayerController(
         engine.pause()
         stopTicker()
         val nowPos = engine.currentTimeSec
-        _state.value = _state.value.copy(
-            isPlaying = false,
-            isCloudAutoplayPending = false,
-            currentTimeSec = nowPos,
-        )
+        _progress.update { it.copy(currentTimeSec = nowPos) }
+        _state.update {
+            it.copy(
+                isPlaying = false,
+                isCloudAutoplayPending = false,
+            )
+        }
         persistPosition()
     }
 
@@ -1092,7 +1142,7 @@ class PlayerController(
         engine.seekTo(timeSec)
         val clamped = timeSec.coerceAtLeast(0.0)
         queues.setActivePosition(clamped)
-        _state.value = _state.value.copy(currentTimeSec = clamped)
+        _progress.update { it.copy(currentTimeSec = clamped) }
     }
 
     fun jump(index: Int) {
@@ -1126,7 +1176,7 @@ class PlayerController(
             markedRecent = true
             history.markStarted(track.id)
         }
-        val dur = _state.value.durationSec
+        val dur = _progress.value.durationSec
         if (!playCounted && dur > 0.0 && listenedSec >= dur / 2.0) {
             countPlay(track)
         }
@@ -1160,10 +1210,8 @@ class PlayerController(
             engine.pause()
             engine.seekTo(0.0)
             stopTicker()
-            _state.value = _state.value.copy(
-                isPlaying = false,
-                currentTimeSec = 0.0,
-            )
+            _progress.update { it.copy(currentTimeSec = 0.0) }
+            _state.update { it.copy(isPlaying = false) }
             persistPosition()
         }
     }
@@ -1322,31 +1370,42 @@ class PlayerController(
         )
     }
 
-    private fun tracksRemoved(ids: Set<String>) {
-        val currentRemoved = _state.value.currentTrack?.id?.let { it in ids } ?: false
-        val wasPlaying = isActiveOrLoadingToPlay
-        ids.forEach { trackQualityOverrides.remove(it) }
-        queues.removeTracks(ids)
-        history.removeTracks(ids)
-        if (currentRemoved) {
-            startCurrent(autoplay = wasPlaying)
+    internal fun tracksRemoved(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        scope.launch {
+            val currentRemoved = _state.value.currentTrack?.id?.let { it in ids } ?: false
+            val wasPlaying = isActiveOrLoadingToPlay
+            ids.forEach { trackQualityOverrides.remove(it) }
+            queues.removeTracks(ids)
+            history.removeTracks(ids)
+            if (currentRemoved) {
+                startCurrent(autoplay = wasPlaying)
+            }
         }
     }
 
     fun tracksRemapped(idMap: Map<String, String>) {
         if (idMap.isEmpty()) return
-        for ((oldId, newId) in idMap) {
-            trackQualityOverrides.remove(oldId)?.let { q ->
-                trackQualityOverrides.putIfAbsent(newId, q)
+        scope.launch {
+            for ((oldId, newId) in idMap) {
+                trackQualityOverrides.remove(oldId)?.let { q ->
+                    trackQualityOverrides.putIfAbsent(newId, q)
+                }
             }
-        }
-        queues.remapTracks(idMap)
-        history.remapTracks(idMap)
-        val current = _state.value.currentTrack
-        val mappedCurrentId = current?.id?.let { idMap[it] }
-        if (mappedCurrentId != null) {
-            library.track(mappedCurrentId)?.let { updated ->
-                _state.value = _state.value.copy(currentTrack = updated)
+            queues.remapTracks(idMap)
+            history.remapTracks(idMap)
+            val current = _state.value.currentTrack
+            val mappedCurrentId = current?.id?.let { idMap[it] }
+            if (mappedCurrentId != null) {
+                library.track(mappedCurrentId)?.let { updated ->
+                    _state.update { stateVal ->
+                        if (stateVal.currentTrack?.id == current.id) {
+                            stateVal.copy(currentTrack = updated)
+                        } else {
+                            stateVal
+                        }
+                    }
+                }
             }
         }
     }
@@ -1354,12 +1413,12 @@ class PlayerController(
     fun setSleep(mode: SleepMode) {
         sleepJob?.cancel()
         sleepJob = null
-        _state.value = _state.value.copy(sleepMode = mode)
+        _state.update { it.copy(sleepMode = mode) }
         if (mode is SleepMode.Until) {
             sleepJob = scope.launch {
                 val delayMs = max(0L, mode.targetEpochMs - System.currentTimeMillis())
                 delay(delayMs)
-                _state.value = _state.value.copy(sleepMode = SleepMode.Off)
+                _state.update { it.copy(sleepMode = SleepMode.Off) }
                 pause()
             }
         }
@@ -1367,12 +1426,16 @@ class PlayerController(
 
     fun updateEq(eq: EqSettings) {
         engine.applyEq(eq)
-        _state.value = _state.value.copy(eq = eq)
-        runCatching { Persistence.save(eq, settingsFile) }
+        _state.update { it.copy(eq = eq) }
+        settingsWriter.scheduleSave()
+    }
+
+    fun flushSettings() {
+        settingsWriter.flush(force = false)
     }
 
     fun clearError() {
-        _state.value = _state.value.copy(errorMessage = null, playbackError = null)
+        _state.update { it.copy(errorMessage = null, playbackError = null) }
     }
 
     fun restore() {
@@ -1380,23 +1443,31 @@ class PlayerController(
         val track = library.track(id) ?: return
         if (track.isCloud) {
             isLoaded = false
-            _state.value = _state.value.copy(
-                currentTrack = track,
-                durationSec = track.durationSec,
+            _progress.value = PlaybackProgress(
                 currentTimeSec = queues.active.positionSec.coerceAtLeast(0.0),
-                isPlaying = false,
+                durationSec = track.durationSec,
             )
+            _state.update {
+                it.copy(
+                    currentTrack = track,
+                    isPlaying = false,
+                )
+            }
             return
         }
         loadCurrent(autoplay = false, positionSec = queues.active.positionSec)
     }
 
     fun persistPosition(flush: Boolean = true) {
-        if (!isLoaded) return
-        queues.setActivePosition(engine.currentTimeSec)
+        if (isLoaded) {
+            queues.setActivePosition(engine.currentTimeSec)
+        }
         if (flush) {
-            queues.save()
-            history.save()
+            if (isLoaded) {
+                queues.save()
+                history.save()
+            }
+            flushSettings()
         }
     }
 
@@ -1410,7 +1481,8 @@ class PlayerController(
             }
             if (_state.value.isPlaying) {
                 stopTicker()
-                _state.value = _state.value.copy(isPlaying = false, currentTimeSec = pos)
+                _progress.update { it.copy(currentTimeSec = pos) }
+                _state.update { it.copy(isPlaying = false) }
             }
         }
     }
@@ -1424,13 +1496,14 @@ class PlayerController(
                 streamNeedsReloadOnResume = true
             }
             stopTicker()
-            _state.value = _state.value.copy(isPlaying = false, currentTimeSec = pos)
+            _progress.update { it.copy(currentTimeSec = pos) }
+            _state.update { it.copy(isPlaying = false) }
             return
         }
         if (!_state.value.isPlaying) return
         val pos = engine.currentTimeSec
-        val dur = if (engine.durationSec > 0.0) engine.durationSec else _state.value.durationSec
-        _state.value = _state.value.copy(
+        val dur = if (engine.durationSec > 0.0) engine.durationSec else _progress.value.durationSec
+        _progress.value = PlaybackProgress(
             currentTimeSec = pos,
             durationSec = dur,
         )

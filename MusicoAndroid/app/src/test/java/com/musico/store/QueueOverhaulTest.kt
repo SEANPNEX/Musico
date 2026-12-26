@@ -278,7 +278,7 @@ class QueueOverhaulTest {
         controller.restoreToQueue(currentEntry)
         assertEquals(ids, queueStore.active.trackIds)
         assertEquals(ids[1], controller.state.value.currentTrack?.id)
-        assertEquals(33.0, controller.state.value.currentTimeSec, 0.0001)
+        assertEquals(33.0, controller.progress.value.currentTimeSec, 0.0001)
         assertTrue(controller.state.value.isPlaying)
     }
 }

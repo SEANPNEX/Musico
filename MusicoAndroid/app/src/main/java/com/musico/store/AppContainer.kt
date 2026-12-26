@@ -122,6 +122,7 @@ class AppContainer(context: Context) {
         engine = audioEngine,
         settingsFile = File(stateDir, "settings.json"),
         cloudResolver = cloudStreamResolver,
+        settingsPersistenceDebounceMs = PERSISTENCE_DEBOUNCE_MS,
     ).also { controller ->
         libraryStore.onTracksRemapped = { idMap ->
             controller.tracksRemapped(idMap)
@@ -147,10 +148,16 @@ class AppContainer(context: Context) {
         }
     }
 
+    fun onTrimMemory(level: Int) {
+        artworkCache.onTrimMemory(level)
+        cloudThumbnailCache.onTrimMemory(level)
+    }
+
     fun flushPersistence() {
         libraryStore.flushPersistence()
         queueStore.flushPersistence()
         historyStore.save()
+        playerController.flushSettings()
     }
 
     companion object {

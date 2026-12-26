@@ -20,6 +20,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -27,15 +28,19 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.musico.audio.PlaybackProgress
 import com.musico.audio.PlayerUiState
 import com.musico.core.ArtworkCache
 import com.musico.i18n.LocalStrings
 import com.musico.ui.components.ArtworkImage
 import com.musico.ui.theme.LocalHasBackgroundImage
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun MiniPlayer(
     playerState: PlayerUiState,
+    progressFlow: StateFlow<PlaybackProgress>,
     artworkCache: ArtworkCache,
     onTogglePlayPause: () -> Unit,
     onNext: () -> Unit,
@@ -46,8 +51,6 @@ fun MiniPlayer(
     val strings = LocalStrings.current
     val haptic = LocalHapticFeedback.current
     val track = playerState.currentTrack ?: return
-    val duration = playerState.durationSec.coerceAtLeast(0.01)
-    val progress = (playerState.currentTimeSec / duration).toFloat().coerceIn(0f, 1f)
 
     Surface(
         modifier = modifier
@@ -62,22 +65,10 @@ fun MiniPlayer(
         tonalElevation = if (LocalHasBackgroundImage.current) 0.dp else 3.dp
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            if (playerState.isLoadingCloud) {
-                LinearProgressIndicator(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.dp),
-                    trackColor = MaterialTheme.colorScheme.surfaceVariant
-                )
-            } else {
-                LinearProgressIndicator(
-                    progress = { progress },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.dp),
-                    trackColor = MaterialTheme.colorScheme.surfaceVariant
-                )
-            }
+            MiniPlayerProgressBar(
+                isLoadingCloud = playerState.isLoadingCloud,
+                progressFlow = progressFlow,
+            )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -127,5 +118,31 @@ fun MiniPlayer(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun MiniPlayerProgressBar(
+    isLoadingCloud: Boolean,
+    progressFlow: StateFlow<PlaybackProgress>,
+) {
+    if (isLoadingCloud) {
+        LinearProgressIndicator(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(2.dp),
+            trackColor = MaterialTheme.colorScheme.surfaceVariant
+        )
+    } else {
+        val playbackProgress by progressFlow.collectAsStateWithLifecycle()
+        val duration = playbackProgress.durationSec.coerceAtLeast(0.01)
+        val fraction = (playbackProgress.currentTimeSec / duration).toFloat().coerceIn(0f, 1f)
+        LinearProgressIndicator(
+            progress = { fraction },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(2.dp),
+            trackColor = MaterialTheme.colorScheme.surfaceVariant
+        )
     }
 }

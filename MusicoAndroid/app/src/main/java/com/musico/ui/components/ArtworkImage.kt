@@ -23,14 +23,26 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.musico.core.ArtworkCache
 import com.musico.core.CloudThumbnailCache
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 val LocalThumbnailCache = staticCompositionLocalOf<CloudThumbnailCache?> { null }
+
+private data class ArtworkRequestKey(
+    val artworkKey: String?,
+    val remoteArtworkUrl: String?,
+    val targetPx: Int,
+    val artworkCache: ArtworkCache,
+    val thumbnailCache: CloudThumbnailCache?,
+)
+
+private data class KeyedBitmap(
+    val requestKey: ArtworkRequestKey,
+    val bitmap: Bitmap?,
+)
 
 @Composable
 fun rememberArtworkBitmap(
@@ -38,36 +50,44 @@ fun rememberArtworkBitmap(
     artworkCache: ArtworkCache,
     remoteArtworkUrl: String? = null,
     thumbnailCache: CloudThumbnailCache? = LocalThumbnailCache.current,
+    targetPx: Int = 0,
 ): Bitmap? {
-    val cached = remember(artworkKey, remoteArtworkUrl, artworkCache, thumbnailCache) {
+    val resolvedTargetPx = targetPx.coerceAtLeast(0)
+    val requestKey = remember(artworkKey, remoteArtworkUrl, resolvedTargetPx, artworkCache, thumbnailCache) {
+        ArtworkRequestKey(
+            artworkKey = artworkKey,
+            remoteArtworkUrl = remoteArtworkUrl,
+            targetPx = resolvedTargetPx,
+            artworkCache = artworkCache,
+            thumbnailCache = thumbnailCache,
+        )
+    }
+    val cached = remember(requestKey) {
         when {
-            artworkKey != null -> artworkCache.peekMemory(artworkKey)
+            artworkKey != null -> artworkCache.peekMemory(artworkKey, resolvedTargetPx)
             !remoteArtworkUrl.isNullOrBlank() && thumbnailCache != null ->
-                thumbnailCache.peek(remoteArtworkUrl)
+                thumbnailCache.peek(remoteArtworkUrl, resolvedTargetPx)
             else -> null
         }
     }
-    val bitmap by produceState<Bitmap?>(
-        initialValue = cached,
-        key1 = artworkKey,
-        key2 = remoteArtworkUrl,
-        key3 = thumbnailCache,
+    val loadedState by produceState(
+        initialValue = KeyedBitmap(requestKey, cached),
+        key1 = requestKey,
     ) {
         if (cached != null) {
-            value = cached
+            value = KeyedBitmap(requestKey, cached)
             return@produceState
         }
-        value = when {
-            artworkKey != null -> withContext(Dispatchers.IO) {
-                artworkCache.bitmap(artworkKey)
-            }
-            !remoteArtworkUrl.isNullOrBlank() && thumbnailCache != null -> {
-                thumbnailCache.load(remoteArtworkUrl)
-            }
+        value = KeyedBitmap(requestKey, null)
+        val loaded = when {
+            artworkKey != null -> artworkCache.loadBitmap(artworkKey, resolvedTargetPx)
+            !remoteArtworkUrl.isNullOrBlank() && thumbnailCache != null ->
+                thumbnailCache.load(remoteArtworkUrl, targetPx = resolvedTargetPx)
             else -> null
         }
+        value = KeyedBitmap(requestKey, loaded)
     }
-    return bitmap
+    return cached ?: loadedState.takeIf { it.requestKey == requestKey }?.bitmap
 }
 
 @Composable
@@ -81,11 +101,16 @@ fun ArtworkImage(
     thumbnailCache: CloudThumbnailCache? = LocalThumbnailCache.current,
     fallbackIcon: ImageVector = Icons.Rounded.MusicNote,
 ) {
+    val density = LocalDensity.current
+    val targetPx = remember(size, density) {
+        size?.let { with(density) { it.roundToPx() } } ?: 0
+    }
     val bitmap = rememberArtworkBitmap(
         artworkKey = artworkKey,
         artworkCache = artworkCache,
         remoteArtworkUrl = remoteArtworkUrl,
         thumbnailCache = thumbnailCache,
+        targetPx = targetPx,
     )
 
     val sizedModifier = if (size != null) {
@@ -102,8 +127,9 @@ fun ArtworkImage(
     ) {
         val loaded = bitmap
         if (loaded != null) {
+            val imageBitmap = remember(loaded) { loaded.asImageBitmap() }
             Image(
-                bitmap = loaded.asImageBitmap(),
+                bitmap = imageBitmap,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()

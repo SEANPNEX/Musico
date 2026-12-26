@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -43,17 +42,14 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -81,6 +77,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.musico.audio.PlaybackProgress
 import com.musico.audio.PlayerController
 import com.musico.audio.PlayerUiState
 import com.musico.core.LyricsStore
@@ -93,9 +90,7 @@ import com.musico.model.Lyrics
 import com.musico.model.LyricsSource
 import com.musico.store.LibraryStore
 import com.musico.ui.LocalShowMessage
-import com.musico.ui.LocalSnackbarHost
 import com.musico.ui.components.ArtworkImage
-import com.musico.ui.components.MusicoSnackbarHost
 import com.musico.ui.components.EmptyState
 import com.musico.ui.theme.AppearanceSettings
 import com.musico.ui.theme.LocalReduceMotion
@@ -106,56 +101,12 @@ import com.musico.ui.theme.MusicoMotion
 import com.musico.ui.theme.ThemeStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun LyricsSheet(
-    libraryStore: LibraryStore,
-    lyricsStore: LyricsStore,
-    playerController: PlayerController,
-    playerState: PlayerUiState,
-    onPickLyricsFile: ((Uri) -> Unit) -> Unit,
-    onDismiss: () -> Unit,
-    cloudLyricsService: CloudLyricsService? = null,
-    extensionStore: ExtensionStore? = null,
-) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val snackbarHostState = LocalSnackbarHost.current
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
-        scrimColor = Color.Black.copy(alpha = 0.45f),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding(),
-        ) {
-            LyricsContent(
-                libraryStore = libraryStore,
-                lyricsStore = lyricsStore,
-                playerController = playerController,
-                playerState = playerState,
-                onPickLyricsFile = onPickLyricsFile,
-                cloudLyricsService = cloudLyricsService,
-                extensionStore = extensionStore,
-                embedded = false,
-                onDone = onDismiss,
-                modifier = Modifier.fillMaxWidth()
-            )
-            if (snackbarHostState != null) {
-                MusicoSnackbarHost(
-                    hostState = snackbarHostState,
-                    modifier = Modifier.align(Alignment.BottomCenter),
-                )
-            }
-        }
-    }
-}
 
 @Composable
 fun LyricsContent(
@@ -502,7 +453,7 @@ fun LyricsContent(
         } else if (lyrics.isTimed) {
             TimedLyricsList(
                 lyrics = lyrics,
-                currentTimeSec = playerState.currentTimeSec,
+                progressFlow = playerController.progress,
                 fontSize = appearance.lyricsFontSize,
                 alignment = appearance.lyricsAlignment,
                 reduceMotion = reduceMotion,
@@ -562,7 +513,7 @@ fun LyricsContent(
 @Composable
 private fun TimedLyricsList(
     lyrics: Lyrics,
-    currentTimeSec: Double,
+    progressFlow: StateFlow<PlaybackProgress>,
     fontSize: LyricsFontSize,
     alignment: LyricsAlignment,
     reduceMotion: Boolean,
@@ -570,7 +521,11 @@ private fun TimedLyricsList(
     modifier: Modifier = Modifier
 ) {
     val strings = LocalStrings.current
-    val activeIndex = lyrics.lineIndexAt(currentTimeSec)
+    val activeIndex by remember(lyrics, progressFlow) {
+        progressFlow
+            .map { lyrics.lineIndexAt(it.currentTimeSec) }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = lyrics.lineIndexAt(progressFlow.value.currentTimeSec))
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var isUserScrollingPaused by remember { mutableStateOf(false) }
@@ -596,11 +551,12 @@ private fun TimedLyricsList(
     }
 
     LaunchedEffect(activeIndex, isUserScrollingPaused) {
-        if (!isUserScrollingPaused && activeIndex != null && activeIndex in lyrics.lines.indices) {
+        val idx = activeIndex
+        if (!isUserScrollingPaused && idx != null && idx in lyrics.lines.indices) {
             if (reduceMotion) {
-                listState.scrollToItem(activeIndex, scrollOffset = -180)
+                listState.scrollToItem(idx, scrollOffset = -180)
             } else {
-                listState.animateScrollToItem(activeIndex, scrollOffset = -180)
+                listState.animateScrollToItem(idx, scrollOffset = -180)
             }
         }
     }

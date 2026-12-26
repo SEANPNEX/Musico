@@ -892,8 +892,7 @@ private fun PlayerControlsPane(
                 }
 
                 PlaybackScrubber(
-                    currentTimeSec = playerState.currentTimeSec,
-                    durationSec = playerState.durationSec,
+                    progressFlow = playerController.progress,
                     enabled = true,
                     onSeek = { playerController.seek(it) }
                 )

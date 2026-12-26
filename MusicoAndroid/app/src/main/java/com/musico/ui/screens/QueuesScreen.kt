@@ -70,11 +70,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.musico.audio.PlaybackProgress
 import com.musico.audio.PlayerController
 import com.musico.audio.PlayerUiState
 import com.musico.i18n.AppStrings
@@ -103,6 +106,9 @@ import com.musico.ui.theme.musicoListItemColors
 import com.musico.ui.theme.musicoScaffoldContainerColor
 import com.musico.ui.theme.musicoScaffoldContentColor
 import com.musico.ui.theme.musicoTopAppBarColors
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -341,13 +347,6 @@ fun QueuesContent(
         }
     }
     val isViewingPlayingQueue = viewed.id == queueState.activeId
-    val viewedSummary = queueSummaryText(
-        queue = viewed,
-        isActive = isViewingPlayingQueue,
-        activePositionSec = playerState.currentTimeSec,
-        libraryStore = libraryStore,
-        strings = strings,
-    )
 
     Column(modifier = modifier) {
         LazyRow(
@@ -437,12 +436,13 @@ fun QueuesContent(
                                 ),
                             )
                         }
-                        Text(
-                            text = viewedSummary,
+                        QueueSummaryText(
+                            queue = viewed,
+                            isActive = isViewingPlayingQueue,
+                            progressFlow = playerController.progress,
+                            libraryStore = libraryStore,
                             style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     Spacer(Modifier.width(10.dp))
@@ -733,6 +733,7 @@ fun QueuesContent(
             queueState = queueState,
             libraryStore = libraryStore,
             playerState = playerState,
+            progressFlow = playerController.progress,
             onSelectQueue = { queueId ->
                 queueStore.selectViewedQueue(queueId)
                 showQueueSwitcher = false
@@ -785,12 +786,51 @@ private fun queueSummaryText(
     }
 }
 
+@Composable
+private fun QueueSummaryText(
+    queue: PlayQueue,
+    isActive: Boolean,
+    progressFlow: StateFlow<PlaybackProgress>,
+    libraryStore: LibraryStore,
+    style: TextStyle,
+    color: Color = Color.Unspecified,
+    modifier: Modifier = Modifier,
+) {
+    val strings = LocalStrings.current
+    val positionSec = if (isActive) {
+        val sec by remember(progressFlow) {
+            progressFlow
+                .map { it.currentTimeSec.toInt() }
+                .distinctUntilChanged()
+        }.collectAsStateWithLifecycle(initialValue = progressFlow.value.currentTimeSec.toInt())
+        sec.toDouble()
+    } else {
+        queue.positionSec
+    }
+    val summary = queueSummaryText(
+        queue = queue,
+        isActive = isActive,
+        activePositionSec = positionSec,
+        libraryStore = libraryStore,
+        strings = strings,
+    )
+    Text(
+        text = summary,
+        style = style,
+        color = color,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier,
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun QueueSwitcherSheet(
     queueState: QueueUiState,
     libraryStore: LibraryStore,
     playerState: PlayerUiState,
+    progressFlow: StateFlow<PlaybackProgress>,
     onSelectQueue: (String) -> Unit,
     onCreateQueue: () -> Unit,
     onRenameQueue: (PlayQueue) -> Unit,
@@ -848,13 +888,6 @@ private fun QueueSwitcherSheet(
                     val isViewed = queue.id == queueState.viewedId
                     val isPlayingQueue = queue.id == queueState.activeId
                     var rowMenuExpanded by remember(queue.id) { mutableStateOf(false) }
-                    val summary = queueSummaryText(
-                        queue = queue,
-                        isActive = isPlayingQueue,
-                        activePositionSec = playerState.currentTimeSec,
-                        libraryStore = libraryStore,
-                        strings = strings,
-                    )
                     val containerColor = if (isViewed) {
                         MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
                     } else {
@@ -906,11 +939,12 @@ private fun QueueSwitcherSheet(
                             )
                         },
                         supportingContent = {
-                            Text(
-                                text = summary,
+                            QueueSummaryText(
+                                queue = queue,
+                                isActive = isPlayingQueue,
+                                progressFlow = progressFlow,
+                                libraryStore = libraryStore,
                                 style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
                             )
                         },
                         trailingContent = {
