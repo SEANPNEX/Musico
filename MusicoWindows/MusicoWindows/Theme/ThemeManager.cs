@@ -23,6 +23,7 @@ public static class ThemeManager
 
     private static ResourceDictionary? _currentThemeDict;
     private static ResourceDictionary? _overlayThemeDict;
+    private static bool? _loadedBaseIsDark;
     private static bool _listeningToSystem;
     private static AppearanceStore? _store;
 
@@ -253,6 +254,8 @@ public static class ThemeManager
     public static string? ResolveBackgroundImagePath() =>
         _store?.ResolveBackgroundImagePath(CurrentSettings);
 
+    public static void FlushPendingSave() => _store?.Flush();
+
     public static void ApplyBackdrop(Window window)
     {
         var args = ResolveBackdropArgs();
@@ -344,17 +347,13 @@ public static class ThemeManager
     private static void ApplyAppearance(Application app, AppearanceSettings settings, bool save)
     {
         AppearanceStore store = EnsureStore();
-        AppearanceSettings resolved = save ? store.Save(settings) : settings.Normalize();
+        AppearanceSettings resolved = save ? store.SaveDebounced(settings) : settings.Normalize();
         CurrentSettings = resolved;
 
         bool hasBgImage = !string.IsNullOrEmpty(store.ResolveBackgroundImagePath(resolved));
         ThemePalette palette = ColorMath.BuildPalette(resolved, ReadWindowsAppsUseLightTheme(), hasBgImage);
         CurrentPalette = palette;
         IsDark = palette.IsDark;
-
-        var uri = new Uri(palette.IsDark ? DarkResourceUri : LightResourceUri, UriKind.Absolute);
-        var baseDict = new ResourceDictionary { Source = uri };
-        var overlayDict = BuildOverlayDictionary(palette);
 
         var merged = app.Resources.MergedDictionaries;
         if (_overlayThemeDict != null)
@@ -363,23 +362,34 @@ public static class ThemeManager
             _overlayThemeDict = null;
         }
 
-        if (_currentThemeDict != null)
+        if (_currentThemeDict is null || _loadedBaseIsDark != palette.IsDark)
         {
-            merged.Remove(_currentThemeDict);
-        }
-        else
-        {
-            var existing = merged.FirstOrDefault(d =>
-                d.Source != null &&
-                (d.Source.OriginalString.EndsWith("Win10Light.xaml", StringComparison.OrdinalIgnoreCase) ||
-                 d.Source.OriginalString.EndsWith("Win10Dark.xaml", StringComparison.OrdinalIgnoreCase)));
-            if (existing != null)
-                merged.Remove(existing);
+            var uri = new Uri(palette.IsDark ? DarkResourceUri : LightResourceUri, UriKind.Absolute);
+            var baseDict = new ResourceDictionary { Source = uri };
+
+            if (_currentThemeDict != null)
+            {
+                merged.Remove(_currentThemeDict);
+            }
+            else
+            {
+                var existing = merged.FirstOrDefault(d =>
+                    d.Source != null &&
+                    (d.Source.OriginalString.EndsWith("Win10Light.xaml", StringComparison.OrdinalIgnoreCase) ||
+                     d.Source.OriginalString.EndsWith("Win10Dark.xaml", StringComparison.OrdinalIgnoreCase)));
+                if (existing != null)
+                    merged.Remove(existing);
+            }
+
+            merged.Insert(0, baseDict);
+            _currentThemeDict = baseDict;
+            _loadedBaseIsDark = palette.IsDark;
         }
 
-        merged.Insert(0, baseDict);
-        merged.Insert(1, overlayDict);
-        _currentThemeDict = baseDict;
+        var overlayDict = BuildOverlayDictionary(palette);
+        int baseIndex = _currentThemeDict is not null ? merged.IndexOf(_currentThemeDict) : -1;
+        int overlayInsertIndex = baseIndex >= 0 ? baseIndex + 1 : 0;
+        merged.Insert(Math.Min(overlayInsertIndex, merged.Count), overlayDict);
         _overlayThemeDict = overlayDict;
 
         if (app.MainWindow is { IsLoaded: true } win)

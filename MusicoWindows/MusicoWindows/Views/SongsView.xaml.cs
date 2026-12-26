@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -19,8 +20,14 @@ using MusicoWindows.Stores;
 
 namespace MusicoWindows.Views;
 
-public sealed class SongRowItem
+public sealed class SongRowItem : INotifyPropertyChanged
 {
+    private bool _isCurrent;
+    private bool _isPlaying;
+    private Brush _rowBackground = Brushes.Transparent;
+    private Brush _titleBrush = Brushes.White;
+    private Visibility _selectionCheckVisibility = Visibility.Collapsed;
+
     public required int Index { get; init; }
     public Track? Track { get; init; }
     public ExtSearchResultItem? CloudResult { get; init; }
@@ -34,18 +41,76 @@ public sealed class SongRowItem
     public double PlaceholderGlyphSize { get; init; } = 15.0;
     public string? KindBadgeText { get; init; }
     public required bool IsAvailable { get; init; }
-    public required bool IsCurrent { get; init; }
-    public required bool IsPlaying { get; init; }
-    public required Brush RowBackground { get; init; }
-    public required Brush TitleBrush { get; init; }
-    public Visibility SelectionCheckVisibility { get; init; } = Visibility.Collapsed;
+
+    public bool IsCurrent
+    {
+        get => _isCurrent;
+        set
+        {
+            if (_isCurrent == value) return;
+            _isCurrent = value;
+            OnPropertyChanged(nameof(IsCurrent));
+            OnPropertyChanged(nameof(ActiveVisibility));
+            OnPropertyChanged(nameof(TitleWeight));
+        }
+    }
+
+    public bool IsPlaying
+    {
+        get => _isPlaying;
+        set
+        {
+            if (_isPlaying == value) return;
+            _isPlaying = value;
+            OnPropertyChanged(nameof(IsPlaying));
+            OnPropertyChanged(nameof(StateGlyph));
+        }
+    }
+
+    public Brush RowBackground
+    {
+        get => _rowBackground;
+        set
+        {
+            if (ReferenceEquals(_rowBackground, value)) return;
+            _rowBackground = value;
+            OnPropertyChanged(nameof(RowBackground));
+        }
+    }
+
+    public Brush TitleBrush
+    {
+        get => _titleBrush;
+        set
+        {
+            if (ReferenceEquals(_titleBrush, value)) return;
+            _titleBrush = value;
+            OnPropertyChanged(nameof(TitleBrush));
+        }
+    }
+
+    public Visibility SelectionCheckVisibility
+    {
+        get => _selectionCheckVisibility;
+        set
+        {
+            if (_selectionCheckVisibility == value) return;
+            _selectionCheckVisibility = value;
+            OnPropertyChanged(nameof(SelectionCheckVisibility));
+        }
+    }
 
     public bool IsCloudSearchItem => CloudResult is not null;
     public double RowOpacity => IsAvailable ? 1.0 : 0.42;
-    public Visibility ActiveVisibility => IsCurrent ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility ActiveVisibility => _isCurrent ? Visibility.Visible : Visibility.Collapsed;
     public Visibility KindBadgeVisibility => string.IsNullOrEmpty(KindBadgeText) ? Visibility.Collapsed : Visibility.Visible;
-    public FontWeight TitleWeight => IsCurrent ? FontWeights.SemiBold : FontWeights.Normal;
-    public string StateGlyph => IsPlaying ? "\uE768" : "\uE769";
+    public FontWeight TitleWeight => _isCurrent ? FontWeights.SemiBold : FontWeights.Normal;
+    public string StateGlyph => _isPlaying ? "\uE768" : "\uE769";
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    private void OnPropertyChanged(string propertyName) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
 }
 
 public partial class SongsView : UserControl
@@ -71,6 +136,10 @@ public partial class SongsView : UserControl
     private bool _isSelectionMode;
     private bool _suppressSelectionChanged;
     private List<Track> _displayedTracks = new();
+    private List<SongRowItem> _currentItems = new();
+    private readonly Dictionary<string, SongRowItem> _rowById = new(StringComparer.Ordinal);
+    private string? _activeTrackId;
+    private CancellationTokenSource? _localSearchCts;
 
     public SongsView()
     {
@@ -145,6 +214,7 @@ public partial class SongsView : UserControl
 
     private void Detach()
     {
+        CancelPendingLocalSearch();
         LocalizationManager.LanguageChanged -= OnLanguageChanged;
         if (_searchController is not null)
         {
@@ -156,6 +226,17 @@ public partial class SongsView : UserControl
         _ctx.Services.Library.PropertyChanged -= OnLibraryChanged;
         _ctx.Services.Player.PropertyChanged -= OnPlayerChanged;
         _ctx.Services.Extensions.Changed -= OnExtensionsChanged;
+    }
+
+    private void CancelPendingLocalSearch()
+    {
+        var cts = _localSearchCts;
+        _localSearchCts = null;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { /* ignore */ }
+            cts.Dispose();
+        }
     }
 
     private void OnLanguageChanged(ResolvedLanguage _)
@@ -215,7 +296,40 @@ public partial class SongsView : UserControl
     private void OnPlayerChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName is nameof(PlayerController.CurrentTrack) or nameof(PlayerController.IsPlaying))
-            Refresh();
+        {
+            UpdateActiveTrackVisuals();
+        }
+    }
+
+    private void UpdateActiveTrackVisuals()
+    {
+        if (_ctx is null || _rowById.Count == 0) return;
+
+        string? nextId = _ctx.Services.Player.CurrentTrack?.Id;
+        bool isPlaying = _ctx.Services.Player.IsPlaying;
+        var accentSubtle = (Brush)FindResource("AccentSubtleBrush");
+        var accentBrush = (Brush)FindResource("AccentBrush");
+        var primaryBrush = (Brush)FindResource("TextPrimaryBrush");
+
+        if (_activeTrackId is not null &&
+            !string.Equals(_activeTrackId, nextId, StringComparison.Ordinal) &&
+            _rowById.TryGetValue(_activeTrackId, out var prevRow))
+        {
+            prevRow.IsCurrent = false;
+            prevRow.IsPlaying = false;
+            prevRow.RowBackground = Brushes.Transparent;
+            prevRow.TitleBrush = primaryBrush;
+        }
+
+        if (nextId is not null && _rowById.TryGetValue(nextId, out var nextRow))
+        {
+            nextRow.IsCurrent = true;
+            nextRow.IsPlaying = isPlaying;
+            nextRow.RowBackground = accentSubtle;
+            nextRow.TitleBrush = accentBrush;
+        }
+
+        _activeTrackId = nextId;
     }
 
     private void RebuildSearchSourceCombo()
@@ -294,8 +408,39 @@ public partial class SongsView : UserControl
     private void RefreshLocalMode()
     {
         if (_ctx is null) return;
+        CancelPendingLocalSearch();
         var lib = _ctx.Services.Library;
         string query = SearchBox.Text.Trim();
+        var tracks = QueryAndSortLocalTracks(lib, query, _searchField, _sort);
+        ApplyLocalTrackList(tracks, query);
+    }
+
+    private static List<Track> QueryAndSortLocalTracks(
+        LibraryStore lib,
+        string query,
+        SearchField searchField,
+        SongSort sort)
+    {
+        if (!string.IsNullOrEmpty(query))
+        {
+            return lib.Search(query, searchField).ToList();
+        }
+
+        return sort switch
+        {
+            SongSort.Artist => lib.Tracks.OrderBy(t => t.Artist, StringComparer.CurrentCultureIgnoreCase)
+                .ThenBy(t => t.Title, StringComparer.CurrentCultureIgnoreCase).ToList(),
+            SongSort.Album => lib.Tracks.OrderBy(t => t.Album, StringComparer.CurrentCultureIgnoreCase)
+                .ThenBy(t => t.Title, StringComparer.CurrentCultureIgnoreCase).ToList(),
+            SongSort.RecentlyAdded => lib.Tracks.OrderByDescending(t => t.DateAddedUtc).ToList(),
+            _ => lib.Tracks.ToList()
+        };
+    }
+
+    private void ApplyLocalTrackList(List<Track> tracks, string query)
+    {
+        if (_ctx is null) return;
+        var lib = _ctx.Services.Library;
 
         SearchPlaceholder.Text = L.Get("Songs_SearchPlaceholder");
         SortCombo.Visibility = Visibility.Visible;
@@ -317,31 +462,16 @@ public partial class SongsView : UserControl
             SearchFieldLabel.Text = L.SearchFieldLabel(_searchField);
         }
 
-        IReadOnlyList<Track> list;
-        if (!string.IsNullOrEmpty(query))
-        {
-            list = lib.Search(query, _searchField);
-        }
-        else
-        {
-            list = _sort switch
-            {
-                SongSort.Artist => lib.Tracks.OrderBy(t => t.Artist, StringComparer.CurrentCultureIgnoreCase)
-                    .ThenBy(t => t.Title, StringComparer.CurrentCultureIgnoreCase).ToList(),
-                SongSort.Album => lib.Tracks.OrderBy(t => t.Album, StringComparer.CurrentCultureIgnoreCase)
-                    .ThenBy(t => t.Title, StringComparer.CurrentCultureIgnoreCase).ToList(),
-                SongSort.RecentlyAdded => lib.Tracks.OrderByDescending(t => t.DateAddedUtc).ToList(),
-                _ => lib.Tracks
-            };
-        }
-
-        _displayedTracks = list.ToList();
+        _displayedTracks = tracks;
         CountText.Text = L.SongsCount(_displayedTracks.Count);
         ActionBar.Visibility = _displayedTracks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
         if (_displayedTracks.Count == 0)
         {
             _isSelectionMode = false;
+            _currentItems = new List<SongRowItem>();
+            _rowById.Clear();
+            _activeTrackId = null;
             _suppressSelectionChanged = true;
             try
             {
@@ -374,6 +504,7 @@ public partial class SongsView : UserControl
 
         var currentId = _ctx.Services.Player.CurrentTrack?.Id;
         bool isPlaying = _ctx.Services.Player.IsPlaying;
+        _activeTrackId = currentId;
         var accentSubtle = (Brush)FindResource("AccentSubtleBrush");
         var accentBrush = (Brush)FindResource("AccentBrush");
         var primaryBrush = (Brush)FindResource("TextPrimaryBrush");
@@ -386,6 +517,7 @@ public partial class SongsView : UserControl
         }
 
         var items = new List<SongRowItem>(_displayedTracks.Count);
+        _rowById.Clear();
         for (int i = 0; i < _displayedTracks.Count; i++)
         {
             var t = _displayedTracks[i];
@@ -393,7 +525,7 @@ public partial class SongsView : UserControl
             bool isAvail = rootAvailability.TryGetValue(t.RootId, out bool rootAvail)
                 ? rootAvail
                 : lib.IsAvailable(t);
-            items.Add(new SongRowItem
+            var row = new SongRowItem
             {
                 Index = i,
                 Track = t,
@@ -413,9 +545,12 @@ public partial class SongsView : UserControl
                 RowBackground = isCurr ? accentSubtle : Brushes.Transparent,
                 TitleBrush = isCurr ? accentBrush : primaryBrush,
                 SelectionCheckVisibility = checkVis
-            });
+            };
+            items.Add(row);
+            _rowById[t.Id] = row;
         }
 
+        _currentItems = items;
         _suppressSelectionChanged = true;
         try
         {
@@ -442,6 +577,7 @@ public partial class SongsView : UserControl
     private void RefreshCloudMode()
     {
         if (_ctx is null || _searchController is null) return;
+        CancelPendingLocalSearch();
         var ext = _searchController.ActiveExtension;
         if (ext is null)
         {
@@ -501,6 +637,9 @@ public partial class SongsView : UserControl
 
         if (results.Count == 0)
         {
+            _currentItems = new List<SongRowItem>();
+            _rowById.Clear();
+            _activeTrackId = null;
             SongsList.ItemsSource = null;
             SongsList.Visibility = Visibility.Collapsed;
 
@@ -546,12 +685,14 @@ public partial class SongsView : UserControl
 
         var currentId = _ctx.Services.Player.CurrentTrack?.Id;
         bool isPlaying = _ctx.Services.Player.IsPlaying;
+        _activeTrackId = currentId;
         var accentSubtle = (Brush)FindResource("AccentSubtleBrush");
         var accentBrush = (Brush)FindResource("AccentBrush");
         var primaryBrush = (Brush)FindResource("TextPrimaryBrush");
         bool showKindBadge = ext.SearchKinds.Count > 1;
 
         var items = new List<SongRowItem>(results.Count);
+        _rowById.Clear();
         for (int i = 0; i < results.Count; i++)
         {
             var r = results[i];
@@ -588,7 +729,7 @@ public partial class SongsView : UserControl
                     : L.Get("Songs_KindBadge_Playlist");
             }
 
-            items.Add(new SongRowItem
+            var row = new SongRowItem
             {
                 Index = i,
                 CloudResult = r,
@@ -604,9 +745,15 @@ public partial class SongsView : UserControl
                 IsPlaying = isCurr && isPlaying,
                 RowBackground = isCurr ? accentSubtle : Brushes.Transparent,
                 TitleBrush = isCurr ? accentBrush : primaryBrush
-            });
+            };
+            items.Add(row);
+            if (ephemeralId is not null)
+            {
+                _rowById[ephemeralId] = row;
+            }
         }
 
+        _currentItems = items;
         SongsList.ItemsSource = items;
     }
 
@@ -671,18 +818,55 @@ public partial class SongsView : UserControl
 
     private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
     {
+        SearchPlaceholder.Visibility = string.IsNullOrEmpty(SearchBox.Text) ? Visibility.Visible : Visibility.Collapsed;
+        ClearSearchButton.Visibility = string.IsNullOrEmpty(SearchBox.Text) ? Visibility.Collapsed : Visibility.Visible;
+
         if (_searchController is { IsCloudMode: true })
         {
-            SearchPlaceholder.Visibility = string.IsNullOrEmpty(SearchBox.Text) ? Visibility.Visible : Visibility.Collapsed;
-            ClearSearchButton.Visibility = string.IsNullOrEmpty(SearchBox.Text) ? Visibility.Collapsed : Visibility.Visible;
             return;
         }
 
-        if (!_isProgrammaticSearch)
+        if (_isProgrammaticSearch)
         {
-            _searchField = SearchField.Keyword;
+            return;
         }
-        Refresh();
+
+        _searchField = SearchField.Keyword;
+        _ = UiActionRunner.RunSafeAsync(
+            RunDebouncedLocalSearchAsync,
+            "SongsView.LocalSearch",
+            _ctx?.ShowToast);
+    }
+
+    private async Task RunDebouncedLocalSearchAsync()
+    {
+        if (_ctx is null) return;
+        CancelPendingLocalSearch();
+        var cts = new CancellationTokenSource();
+        _localSearchCts = cts;
+        CancellationToken ct = cts.Token;
+
+        string query = SearchBox.Text.Trim();
+        SearchField field = _searchField;
+        SongSort sort = _sort;
+
+        await Task.Delay(175, ct);
+        if (ct.IsCancellationRequested || _ctx is null || _searchController is { IsCloudMode: true })
+            return;
+
+        var lib = _ctx.Services.Library;
+        var computed = await Task.Run(() => QueryAndSortLocalTracks(lib, query, field, sort), ct);
+
+        if (ct.IsCancellationRequested || _ctx is null || _searchController is { IsCloudMode: true })
+            return;
+        if (!string.Equals(SearchBox.Text.Trim(), query, StringComparison.Ordinal) ||
+            _searchField != field ||
+            _sort != sort)
+        {
+            return;
+        }
+
+        ApplyLocalTrackList(computed, query);
     }
 
     private async void SearchBox_KeyDown(object sender, KeyEventArgs e)
@@ -690,15 +874,24 @@ public partial class SongsView : UserControl
         if (e.Key == Key.Enter && _searchController is { IsCloudMode: true })
         {
             e.Handled = true;
-            await _searchController.SubmitSearchAsync(SearchBox.Text);
+            var controller = _searchController;
+            string query = SearchBox.Text;
+            await UiActionRunner.RunSafeAsync(
+                () => controller.SubmitSearchAsync(query),
+                "SongsView.CloudSearchKeyDown",
+                _ctx?.ShowToast);
         }
     }
 
     private async void CloudSearch_Click(object sender, RoutedEventArgs e)
     {
-        if (_searchController is { IsCloudMode: true })
+        if (_searchController is { IsCloudMode: true } controller)
         {
-            await _searchController.SubmitSearchAsync(SearchBox.Text);
+            string query = SearchBox.Text;
+            await UiActionRunner.RunSafeAsync(
+                () => controller.SubmitSearchAsync(query),
+                "SongsView.CloudSearchClick",
+                _ctx?.ShowToast);
         }
     }
 
@@ -714,7 +907,13 @@ public partial class SongsView : UserControl
         }
         else
         {
-            await _searchController.SelectExtensionAsync(option.ExtensionId, SearchBox.Text);
+            var controller = _searchController;
+            string extId = option.ExtensionId;
+            string query = SearchBox.Text;
+            await UiActionRunner.RunSafeAsync(
+                () => controller.SelectExtensionAsync(extId, query),
+                "SongsView.SelectSearchSource",
+                _ctx?.ShowToast);
         }
     }
 
@@ -728,13 +927,22 @@ public partial class SongsView : UserControl
             "playlist" => ExtensionSearchKind.Playlist,
             _ => null
         };
-        await _searchController.SelectKindAsync(kind, SearchBox.Text);
+        var controller = _searchController;
+        string query = SearchBox.Text;
+        await UiActionRunner.RunSafeAsync(
+            () => controller.SelectKindAsync(kind, query),
+            "SongsView.SelectSearchKind",
+            _ctx?.ShowToast);
     }
 
     private async void CloudRetry_Click(object sender, RoutedEventArgs e)
     {
         if (_searchController is null) return;
-        await _searchController.RetryAsync();
+        var controller = _searchController;
+        await UiActionRunner.RunSafeAsync(
+            () => controller.RetryAsync(),
+            "SongsView.CloudRetry",
+            _ctx?.ShowToast);
     }
 
     private void CloudOpenExtensions_Click(object sender, RoutedEventArgs e) =>
@@ -743,7 +951,11 @@ public partial class SongsView : UserControl
     private async void LoadMore_Click(object sender, RoutedEventArgs e)
     {
         if (_searchController is null) return;
-        await _searchController.LoadMoreAsync();
+        var controller = _searchController;
+        await UiActionRunner.RunSafeAsync(
+            () => controller.LoadMoreAsync(),
+            "SongsView.CloudLoadMore",
+            _ctx?.ShowToast);
     }
 
     private void ClearSearchField_Click(object sender, RoutedEventArgs e)
@@ -796,6 +1008,15 @@ public partial class SongsView : UserControl
     private List<string> GetSelectedLocalTrackIds() =>
         GetSelectedLocalTracks().Select(t => t.Id).ToList();
 
+    private void UpdateRowSelectionCheckVisibility()
+    {
+        Visibility checkVis = _isSelectionMode ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var row in _currentItems)
+        {
+            row.SelectionCheckVisibility = checkVis;
+        }
+    }
+
     private void UpdateSelectionBar()
     {
         if (_searchController is { IsCloudMode: true })
@@ -804,7 +1025,7 @@ public partial class SongsView : UserControl
             return;
         }
 
-        int count = GetSelectedLocalTracks().Count;
+        int count = SongsList.SelectedItems.Count;
         bool showBar = _isSelectionMode || count > 0;
         SelectionBar.Visibility = showBar ? Visibility.Visible : Visibility.Collapsed;
         SelectionCountText.Text = L.Format("Select_SelectedCount", count);
@@ -819,10 +1040,12 @@ public partial class SongsView : UserControl
         if (!_isSelectionMode)
         {
             ClearSelection();
+            UpdateRowSelectionCheckVisibility();
         }
         else
         {
-            RefreshLocalMode();
+            UpdateRowSelectionCheckVisibility();
+            UpdateSelectionBar();
         }
     }
 
@@ -830,7 +1053,16 @@ public partial class SongsView : UserControl
     {
         if (_searchController is { IsCloudMode: true } || SongsList.Items.Count == 0) return;
         _isSelectionMode = true;
-        SongsList.SelectAll();
+        _suppressSelectionChanged = true;
+        try
+        {
+            SongsList.SelectAll();
+        }
+        finally
+        {
+            _suppressSelectionChanged = false;
+        }
+        UpdateRowSelectionCheckVisibility();
         UpdateSelectionBar();
     }
 
@@ -846,7 +1078,7 @@ public partial class SongsView : UserControl
     {
         _isSelectionMode = false;
         ClearSelection();
-        RefreshLocalMode();
+        UpdateRowSelectionCheckVisibility();
     }
 
     private void ClearSelection()

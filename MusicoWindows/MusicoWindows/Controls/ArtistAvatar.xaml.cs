@@ -16,6 +16,7 @@ public partial class ArtistAvatar : UserControl
 {
     private static readonly BitmapLruCache AvatarImageCache = new(capacity: 400);
     private CancellationTokenSource? _decodeCts;
+    private bool _suppressRefresh;
 
     public static readonly DependencyProperty ArtworkCacheProperty =
         DependencyProperty.Register(nameof(ArtworkCache), typeof(ArtworkCache), typeof(ArtistAvatar),
@@ -66,7 +67,7 @@ public partial class ArtistAvatar : UserControl
 
     private static void OnSourceChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-        if (d is ArtistAvatar avatar)
+        if (d is ArtistAvatar avatar && !avatar._suppressRefresh)
         {
             avatar.Refresh();
         }
@@ -74,10 +75,18 @@ public partial class ArtistAvatar : UserControl
 
     public void SetSource(ArtworkCache? cache, string? artworkKey, string displayArtist, int decodeSize = 96)
     {
-        ArtworkCache = cache;
-        DecodeSize = decodeSize;
-        DisplayArtist = displayArtist;
-        ArtworkKey = artworkKey;
+        _suppressRefresh = true;
+        try
+        {
+            ArtworkCache = cache;
+            DecodeSize = decodeSize;
+            DisplayArtist = displayArtist;
+            ArtworkKey = artworkKey;
+        }
+        finally
+        {
+            _suppressRefresh = false;
+        }
         Refresh();
     }
 

@@ -16,6 +16,7 @@ public partial class ArtworkImage : UserControl
     private static readonly BitmapLruCache ImageCache = new(capacity: 400);
     private CancellationTokenSource? _loadCts;
     private string? _displayedCacheKey;
+    private bool _suppressRefresh;
 
     public static readonly DependencyProperty ArtworkKeyProperty =
         DependencyProperty.Register(nameof(ArtworkKey), typeof(string), typeof(ArtworkImage),
@@ -93,7 +94,7 @@ public partial class ArtworkImage : UserControl
 
     private static void OnArtworkChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-        if (d is ArtworkImage control)
+        if (d is ArtworkImage control && !control._suppressRefresh)
         {
             control.Refresh();
         }
@@ -106,11 +107,19 @@ public partial class ArtworkImage : UserControl
         string? remoteArtworkUrl = null,
         CloudThumbnailCache? thumbnailCache = null)
     {
-        ArtworkCache = cache;
-        DecodeSize = decodeSize;
-        RemoteArtworkUrl = remoteArtworkUrl;
-        ThumbnailCache = thumbnailCache;
-        ArtworkKey = artworkKey;
+        _suppressRefresh = true;
+        try
+        {
+            ArtworkCache = cache;
+            DecodeSize = decodeSize;
+            RemoteArtworkUrl = remoteArtworkUrl;
+            ThumbnailCache = thumbnailCache;
+            ArtworkKey = artworkKey;
+        }
+        finally
+        {
+            _suppressRefresh = false;
+        }
         Refresh();
     }
 

@@ -2,12 +2,14 @@ using System;
 using System.ComponentModel;
 using System.IO;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using MusicoWindows.Cloud;
 using MusicoWindows.Converters;
 using MusicoWindows.Core;
@@ -27,8 +29,10 @@ public partial class FullPlayerView : UserControl
     private string? _lastTrackId;
     private string? _ambientArtworkSignature;
     private CancellationTokenSource? _ambientCts;
+    private CancellationTokenSource? _customBgCts;
     private string? _cachedCustomBgPath;
     private DateTime _cachedCustomBgWriteUtc;
+    private bool _customBgDirty = true;
     private bool _isShowingLyricsPivot = true;
     private bool _isTwoColumn = true;
     private bool _compactRightPaneOpen;
@@ -46,15 +50,27 @@ public partial class FullPlayerView : UserControl
         EmbeddedLyrics.SearchOnlineRequested += track => SearchOnlineLyricsRequested?.Invoke(track);
         EmbeddedLyrics.ErrorOccurred += (title, msg) => ErrorOccurred?.Invoke(title, msg);
         EmbeddedLyrics.InfoOccurred += (title, msg) => InfoOccurred?.Invoke(title, msg);
-        LocalizationManager.LanguageChanged += _ => RefreshAll();
+        LocalizationManager.LanguageChanged += _ =>
+        {
+            if (IsVisible) RefreshAll();
+        };
         ThemeManager.AppearanceChanged += _ => Dispatcher.BeginInvoke(() =>
         {
+            if (!IsVisible)
+            {
+                _customBgDirty = true;
+                return;
+            }
             RefreshCustomBackgroundLayer();
             ApplyResponsiveLayout(ActualWidth);
         });
         Loaded += (_, _) => ApplyResponsiveLayout(ActualWidth);
+        Unloaded += (_, _) =>
+        {
+            CancelPendingAmbientDecode();
+            CancelPendingCustomBgDecode();
+        };
         SizeChanged += (_, _) => ApplyResponsiveLayout(ActualWidth);
-        RefreshCustomBackgroundLayer();
     }
 
     public bool IsOpen => Visibility == Visibility.Visible;
@@ -75,7 +91,11 @@ public partial class FullPlayerView : UserControl
 
         EmbeddedLyrics.Initialize(ctx.Services);
         EmbeddedQueues.Bind(ctx);
-        RefreshAll();
+        if (IsVisible)
+        {
+            RefreshAll();
+            RefreshCustomBackgroundLayer();
+        }
     }
 
     public void Show()
@@ -83,6 +103,11 @@ public partial class FullPlayerView : UserControl
         _compactRightPaneOpen = false;
         Visibility = Visibility.Visible;
         ApplyResponsiveLayout(ActualWidth);
+        if (_customBgDirty || CustomBackdropImage.Source is null)
+        {
+            _customBgDirty = false;
+            RefreshCustomBackgroundLayer();
+        }
         RefreshAll();
         Win10Animations.AnimateModalOpen(BackdropGrid, PlayerCard);
     }
@@ -183,11 +208,49 @@ public partial class FullPlayerView : UserControl
         return brush;
     }
 
-    private void OnPlayerChanged(object? sender, PropertyChangedEventArgs e) => RefreshAll();
-    private void OnQueueChanged(object? sender, PropertyChangedEventArgs e) => RefreshAll();
+    private void OnPlayerChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (!IsVisible) return;
+        if (e.PropertyName is nameof(PlayerController.CurrentTimeSeconds) or nameof(PlayerController.DurationSeconds))
+        {
+            UpdateProgress();
+            return;
+        }
+        if (e.PropertyName is nameof(PlayerController.CurrentTrack)
+            or nameof(PlayerController.IsPlaying)
+            or nameof(PlayerController.CurrentTrackAvailableQualities)
+            or nameof(PlayerController.CurrentQualityLabel)
+            or nameof(PlayerController.CurrentQualityId)
+            or nameof(PlayerController.Eq)
+            or nameof(PlayerController.SleepState)
+            or null)
+        {
+            RefreshAll();
+        }
+    }
+
+    private void OnQueueChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (!IsVisible) return;
+        RefreshAll();
+    }
+
     private void OnLibraryChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (!IsVisible) return;
         if (e.PropertyName == nameof(LibraryStore.Favourites)) RefreshAll();
+    }
+
+    private void UpdateProgress()
+    {
+        if (_ctx is null || _isScrubbing) return;
+        var player = _ctx.Services.Player;
+        bool hasTrack = player.CurrentTrack != null;
+        double duration = Math.Max(player.DurationSeconds, 1);
+        double current = Math.Clamp(player.CurrentTimeSeconds, 0, duration);
+        ScrubberSlider.Maximum = duration;
+        ScrubberSlider.Value = hasTrack ? current : 0;
+        UpdateTimeLabels(hasTrack ? current : 0, hasTrack ? player.DurationSeconds : 0);
     }
 
     private void RefreshAll()
@@ -245,14 +308,7 @@ public partial class FullPlayerView : UserControl
 
         PlayPauseButton.Content = player.IsPlaying ? "\uE769" : "\uE768";
 
-        if (!_isScrubbing)
-        {
-            double duration = Math.Max(player.DurationSeconds, 1);
-            double current = Math.Clamp(player.CurrentTimeSeconds, 0, duration);
-            ScrubberSlider.Maximum = duration;
-            ScrubberSlider.Value = hasTrack ? current : 0;
-            UpdateTimeLabels(hasTrack ? current : 0, hasTrack ? player.DurationSeconds : 0);
-        }
+        UpdateProgress();
 
         ShuffleButton.SetResourceReference(ForegroundProperty, queue.Shuffle ? "AccentBrush" : "TextSecondaryBrush");
         RepeatButton.Content = queue.RepeatMode == RepeatMode.One ? "\uE8ED" : "\uE8EE";
@@ -444,6 +500,28 @@ public partial class FullPlayerView : UserControl
         _ctx?.Services.Player.Seek(ScrubberSlider.Value);
     }
 
+    private void CancelPendingAmbientDecode()
+    {
+        var cts = _ambientCts;
+        _ambientCts = null;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { /* ignore */ }
+            cts.Dispose();
+        }
+    }
+
+    private void CancelPendingCustomBgDecode()
+    {
+        var cts = _customBgCts;
+        _customBgCts = null;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { /* ignore */ }
+            cts.Dispose();
+        }
+    }
+
     private void UpdateAmbientBackdrop(AppServices services, Track? track)
     {
         string sig = track is null
@@ -453,9 +531,7 @@ public partial class FullPlayerView : UserControl
             return;
         _ambientArtworkSignature = sig;
 
-        _ambientCts?.Cancel();
-        _ambientCts?.Dispose();
-        _ambientCts = null;
+        CancelPendingAmbientDecode();
 
         if (track is null)
         {
@@ -466,26 +542,10 @@ public partial class FullPlayerView : UserControl
 
         if (!string.IsNullOrWhiteSpace(track.ArtworkKey))
         {
-            string? path = services.Library.Artwork.GetImagePath(track.ArtworkKey);
-            if (!string.IsNullOrEmpty(path) && File.Exists(path))
-            {
-                try
-                {
-                    var bmp = new BitmapImage();
-                    bmp.BeginInit();
-                    bmp.UriSource = new Uri(path, UriKind.Absolute);
-                    bmp.CacheOption = BitmapCacheOption.OnLoad;
-                    bmp.DecodePixelWidth = 240;
-                    bmp.EndInit();
-                    bmp.Freeze();
-                    ShowAmbientBitmap(bmp);
-                    return;
-                }
-                catch
-                {
-                    // Fall through to remote or hide.
-                }
-            }
+            var cts = new CancellationTokenSource();
+            _ambientCts = cts;
+            _ = LoadAmbientLocalOrRemoteAsync(services, track.ArtworkKey, track.RemoteArtworkUrl, sig, cts.Token);
+            return;
         }
 
         if (CloudThumbnailCache.IsAllowedHttpsUrl(track.RemoteArtworkUrl))
@@ -500,13 +560,102 @@ public partial class FullPlayerView : UserControl
             var cts = new CancellationTokenSource();
             _ambientCts = cts;
             _ = LoadAmbientRemoteAsync(services.Thumbnails, remoteUrl, sig, cts.Token);
+            return;
         }
 
         AmbientBackdropImage.Source = null;
         AmbientBackdropHost.Visibility = Visibility.Collapsed;
     }
 
-    private async System.Threading.Tasks.Task LoadAmbientRemoteAsync(
+    private async Task LoadAmbientLocalOrRemoteAsync(
+        AppServices services,
+        string artworkKey,
+        string? remoteArtworkUrl,
+        string expectedSig,
+        CancellationToken ct)
+    {
+        BitmapImage? decoded = null;
+        try
+        {
+            decoded = await Task.Run(() => DecodeLocalAmbientBitmap(services.Library.Artwork, artworkKey, ct), ct)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch
+        {
+            decoded = null;
+        }
+
+        if (ct.IsCancellationRequested) return;
+
+        if (decoded is not null)
+        {
+            try
+            {
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (ct.IsCancellationRequested) return;
+                    if (!string.Equals(_ambientArtworkSignature, expectedSig, StringComparison.Ordinal)) return;
+                    ShowAmbientBitmap(decoded);
+                }, DispatcherPriority.Background);
+            }
+            catch (OperationCanceledException)
+            {
+                // Dispatcher shutting down.
+            }
+            return;
+        }
+
+        if (CloudThumbnailCache.IsAllowedHttpsUrl(remoteArtworkUrl))
+        {
+            string remoteUrl = remoteArtworkUrl!.Trim();
+            await LoadAmbientRemoteAsync(services.Thumbnails, remoteUrl, expectedSig, ct).ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (ct.IsCancellationRequested) return;
+                if (!string.Equals(_ambientArtworkSignature, expectedSig, StringComparison.Ordinal)) return;
+                AmbientBackdropImage.Source = null;
+                AmbientBackdropHost.Visibility = Visibility.Collapsed;
+            }, DispatcherPriority.Background);
+        }
+        catch (OperationCanceledException)
+        {
+            // Dispatcher shutting down.
+        }
+    }
+
+    private static BitmapImage? DecodeLocalAmbientBitmap(ArtworkCache cache, string artworkKey, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested) return null;
+        string? path = cache.GetImagePath(artworkKey);
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+
+        try
+        {
+            var bmp = new BitmapImage();
+            bmp.BeginInit();
+            bmp.UriSource = new Uri(path, UriKind.Absolute);
+            bmp.CacheOption = BitmapCacheOption.OnLoad;
+            bmp.DecodePixelWidth = 240;
+            bmp.EndInit();
+            bmp.Freeze();
+            return bmp;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async Task LoadAmbientRemoteAsync(
         CloudThumbnailCache cache,
         string url,
         string expectedSig,
@@ -514,10 +663,14 @@ public partial class FullPlayerView : UserControl
     {
         try
         {
-            var bmp = await cache.GetBitmapAsync(url, 240, ct);
+            var bmp = await cache.GetBitmapAsync(url, 240, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested || bmp is null) return;
-            if (!string.Equals(_ambientArtworkSignature, expectedSig, StringComparison.Ordinal)) return;
-            ShowAmbientBitmap(bmp);
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (ct.IsCancellationRequested) return;
+                if (!string.Equals(_ambientArtworkSignature, expectedSig, StringComparison.Ordinal)) return;
+                ShowAmbientBitmap(bmp);
+            }, DispatcherPriority.Background);
         }
         catch
         {
@@ -536,8 +689,9 @@ public partial class FullPlayerView : UserControl
     {
         AppearanceSettings settings = ThemeManager.CurrentSettings;
         string? imagePath = ThemeManager.ResolveBackgroundImagePath();
-        if (string.IsNullOrWhiteSpace(imagePath) || !File.Exists(imagePath))
+        if (string.IsNullOrWhiteSpace(imagePath))
         {
+            CancelPendingCustomBgDecode();
             _cachedCustomBgPath = null;
             CustomBackdropImage.Source = null;
             CustomBackdropImage.Visibility = Visibility.Collapsed;
@@ -545,14 +699,48 @@ public partial class FullPlayerView : UserControl
             return;
         }
 
+        if (string.Equals(_cachedCustomBgPath, imagePath, StringComparison.OrdinalIgnoreCase) &&
+            CustomBackdropImage.Source is not null)
+        {
+            ApplyCustomBackgroundVisuals(settings);
+        }
+
+        CancelPendingCustomBgDecode();
+        var cts = new CancellationTokenSource();
+        _customBgCts = cts;
+        string? knownPath = _cachedCustomBgPath;
+        DateTime knownWriteUtc = _cachedCustomBgWriteUtc;
+        bool hasSource = CustomBackdropImage.Source is not null;
+        _ = DecodeCustomBackgroundAsync(imagePath, knownPath, knownWriteUtc, hasSource, cts.Token);
+    }
+
+    private async Task DecodeCustomBackgroundAsync(
+        string imagePath,
+        string? knownPath,
+        DateTime knownWriteUtc,
+        bool hasSource,
+        CancellationToken ct)
+    {
+        (bool exists, bool changed, DateTime writeUtc, BitmapImage? bitmap) result;
         try
         {
-            DateTime writeUtc = File.GetLastWriteTimeUtc(imagePath);
-            if (!string.Equals(_cachedCustomBgPath, imagePath, StringComparison.OrdinalIgnoreCase) ||
-                _cachedCustomBgWriteUtc != writeUtc ||
-                CustomBackdropImage.Source is null)
+            result = await Task.Run(() =>
             {
+                if (ct.IsCancellationRequested || !File.Exists(imagePath))
+                    return (false, false, default(DateTime), (BitmapImage?)null);
+
+                DateTime writeUtc = File.GetLastWriteTimeUtc(imagePath);
+                if (hasSource &&
+                    string.Equals(knownPath, imagePath, StringComparison.OrdinalIgnoreCase) &&
+                    knownWriteUtc == writeUtc)
+                {
+                    return (true, false, writeUtc, (BitmapImage?)null);
+                }
+
                 byte[] bytes = File.ReadAllBytes(imagePath);
+                if (ct.IsCancellationRequested)
+                    return (true, false, writeUtc, (BitmapImage?)null);
+
                 using var ms = new MemoryStream(bytes);
                 var bmp = new BitmapImage();
                 bmp.BeginInit();
@@ -560,39 +748,75 @@ public partial class FullPlayerView : UserControl
                 bmp.StreamSource = ms;
                 bmp.EndInit();
                 bmp.Freeze();
-
-                CustomBackdropImage.Source = bmp;
-                _cachedCustomBgPath = imagePath;
-                _cachedCustomBgWriteUtc = writeUtc;
-            }
-
-            CustomBackdropImage.Opacity = settings.BackgroundImageOpacity;
-            CustomBackdropImage.Effect = settings.BackgroundImageBlur > 0.05
-                ? new BlurEffect
-                {
-                    Radius = settings.BackgroundImageBlur,
-                    KernelType = KernelType.Gaussian
-                }
-                : null;
-            CustomBackdropImage.Visibility = Visibility.Visible;
-
-            ThemePalette? palette = ThemeManager.CurrentPalette;
-            RgbColor scrimBase = palette is not null
-                ? new RgbColor(palette.ContentBackground.R, palette.ContentBackground.G, palette.ContentBackground.B)
-                : (ThemeManager.IsDark ? new RgbColor(0x14, 0x14, 0x14) : new RgbColor(0xF2, 0xF2, 0xF2));
-            byte scrimAlpha = ColorMath.ComputeBackgroundScrimAlpha(settings);
-
-            var scrimBrush = new SolidColorBrush(Color.FromArgb(scrimAlpha, scrimBase.R, scrimBase.G, scrimBase.B));
-            scrimBrush.Freeze();
-            CustomBackdropScrim.Background = scrimBrush;
-            CustomBackdropScrim.Visibility = Visibility.Visible;
+                return (true, true, writeUtc, (BitmapImage?)bmp);
+            }, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
         }
         catch
         {
-            CustomBackdropImage.Source = null;
-            CustomBackdropImage.Visibility = Visibility.Collapsed;
-            CustomBackdropScrim.Visibility = Visibility.Collapsed;
+            result = (false, false, default, null);
         }
+
+        if (ct.IsCancellationRequested) return;
+
+        try
+        {
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (ct.IsCancellationRequested) return;
+                if (!result.exists)
+                {
+                    _cachedCustomBgPath = null;
+                    CustomBackdropImage.Source = null;
+                    CustomBackdropImage.Visibility = Visibility.Collapsed;
+                    CustomBackdropScrim.Visibility = Visibility.Collapsed;
+                    return;
+                }
+
+                if (result.changed && result.bitmap is not null)
+                {
+                    CustomBackdropImage.Source = result.bitmap;
+                    _cachedCustomBgPath = imagePath;
+                    _cachedCustomBgWriteUtc = result.writeUtc;
+                }
+
+                if (CustomBackdropImage.Source is not null)
+                {
+                    ApplyCustomBackgroundVisuals(ThemeManager.CurrentSettings);
+                }
+            }, DispatcherPriority.Background);
+        }
+        catch (OperationCanceledException)
+        {
+            // Dispatcher shutting down.
+        }
+    }
+
+    private void ApplyCustomBackgroundVisuals(AppearanceSettings settings)
+    {
+        CustomBackdropImage.Opacity = settings.BackgroundImageOpacity;
+        CustomBackdropImage.Effect = settings.BackgroundImageBlur > 0.05
+            ? new BlurEffect
+            {
+                Radius = settings.BackgroundImageBlur,
+                KernelType = KernelType.Gaussian
+            }
+            : null;
+        CustomBackdropImage.Visibility = Visibility.Visible;
+
+        ThemePalette? palette = ThemeManager.CurrentPalette;
+        RgbColor scrimBase = palette is not null
+            ? new RgbColor(palette.ContentBackground.R, palette.ContentBackground.G, palette.ContentBackground.B)
+            : (ThemeManager.IsDark ? new RgbColor(0x14, 0x14, 0x14) : new RgbColor(0xF2, 0xF2, 0xF2));
+        byte scrimAlpha = ColorMath.ComputeBackgroundScrimAlpha(settings);
+
+        var scrimBrush = new SolidColorBrush(Color.FromArgb(scrimAlpha, scrimBase.R, scrimBase.G, scrimBase.B));
+        scrimBrush.Freeze();
+        CustomBackdropScrim.Background = scrimBrush;
+        CustomBackdropScrim.Visibility = Visibility.Visible;
     }
 
     private void Scrubber_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)

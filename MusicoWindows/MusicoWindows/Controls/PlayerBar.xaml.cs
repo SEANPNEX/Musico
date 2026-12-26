@@ -95,23 +95,57 @@ public partial class PlayerBar : UserControl
 
     private void OnPlayerChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(PlayerController.CurrentTrack)
-            or nameof(PlayerController.IsPlaying)
-            or nameof(PlayerController.DurationSeconds)
-            or nameof(PlayerController.CurrentTimeSeconds)
-            or nameof(PlayerController.Volume)
-            or nameof(PlayerController.IsMuted)
-            or nameof(PlayerController.Eq)
-            or nameof(PlayerController.SleepState)
-            or null)
+        switch (e.PropertyName)
         {
-            RefreshAll();
+            case nameof(PlayerController.CurrentTimeSeconds):
+            case nameof(PlayerController.DurationSeconds):
+                UpdateProgress();
+                return;
+            case nameof(PlayerController.Volume):
+            case nameof(PlayerController.IsMuted):
+                UpdateVolume();
+                return;
+            case nameof(PlayerController.CurrentTrack):
+            case nameof(PlayerController.IsPlaying):
+            case nameof(PlayerController.Eq):
+            case nameof(PlayerController.SleepState):
+            case null:
+                RefreshAll();
+                return;
         }
     }
 
     private void OnQueueChanged(object? sender, PropertyChangedEventArgs e)
     {
         RefreshTransportState();
+    }
+
+    private void UpdateProgress()
+    {
+        if (_services is null || _isScrubbing) return;
+        var player = _services.Player;
+        bool hasTrack = player.CurrentTrack != null;
+        double duration = Math.Max(player.DurationSeconds, 1);
+        double current = Math.Clamp(player.CurrentTimeSeconds, 0, duration);
+        ScrubberSlider.Maximum = duration;
+        ScrubberSlider.Value = hasTrack ? current : 0;
+        UpdateTimeLabels(hasTrack ? current : 0, hasTrack ? player.DurationSeconds : 0);
+    }
+
+    private void UpdateVolume()
+    {
+        if (_services is null) return;
+        var player = _services.Player;
+        _updatingVolume = true;
+        try
+        {
+            VolumeSlider.Value = player.Volume;
+        }
+        finally
+        {
+            _updatingVolume = false;
+        }
+        MuteButton.Content = player.IsMuted || player.Volume <= 0.001f ? "\uE74F" : "\uE767";
     }
 
     public void RefreshAll()
@@ -134,19 +168,8 @@ public partial class PlayerBar : UserControl
 
         PlayPauseButton.Content = player.IsPlaying ? "\uE769" : "\uE768";
 
-        if (!_isScrubbing)
-        {
-            double duration = Math.Max(player.DurationSeconds, 1);
-            double current = Math.Clamp(player.CurrentTimeSeconds, 0, duration);
-            ScrubberSlider.Maximum = duration;
-            ScrubberSlider.Value = hasTrack ? current : 0;
-            UpdateTimeLabels(hasTrack ? current : 0, hasTrack ? player.DurationSeconds : 0);
-        }
-
-        _updatingVolume = true;
-        VolumeSlider.Value = player.Volume;
-        _updatingVolume = false;
-        MuteButton.Content = player.IsMuted || player.Volume <= 0.001f ? "\uE74F" : "\uE767";
+        UpdateProgress();
+        UpdateVolume();
 
         EqButton.SetResourceReference(ForegroundProperty, player.Eq.Enabled ? "AccentBrush" : "TextPrimaryBrush");
         SleepButton.SetResourceReference(ForegroundProperty, player.SleepState.Kind != SleepModeKind.Off ? "AccentBrush" : "TextPrimaryBrush");

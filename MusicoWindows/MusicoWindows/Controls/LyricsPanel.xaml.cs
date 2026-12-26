@@ -13,6 +13,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using MusicoWindows.Cloud;
+using MusicoWindows.Core;
 using MusicoWindows.Localization;
 using MusicoWindows.Models;
 using MusicoWindows.Stores;
@@ -35,6 +36,10 @@ public partial class LyricsPanel : UserControl
     private int _programmaticScrollDepth;
     private string? _sideAmbientSignature;
     private CancellationTokenSource? _sideAmbientCts;
+    private CancellationTokenSource? _resolveCts;
+    private bool _lyricsDirty;
+    private bool _globalSubscribed;
+    private bool _servicesSubscribed;
 
     public event Action? CloseRequested;
     public event Action<Track>? SearchOnlineRequested;
@@ -50,17 +55,98 @@ public partial class LyricsPanel : UserControl
         };
         _manualScrollGraceTimer.Tick += (_, _) => EndManualScrollGracePeriod(scrollToActive: true);
 
+        AttachGlobalSubscriptions();
+        Loaded += OnLoaded;
+        Unloaded += OnUnloaded;
+        IsVisibleChanged += OnIsVisibleChanged;
+    }
+
+    private void AttachGlobalSubscriptions()
+    {
+        if (_globalSubscribed) return;
         LocalizationManager.LanguageChanged += OnLanguageChanged;
         ThemeManager.AppearanceChanged += OnAppearanceChanged;
-        Unloaded += (_, _) =>
+        _globalSubscribed = true;
+    }
+
+    private void AttachServiceSubscriptions()
+    {
+        if (_services is null || _servicesSubscribed) return;
+        _services.Player.PropertyChanged += OnPlayerChanged;
+        _services.Lyrics.LyricsChanged += OnLyricsStoreChanged;
+        _services.Library.TrackUpdated += OnLibraryTrackUpdated;
+        _servicesSubscribed = true;
+    }
+
+    private void DetachServiceSubscriptions()
+    {
+        if (_services is null || !_servicesSubscribed) return;
+        _services.Player.PropertyChanged -= OnPlayerChanged;
+        _services.Lyrics.LyricsChanged -= OnLyricsStoreChanged;
+        _services.Library.TrackUpdated -= OnLibraryTrackUpdated;
+        _servicesSubscribed = false;
+    }
+
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        AttachGlobalSubscriptions();
+        AttachServiceSubscriptions();
+        if (IsVisible && _services is not null && (_lyricsDirty || _services.Player.CurrentTrack?.Id != _loadedTrackId))
         {
-            _manualScrollGraceTimer.Stop();
-            _sideAmbientCts?.Cancel();
-            _sideAmbientCts?.Dispose();
-            _sideAmbientCts = null;
+            _lyricsDirty = false;
+            _ = LoadLyricsAsync(forceReload: false);
+        }
+    }
+
+    private void OnUnloaded(object sender, RoutedEventArgs e)
+    {
+        _manualScrollGraceTimer.Stop();
+        CancelPendingSideAmbientDecode();
+        CancelPendingResolve();
+        if (_globalSubscribed)
+        {
             LocalizationManager.LanguageChanged -= OnLanguageChanged;
             ThemeManager.AppearanceChanged -= OnAppearanceChanged;
-        };
+            _globalSubscribed = false;
+        }
+        DetachServiceSubscriptions();
+    }
+
+    private void OnIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (!IsVisible || _services is null) return;
+        if (_lyricsDirty || _services.Player.CurrentTrack?.Id != _loadedTrackId)
+        {
+            _lyricsDirty = false;
+            _ = LoadLyricsAsync(forceReload: false);
+        }
+        else
+        {
+            UpdateActiveLine();
+            UpdateSideAmbientBackdrop(_services, _services.Player.CurrentTrack);
+        }
+    }
+
+    private void CancelPendingResolve()
+    {
+        var cts = _resolveCts;
+        _resolveCts = null;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { /* ignore */ }
+            cts.Dispose();
+        }
+    }
+
+    private void CancelPendingSideAmbientDecode()
+    {
+        var cts = _sideAmbientCts;
+        _sideAmbientCts = null;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { /* ignore */ }
+            cts.Dispose();
+        }
     }
 
     private void OnLanguageChanged(ResolvedLanguage _) => RefreshLocalizedText();
@@ -138,17 +224,18 @@ public partial class LyricsPanel : UserControl
 
     public void Initialize(AppServices services)
     {
-        if (_services != null)
-        {
-            _services.Player.PropertyChanged -= OnPlayerChanged;
-            _services.Lyrics.LyricsChanged -= OnLyricsStoreChanged;
-            _services.Library.TrackUpdated -= OnLibraryTrackUpdated;
-        }
+        DetachServiceSubscriptions();
         _services = services;
-        _services.Player.PropertyChanged += OnPlayerChanged;
-        _services.Lyrics.LyricsChanged += OnLyricsStoreChanged;
-        _services.Library.TrackUpdated += OnLibraryTrackUpdated;
-        _ = LoadLyricsAsync(forceReload: true);
+        AttachServiceSubscriptions();
+        if (IsVisible)
+        {
+            _lyricsDirty = false;
+            _ = LoadLyricsAsync(forceReload: true);
+        }
+        else
+        {
+            _lyricsDirty = true;
+        }
     }
 
     private void OnLibraryTrackUpdated(Track updated)
@@ -157,6 +244,11 @@ public partial class LyricsPanel : UserControl
         {
             if (_services?.Player.CurrentTrack?.Id == updated.Id)
             {
+                if (!IsVisible)
+                {
+                    _lyricsDirty = true;
+                    return;
+                }
                 UpdateHeaderMetadata(updated);
                 UpdateSideAmbientBackdrop(_services, updated);
             }
@@ -169,6 +261,12 @@ public partial class LyricsPanel : UserControl
         {
             if (_services?.Player.CurrentTrack?.Id == trackId)
             {
+                if (!IsVisible)
+                {
+                    _lyricsDirty = true;
+                    _loadedTrackId = null;
+                    return;
+                }
                 _ = LoadLyricsAsync(forceReload: true);
             }
         });
@@ -176,6 +274,15 @@ public partial class LyricsPanel : UserControl
 
     private void OnPlayerChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (!IsVisible)
+        {
+            if (e.PropertyName is nameof(PlayerController.CurrentTrack) or null)
+            {
+                _lyricsDirty = true;
+            }
+            return;
+        }
+
         if (e.PropertyName == nameof(PlayerController.CurrentTrack))
         {
             _ = LoadLyricsAsync(forceReload: false);
@@ -189,17 +296,21 @@ public partial class LyricsPanel : UserControl
     public async Task LoadLyricsAsync(bool forceReload = false)
     {
         if (_services is null) return;
-        var track = _services.Player.CurrentTrack;
+        var services = _services;
+        var track = services.Player.CurrentTrack;
 
-        UpdateSideAmbientBackdrop(_services, track);
+        UpdateSideAmbientBackdrop(services, track);
 
         if (!forceReload && track?.Id == _loadedTrackId)
         {
+            _lyricsDirty = false;
             UpdateHeaderMetadata(track);
             UpdateActiveLine();
             return;
         }
 
+        CancelPendingResolve();
+        _lyricsDirty = false;
         _loadedTrackId = track?.Id;
         _activeLineIndex = null;
         EndManualScrollGracePeriod(scrollToActive: false);
@@ -217,15 +328,40 @@ public partial class LyricsPanel : UserControl
             return;
         }
 
-        string? embedded = await _services.Library.GetEmbeddedLyricsAsync(track);
-        if (_services.Player.CurrentTrack?.Id != track.Id) return;
+        var cts = new CancellationTokenSource();
+        _resolveCts = cts;
+        CancellationToken ct = cts.Token;
 
-        var resolved = _services.Lyrics.Resolve(
-            track.Id,
-            _services.Library.GetFilePath(track),
-            embedded,
-            track.Title,
-            track.Artist);
+        string? embedded;
+        try
+        {
+            embedded = await services.Library.GetEmbeddedLyricsAsync(track);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        if (ct.IsCancellationRequested || _services is null || _services.Player.CurrentTrack?.Id != track.Id) return;
+
+        string? audioPath = services.Library.GetFilePath(track);
+        (Lyrics Lyrics, LyricsSource Source)? resolved;
+        try
+        {
+            resolved = await Task.Run(
+                () => services.Lyrics.Resolve(
+                    track.Id,
+                    audioPath,
+                    embedded,
+                    track.Title,
+                    track.Artist),
+                ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (ct.IsCancellationRequested || _services is null || _services.Player.CurrentTrack?.Id != track.Id) return;
 
         _lyrics = resolved?.Lyrics;
         _source = resolved?.Source;
@@ -458,9 +594,7 @@ public partial class LyricsPanel : UserControl
         if (_embedded || services is null || track is null)
         {
             _sideAmbientSignature = null;
-            _sideAmbientCts?.Cancel();
-            _sideAmbientCts?.Dispose();
-            _sideAmbientCts = null;
+            CancelPendingSideAmbientDecode();
             SideAmbientBackdropImage.Source = null;
             SideAmbientBackdropHost.Visibility = Visibility.Collapsed;
             SideAmbientScrim.Visibility = Visibility.Collapsed;
@@ -472,32 +606,14 @@ public partial class LyricsPanel : UserControl
             return;
         _sideAmbientSignature = sig;
 
-        _sideAmbientCts?.Cancel();
-        _sideAmbientCts?.Dispose();
-        _sideAmbientCts = null;
+        CancelPendingSideAmbientDecode();
 
         if (!string.IsNullOrWhiteSpace(track.ArtworkKey))
         {
-            string? path = services.Library.Artwork.GetImagePath(track.ArtworkKey);
-            if (!string.IsNullOrEmpty(path) && File.Exists(path))
-            {
-                try
-                {
-                    var bmp = new BitmapImage();
-                    bmp.BeginInit();
-                    bmp.UriSource = new Uri(path, UriKind.Absolute);
-                    bmp.CacheOption = BitmapCacheOption.OnLoad;
-                    bmp.DecodePixelWidth = 180;
-                    bmp.EndInit();
-                    bmp.Freeze();
-                    ShowSideAmbientBitmap(bmp);
-                    return;
-                }
-                catch
-                {
-                    // Fall through to remote or hide.
-                }
-            }
+            var cts = new CancellationTokenSource();
+            _sideAmbientCts = cts;
+            _ = LoadSideAmbientLocalOrRemoteAsync(services, track.ArtworkKey, track.RemoteArtworkUrl, sig, cts.Token);
+            return;
         }
 
         if (CloudThumbnailCache.IsAllowedHttpsUrl(track.RemoteArtworkUrl))
@@ -512,11 +628,101 @@ public partial class LyricsPanel : UserControl
             var cts = new CancellationTokenSource();
             _sideAmbientCts = cts;
             _ = LoadSideAmbientRemoteAsync(services.Thumbnails, remoteUrl, sig, cts.Token);
+            return;
         }
 
         SideAmbientBackdropImage.Source = null;
         SideAmbientBackdropHost.Visibility = Visibility.Collapsed;
         SideAmbientScrim.Visibility = Visibility.Collapsed;
+    }
+
+    private async Task LoadSideAmbientLocalOrRemoteAsync(
+        AppServices services,
+        string artworkKey,
+        string? remoteArtworkUrl,
+        string expectedSig,
+        CancellationToken ct)
+    {
+        BitmapImage? decoded = null;
+        try
+        {
+            decoded = await Task.Run(() => DecodeSideAmbientBitmap(services.Library.Artwork, artworkKey, ct), ct)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch
+        {
+            decoded = null;
+        }
+
+        if (ct.IsCancellationRequested || _embedded) return;
+
+        if (decoded is not null)
+        {
+            try
+            {
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (ct.IsCancellationRequested || _embedded) return;
+                    if (!string.Equals(_sideAmbientSignature, expectedSig, StringComparison.Ordinal)) return;
+                    ShowSideAmbientBitmap(decoded);
+                }, DispatcherPriority.Background);
+            }
+            catch (OperationCanceledException)
+            {
+                // Dispatcher shutting down.
+            }
+            return;
+        }
+
+        if (CloudThumbnailCache.IsAllowedHttpsUrl(remoteArtworkUrl))
+        {
+            string remoteUrl = remoteArtworkUrl!.Trim();
+            await LoadSideAmbientRemoteAsync(services.Thumbnails, remoteUrl, expectedSig, ct).ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (ct.IsCancellationRequested || _embedded) return;
+                if (!string.Equals(_sideAmbientSignature, expectedSig, StringComparison.Ordinal)) return;
+                SideAmbientBackdropImage.Source = null;
+                SideAmbientBackdropHost.Visibility = Visibility.Collapsed;
+                SideAmbientScrim.Visibility = Visibility.Collapsed;
+            }, DispatcherPriority.Background);
+        }
+        catch (OperationCanceledException)
+        {
+            // Dispatcher shutting down.
+        }
+    }
+
+    private static BitmapImage? DecodeSideAmbientBitmap(ArtworkCache cache, string artworkKey, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested) return null;
+        string? path = cache.GetImagePath(artworkKey);
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+
+        try
+        {
+            var bmp = new BitmapImage();
+            bmp.BeginInit();
+            bmp.UriSource = new Uri(path, UriKind.Absolute);
+            bmp.CacheOption = BitmapCacheOption.OnLoad;
+            bmp.DecodePixelWidth = 180;
+            bmp.EndInit();
+            bmp.Freeze();
+            return bmp;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private async Task LoadSideAmbientRemoteAsync(
@@ -527,10 +733,14 @@ public partial class LyricsPanel : UserControl
     {
         try
         {
-            var bmp = await cache.GetBitmapAsync(url, 180, ct);
+            var bmp = await cache.GetBitmapAsync(url, 180, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested || bmp is null || _embedded) return;
-            if (!string.Equals(_sideAmbientSignature, expectedSig, StringComparison.Ordinal)) return;
-            ShowSideAmbientBitmap(bmp);
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (ct.IsCancellationRequested || _embedded) return;
+                if (!string.Equals(_sideAmbientSignature, expectedSig, StringComparison.Ordinal)) return;
+                ShowSideAmbientBitmap(bmp);
+            }, DispatcherPriority.Background);
         }
         catch
         {

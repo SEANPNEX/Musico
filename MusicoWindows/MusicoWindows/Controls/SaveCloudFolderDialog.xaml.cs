@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -14,6 +15,7 @@ using MusicoWindows.Localization;
 using MusicoWindows.Models;
 using MusicoWindows.Stores;
 using MusicoWindows.Theme;
+using MusicoWindows.Views;
 
 namespace MusicoWindows.Controls;
 
@@ -29,6 +31,7 @@ public partial class SaveCloudFolderDialog : UserControl
     private bool _singleTrackMode;
     private Track? _singleTrack;
     private bool _isWholeRootExport = true;
+    private bool _isUpdatingSourceUrl;
 
     private sealed record QualityChoice(string QualityId, string Label);
 
@@ -553,19 +556,20 @@ public partial class SaveCloudFolderDialog : UserControl
         });
     }
 
-    private void SaveSourceUrl_Click(object sender, RoutedEventArgs e) => ApplyEditedSourceUrl();
+    private async void SaveSourceUrl_Click(object sender, RoutedEventArgs e) =>
+        await UiActionRunner.RunSafeAsync(ApplyEditedSourceUrlAsync, "SaveCloudFolderDialog.SaveSourceUrl");
 
     private void CancelEditSourceUrl_Click(object sender, RoutedEventArgs e)
     {
         EditSourcePanel.Visibility = Visibility.Collapsed;
     }
 
-    private void EditSourceUrlBox_KeyDown(object sender, KeyEventArgs e)
+    private async void EditSourceUrlBox_KeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter)
         {
             e.Handled = true;
-            ApplyEditedSourceUrl();
+            await UiActionRunner.RunSafeAsync(ApplyEditedSourceUrlAsync, "SaveCloudFolderDialog.EditSourceUrlKeyDown");
         }
         else if (e.Key == Key.Escape)
         {
@@ -574,20 +578,24 @@ public partial class SaveCloudFolderDialog : UserControl
         }
     }
 
-    private void ApplyEditedSourceUrl()
+    private async Task ApplyEditedSourceUrlAsync()
     {
-        if (_services is null || _root is null) return;
+        if (_services is null || _root is null || _isUpdatingSourceUrl) return;
+        _isUpdatingSourceUrl = true;
+        var services = _services;
+        var root = _root;
+        string relativePath = _updateRelativePath;
         string raw = EditSourceUrlBox.Text.Trim();
-        var previousTracking = _services.Library.GetCloudTracking(_root.Id, _updateRelativePath);
+        var previousTracking = services.Library.GetCloudTracking(root.Id, relativePath);
 
         try
         {
-            _services.Library.UpdateCloudTrackingAddress(
-                _root.Id,
-                _updateRelativePath,
+            await services.Library.UpdateCloudTrackingAddressAsync(
+                root.Id,
+                relativePath,
                 raw,
-                previousTracking?.Cookie ?? _root.Cookie,
-                previousTracking?.ProxyUrl ?? _root.ProxyUrl,
+                previousTracking?.Cookie ?? root.Cookie,
+                previousTracking?.ProxyUrl ?? root.ProxyUrl,
                 preferredProviderId: null,
                 streamQualityId: previousTracking?.StreamQualityId,
                 downloadQualityId: previousTracking?.DownloadQualityId,
@@ -598,14 +606,20 @@ public partial class SaveCloudFolderDialog : UserControl
             ShowError(ex.Message);
             return;
         }
+        finally
+        {
+            _isUpdatingSourceUrl = false;
+        }
+
+        if (!IsOpen || _services is null || _root is null || _root.Id != root.Id) return;
 
         EditSourcePanel.Visibility = Visibility.Collapsed;
         ErrorBanner.Visibility = Visibility.Collapsed;
 
-        var updatedRoot = _services.Library.GetRoot(_root.Id) ?? _root;
+        var updatedRoot = _services.Library.GetRoot(root.Id) ?? root;
         _root = updatedRoot;
-        var updatedTracking = _services.Library.GetCloudTracking(updatedRoot.Id, _updateRelativePath);
-        UpdateTrackedSourceBanner(updatedRoot, _updateRelativePath, updatedTracking);
+        var updatedTracking = _services.Library.GetCloudTracking(updatedRoot.Id, relativePath);
+        UpdateTrackedSourceBanner(updatedRoot, relativePath, updatedTracking);
 
         if (_activeJobId is Guid oldJobId)
         {
@@ -613,10 +627,10 @@ public partial class SaveCloudFolderDialog : UserControl
         }
         DetachSubscription();
 
-        string targetFolderPath = string.IsNullOrEmpty(_updateRelativePath)
+        string targetFolderPath = string.IsNullOrEmpty(relativePath)
             ? updatedRoot.Path ?? string.Empty
-            : FolderScanner.CombinePath(updatedRoot.Path ?? string.Empty, _updateRelativePath);
-        var nextJob = _services.Downloads.StartFolderUpdate(updatedRoot, targetFolderPath, updatedTracking, _updateRelativePath);
+            : FolderScanner.CombinePath(updatedRoot.Path ?? string.Empty, relativePath);
+        var nextJob = _services.Downloads.StartFolderUpdate(updatedRoot, targetFolderPath, updatedTracking, relativePath);
         AttachToJob(_services, nextJob);
     }
 

@@ -614,7 +614,10 @@ public partial class SettingsView : UserControl
     {
         if (_ctx is null || _ctx.Services.Library.IsScanning)
             return;
-        await _ctx.Services.Library.RescanAsync();
+        await UiActionRunner.RunSafeAsync(
+            () => _ctx.Services.Library.RescanAsync(),
+            "SettingsView.RescanLibrary",
+            _ctx.ShowToast);
     }
 
     private void CheckUpdates_Click(object sender, RoutedEventArgs e)
@@ -660,8 +663,14 @@ public partial class SettingsView : UserControl
     private async void GDriveSignIn_Click(object sender, RoutedEventArgs e)
     {
         if (_ctx is null) return;
-        _ctx.Services.GoogleDriveOAuth.UpdateClientCredentials(GDriveClientIdBox.Text, GDriveClientSecretBox.Password);
-        await _ctx.Services.GoogleDriveOAuth.StartSignInAsync();
+        await UiActionRunner.RunSafeAsync(
+            () =>
+            {
+                _ctx.Services.GoogleDriveOAuth.UpdateClientCredentials(GDriveClientIdBox.Text, GDriveClientSecretBox.Password);
+                return _ctx.Services.GoogleDriveOAuth.StartSignInAsync();
+            },
+            "SettingsView.GDriveSignIn",
+            _ctx.ShowToast);
     }
 
     private void GDriveSignOut_Click(object sender, RoutedEventArgs e)

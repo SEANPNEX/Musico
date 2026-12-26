@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -48,6 +49,7 @@ public partial class MainWindow : Window
     private Guid? _activePlaylistId;
     private string? _cachedBgImagePath;
     private DateTime _cachedBgImageWriteUtc;
+    private CancellationTokenSource? _bgImageCts;
     private bool _dynamicPlaylistsRefreshQueued;
 
     public MainWindow(AppServices services, bool isSmokeTest = false)
@@ -135,6 +137,7 @@ public partial class MainWindow : Window
         Closing += OnMainWindowClosing;
         Closed += (_, _) =>
         {
+            CancelPendingBackgroundImageDecode();
             _hwndSource?.RemoveHook(WndProc);
             _hwndSource = null;
             _miniPlayer?.Close();
@@ -239,14 +242,26 @@ public partial class MainWindow : Window
         RefreshDownloadsFooter();
     }
 
+    private void CancelPendingBackgroundImageDecode()
+    {
+        var cts = _bgImageCts;
+        _bgImageCts = null;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { /* ignore */ }
+            cts.Dispose();
+        }
+    }
+
     private void RefreshBackgroundImageLayer()
     {
         AppearanceSettings settings = ThemeManager.CurrentSettings;
         ContentBackdropLayer.Opacity = AppearanceSettings.ClampBackgroundOpacity(settings.BackgroundOpacity);
 
         string? imagePath = ThemeManager.ResolveBackgroundImagePath();
-        if (string.IsNullOrWhiteSpace(imagePath) || !File.Exists(imagePath))
+        if (string.IsNullOrWhiteSpace(imagePath))
         {
+            CancelPendingBackgroundImageDecode();
             _cachedBgImagePath = null;
             WindowBackgroundImage.Source = null;
             WindowBackgroundImage.Visibility = Visibility.Collapsed;
@@ -254,14 +269,48 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (string.Equals(_cachedBgImagePath, imagePath, StringComparison.OrdinalIgnoreCase) &&
+            WindowBackgroundImage.Source is not null)
+        {
+            ApplyBackgroundImageVisuals(settings);
+        }
+
+        CancelPendingBackgroundImageDecode();
+        var cts = new CancellationTokenSource();
+        _bgImageCts = cts;
+        string? knownPath = _cachedBgImagePath;
+        DateTime knownWriteUtc = _cachedBgImageWriteUtc;
+        bool hasSource = WindowBackgroundImage.Source is not null;
+        _ = DecodeBackgroundImageAsync(imagePath, knownPath, knownWriteUtc, hasSource, cts.Token);
+    }
+
+    private async Task DecodeBackgroundImageAsync(
+        string imagePath,
+        string? knownPath,
+        DateTime knownWriteUtc,
+        bool hasSource,
+        CancellationToken ct)
+    {
+        (bool exists, bool changed, DateTime writeUtc, BitmapImage? bitmap) result;
         try
         {
-            DateTime writeUtc = File.GetLastWriteTimeUtc(imagePath);
-            if (!string.Equals(_cachedBgImagePath, imagePath, StringComparison.OrdinalIgnoreCase) ||
-                _cachedBgImageWriteUtc != writeUtc ||
-                WindowBackgroundImage.Source is null)
+            result = await Task.Run(() =>
             {
+                if (ct.IsCancellationRequested || !File.Exists(imagePath))
+                    return (false, false, default(DateTime), (BitmapImage?)null);
+
+                DateTime writeUtc = File.GetLastWriteTimeUtc(imagePath);
+                if (hasSource &&
+                    string.Equals(knownPath, imagePath, StringComparison.OrdinalIgnoreCase) &&
+                    knownWriteUtc == writeUtc)
+                {
+                    return (true, false, writeUtc, (BitmapImage?)null);
+                }
+
                 byte[] bytes = File.ReadAllBytes(imagePath);
+                if (ct.IsCancellationRequested)
+                    return (true, false, writeUtc, (BitmapImage?)null);
+
                 using var ms = new MemoryStream(bytes);
                 var bmp = new BitmapImage();
                 bmp.BeginInit();
@@ -269,41 +318,77 @@ public partial class MainWindow : Window
                 bmp.StreamSource = ms;
                 bmp.EndInit();
                 bmp.Freeze();
-
-                WindowBackgroundImage.Source = bmp;
-                _cachedBgImagePath = imagePath;
-                _cachedBgImageWriteUtc = writeUtc;
-            }
-
-            WindowBackgroundImage.Opacity = settings.BackgroundImageOpacity;
-            bool hasBlur = settings.BackgroundImageBlur > 0.05;
-            WindowBackgroundImage.Effect = hasBlur
-                ? new BlurEffect
-                {
-                    Radius = settings.BackgroundImageBlur,
-                    KernelType = KernelType.Gaussian
-                }
-                : null;
-            WindowBackgroundImage.CacheMode = hasBlur ? new BitmapCache() : null;
-            WindowBackgroundImage.Visibility = Visibility.Visible;
-
-            ThemePalette? palette = ThemeManager.CurrentPalette;
-            RgbColor scrimBase = palette is not null
-                ? new RgbColor(palette.ContentBackground.R, palette.ContentBackground.G, palette.ContentBackground.B)
-                : (ThemeManager.IsDark ? new RgbColor(0x14, 0x14, 0x14) : new RgbColor(0xF2, 0xF2, 0xF2));
-            byte scrimAlpha = ColorMath.ComputeBackgroundScrimAlpha(settings);
-
-            var scrimBrush = new SolidColorBrush(Color.FromArgb(scrimAlpha, scrimBase.R, scrimBase.G, scrimBase.B));
-            scrimBrush.Freeze();
-            WindowBackgroundScrim.Background = scrimBrush;
-            WindowBackgroundScrim.Visibility = Visibility.Visible;
+                return (true, true, writeUtc, (BitmapImage?)bmp);
+            }, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
         }
         catch
         {
-            WindowBackgroundImage.Source = null;
-            WindowBackgroundImage.Visibility = Visibility.Collapsed;
-            WindowBackgroundScrim.Visibility = Visibility.Collapsed;
+            result = (false, false, default, null);
         }
+
+        if (ct.IsCancellationRequested) return;
+
+        try
+        {
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (ct.IsCancellationRequested) return;
+                if (!result.exists)
+                {
+                    _cachedBgImagePath = null;
+                    WindowBackgroundImage.Source = null;
+                    WindowBackgroundImage.Visibility = Visibility.Collapsed;
+                    WindowBackgroundScrim.Visibility = Visibility.Collapsed;
+                    return;
+                }
+
+                if (result.changed && result.bitmap is not null)
+                {
+                    WindowBackgroundImage.Source = result.bitmap;
+                    _cachedBgImagePath = imagePath;
+                    _cachedBgImageWriteUtc = result.writeUtc;
+                }
+
+                if (WindowBackgroundImage.Source is not null)
+                {
+                    ApplyBackgroundImageVisuals(ThemeManager.CurrentSettings);
+                }
+            }, DispatcherPriority.Background);
+        }
+        catch (OperationCanceledException)
+        {
+            // Dispatcher shutting down.
+        }
+    }
+
+    private void ApplyBackgroundImageVisuals(AppearanceSettings settings)
+    {
+        WindowBackgroundImage.Opacity = settings.BackgroundImageOpacity;
+        bool hasBlur = settings.BackgroundImageBlur > 0.05;
+        WindowBackgroundImage.Effect = hasBlur
+            ? new BlurEffect
+            {
+                Radius = settings.BackgroundImageBlur,
+                KernelType = KernelType.Gaussian
+            }
+            : null;
+        WindowBackgroundImage.CacheMode = hasBlur ? new BitmapCache() : null;
+        WindowBackgroundImage.Visibility = Visibility.Visible;
+
+        ThemePalette? palette = ThemeManager.CurrentPalette;
+        RgbColor scrimBase = palette is not null
+            ? new RgbColor(palette.ContentBackground.R, palette.ContentBackground.G, palette.ContentBackground.B)
+            : (ThemeManager.IsDark ? new RgbColor(0x14, 0x14, 0x14) : new RgbColor(0xF2, 0xF2, 0xF2));
+        byte scrimAlpha = ColorMath.ComputeBackgroundScrimAlpha(settings);
+
+        var scrimBrush = new SolidColorBrush(Color.FromArgb(scrimAlpha, scrimBase.R, scrimBase.G, scrimBase.B));
+        scrimBrush.Freeze();
+        WindowBackgroundScrim.Background = scrimBrush;
+        WindowBackgroundScrim.Visibility = Visibility.Visible;
     }
 
     private void UpdateMaximizedState()

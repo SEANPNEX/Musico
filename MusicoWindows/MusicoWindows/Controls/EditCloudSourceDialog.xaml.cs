@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -10,6 +11,7 @@ using MusicoWindows.Localization;
 using MusicoWindows.Models;
 using MusicoWindows.Stores;
 using MusicoWindows.Theme;
+using MusicoWindows.Views;
 
 namespace MusicoWindows.Controls;
 
@@ -278,9 +280,10 @@ public partial class EditCloudSourceDialog : UserControl
         SaveButton.IsEnabled = !busy && !string.IsNullOrWhiteSpace(UrlBox.Text);
     }
 
-    private async void Save_Click(object sender, RoutedEventArgs e) => await SaveAsync();
+    private async void Save_Click(object sender, RoutedEventArgs e) =>
+        await UiActionRunner.RunSafeAsync(SaveAsync, "EditCloudSourceDialog.Save");
 
-    private async System.Threading.Tasks.Task SaveAsync()
+    private async Task SaveAsync()
     {
         if (_services is null || _root is null || _isBusy) return;
 
@@ -335,7 +338,7 @@ public partial class EditCloudSourceDialog : UserControl
                     ? classified.Match.NormalizedUrl!
                     : CloudUrlClassifier.ExtractCloudUrl(rawUrl, _services.CloudProviders);
 
-                _services.Library.UpdateCloudTrackingAddress(
+                await _services.Library.UpdateCloudTrackingAddressAsync(
                     _root.Id,
                     _relativePath,
                     effectiveUrl,
@@ -386,7 +389,7 @@ public partial class EditCloudSourceDialog : UserControl
         if (e.Key == Key.Enter)
         {
             e.Handled = true;
-            await SaveAsync();
+            await UiActionRunner.RunSafeAsync(SaveAsync, "EditCloudSourceDialog.KeyDownSave");
         }
         else if (e.Key == Key.Escape && !_isBusy)
         {

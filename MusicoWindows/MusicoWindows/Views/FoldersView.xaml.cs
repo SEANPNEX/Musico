@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -50,6 +51,10 @@ public sealed class FolderSubfolderItem
 
 public sealed class FolderTrackItem : INotifyPropertyChanged
 {
+    private bool _isCurrent;
+    private bool _isPlaying;
+    private Brush _rowBackground = Brushes.Transparent;
+    private Brush _titleBrush = Brushes.White;
     private Visibility _selectionCheckVisibility = Visibility.Collapsed;
 
     public int Index { get; init; }
@@ -66,16 +71,60 @@ public sealed class FolderTrackItem : INotifyPropertyChanged
     public string? ArtworkKey { get; init; }
     public CloudThumbnailCache? ThumbnailCache { get; init; }
     public string? RemoteArtworkUrl { get; init; }
-    public bool IsCurrent { get; init; }
-    public bool IsPlaying { get; init; }
     public bool IsAvailable { get; init; } = true;
     public double RowOpacity => IsAvailable ? 1.0 : 0.42;
-    public Visibility ActiveVisibility => IsCurrent ? Visibility.Visible : Visibility.Collapsed;
-    public string StateGlyph => IsPlaying ? "\uE768" : "\uE769";
-    public Visibility StateVisibility => IsCurrent ? Visibility.Visible : Visibility.Collapsed;
-    public Brush RowBackground { get; init; } = Brushes.Transparent;
-    public Brush TitleBrush { get; init; } = Brushes.White;
-    public FontWeight TitleFontWeight => IsCurrent ? FontWeights.SemiBold : FontWeights.Normal;
+    public Visibility ActiveVisibility => _isCurrent ? Visibility.Visible : Visibility.Collapsed;
+    public string StateGlyph => _isPlaying ? "\uE768" : "\uE769";
+    public Visibility StateVisibility => _isCurrent ? Visibility.Visible : Visibility.Collapsed;
+    public FontWeight TitleFontWeight => _isCurrent ? FontWeights.SemiBold : FontWeights.Normal;
+
+    public bool IsCurrent
+    {
+        get => _isCurrent;
+        set
+        {
+            if (_isCurrent == value) return;
+            _isCurrent = value;
+            OnPropertyChanged(nameof(IsCurrent));
+            OnPropertyChanged(nameof(ActiveVisibility));
+            OnPropertyChanged(nameof(StateVisibility));
+            OnPropertyChanged(nameof(TitleFontWeight));
+        }
+    }
+
+    public bool IsPlaying
+    {
+        get => _isPlaying;
+        set
+        {
+            if (_isPlaying == value) return;
+            _isPlaying = value;
+            OnPropertyChanged(nameof(IsPlaying));
+            OnPropertyChanged(nameof(StateGlyph));
+        }
+    }
+
+    public Brush RowBackground
+    {
+        get => _rowBackground;
+        set
+        {
+            if (ReferenceEquals(_rowBackground, value)) return;
+            _rowBackground = value;
+            OnPropertyChanged(nameof(RowBackground));
+        }
+    }
+
+    public Brush TitleBrush
+    {
+        get => _titleBrush;
+        set
+        {
+            if (ReferenceEquals(_titleBrush, value)) return;
+            _titleBrush = value;
+            OnPropertyChanged(nameof(TitleBrush));
+        }
+    }
 
     public Visibility SelectionCheckVisibility
     {
@@ -84,11 +133,14 @@ public sealed class FolderTrackItem : INotifyPropertyChanged
         {
             if (_selectionCheckVisibility == value) return;
             _selectionCheckVisibility = value;
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(SelectionCheckVisibility)));
+            OnPropertyChanged(nameof(SelectionCheckVisibility));
         }
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
+
+    private void OnPropertyChanged(string propertyName) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
 }
 
 public partial class FoldersView : UserControl
@@ -106,6 +158,8 @@ public partial class FoldersView : UserControl
     private bool _refreshQueued;
     private DispatcherTimer? _syncRefreshTimer;
     private List<FolderTrackItem> _currentTrackItems = new();
+    private readonly Dictionary<string, FolderTrackItem> _trackItemById = new(StringComparer.Ordinal);
+    private string? _activeTrackId;
     private Point _dragStartPoint;
     private FolderTrackItem? _dragArmedItem;
 
@@ -184,13 +238,21 @@ public partial class FoldersView : UserControl
 
     private void OnLibraryChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (e.PropertyName is nameof(LibraryStore.IsScanning) or nameof(LibraryStore.ScanDone) or nameof(LibraryStore.ScanTotal))
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(UpdateScanBanner));
+                return;
+            }
+            UpdateScanBanner();
+            return;
+        }
+
         if (e.PropertyName is not (
             nameof(LibraryStore.Tracks) or
             nameof(LibraryStore.Roots) or
-            nameof(CloudSyncProgress) or
-            nameof(LibraryStore.IsScanning) or
-            nameof(LibraryStore.ScanDone) or
-            nameof(LibraryStore.ScanTotal)))
+            nameof(CloudSyncProgress)))
         {
             return;
         }
@@ -268,16 +330,47 @@ public partial class FoldersView : UserControl
     {
         if (e.PropertyName is nameof(PlayerController.CurrentTrack) or nameof(PlayerController.IsPlaying))
         {
-            if (_currentRootId != null) Refresh();
+            if (_currentRootId != null) UpdateActiveTrackVisuals();
         }
     }
 
-    public void Refresh()
+    private void UpdateActiveTrackVisuals()
+    {
+        if (_ctx is null || _trackItemById.Count == 0) return;
+
+        string? nextId = _ctx.Services.Player.CurrentTrack?.Id;
+        bool playerIsPlaying = _ctx.Services.Player.IsPlaying;
+        var accentSubtle = (Brush)FindResource("AccentSubtleBrush");
+        var subtleFill = (Brush)FindResource("SubtleFillBrush");
+        var accentBrush = (Brush)FindResource("AccentBrush");
+        var primaryBrush = (Brush)FindResource("TextPrimaryBrush");
+
+        if (_activeTrackId is not null &&
+            !string.Equals(_activeTrackId, nextId, StringComparison.Ordinal) &&
+            _trackItemById.TryGetValue(_activeTrackId, out var prevItem))
+        {
+            prevItem.IsCurrent = false;
+            prevItem.IsPlaying = false;
+            prevItem.RowBackground = subtleFill;
+            prevItem.TitleBrush = primaryBrush;
+        }
+
+        if (nextId is not null && _trackItemById.TryGetValue(nextId, out var nextItem))
+        {
+            nextItem.IsCurrent = true;
+            nextItem.IsPlaying = playerIsPlaying;
+            nextItem.RowBackground = accentSubtle;
+            nextItem.TitleBrush = accentBrush;
+        }
+
+        _activeTrackId = nextId;
+    }
+
+    private void UpdateScanBanner()
     {
         if (_ctx is null) return;
         var lib = _ctx.Services.Library;
 
-        // Scan banner
         if (lib.IsScanning)
         {
             ScanBanner.Visibility = Visibility.Visible;
@@ -320,6 +413,14 @@ public partial class FoldersView : UserControl
             ScanBanner.Visibility = Visibility.Collapsed;
         }
         RescanButton.IsEnabled = !lib.IsScanning;
+    }
+
+    public void Refresh()
+    {
+        if (_ctx is null) return;
+        var lib = _ctx.Services.Library;
+
+        UpdateScanBanner();
 
         // If drilled root was removed, jump back to roots
         if (_currentRootId is Guid rid)
@@ -473,10 +574,13 @@ public partial class FoldersView : UserControl
                     Style = (Style)FindResource("Win10ButtonStyle"),
                     Margin = new Thickness(0, 0, 8, 4)
                 };
-                locateBtn.Click += async (_, e) =>
+                locateBtn.Click += (_, e) =>
                 {
                     e.Handled = true;
-                    await PickAndRelocateAsync(rootId);
+                    _ = UiActionRunner.RunSafeAsync(
+                        () => PickAndRelocateAsync(rootId),
+                        "FoldersView.LocateAgainButton",
+                        _ctx?.ShowToast);
                 };
                 actions.Children.Add(locateBtn);
             }
@@ -697,7 +801,13 @@ public partial class FoldersView : UserControl
                         }
                         if (capturedRoot.Kind == RootKind.Picked)
                         {
-                            m.Items.Add(TrackMenuHelper.CreateItem(L.Get("Folders_LocateAgain"), "\uE8DA", async () => await PickAndRelocateAsync(rootId)));
+                            m.Items.Add(TrackMenuHelper.CreateItem(
+                                L.Get("Folders_LocateAgain"),
+                                "\uE8DA",
+                                () => _ = UiActionRunner.RunSafeAsync(
+                                    () => PickAndRelocateAsync(rootId),
+                                    "FoldersView.LocateAgainMenu",
+                                    _ctx.ShowToast)));
                         }
                         int excludedCount = capturedRoot.ExcludedPaths?.Count ?? 0;
                         if (excludedCount > 0)
@@ -705,7 +815,10 @@ public partial class FoldersView : UserControl
                             m.Items.Add(TrackMenuHelper.CreateItem(
                                 L.Format("Folders_RestoreRemovedSubfolders", excludedCount),
                                 "\uE7A7",
-                                async () => await currentLib.RestoreExcludedFoldersAsync(rootId)));
+                                () => _ = UiActionRunner.RunSafeAsync(
+                                    () => currentLib.RestoreExcludedFoldersAsync(rootId),
+                                    "FoldersView.RestoreExcludedFolders",
+                                    _ctx.ShowToast)));
                         }
                         m.Items.Add(TrackMenuHelper.CreateItem(L.Get("Folders_RemoveFolder"), "\uE74D", () => ConfirmRemoveRoot(capturedRoot)));
                     });
@@ -736,7 +849,10 @@ public partial class FoldersView : UserControl
             });
             sp.Children.Add(new TextBlock { Text = L.Get("Folders_RestoreMusicFolder"), VerticalAlignment = VerticalAlignment.Center });
             restoreBtn.Content = sp;
-            restoreBtn.Click += async (_, _) => await lib.RestoreAppFolderAsync();
+            restoreBtn.Click += (_, _) => _ = UiActionRunner.RunSafeAsync(
+                () => lib.RestoreAppFolderAsync(),
+                "FoldersView.RestoreAppFolder",
+                _ctx?.ShowToast);
             ContentStack.Children.Add(restoreBtn);
         }
     }
@@ -929,6 +1045,8 @@ public partial class FoldersView : UserControl
         Visibility checkVis = _isSelectionMode ? Visibility.Visible : Visibility.Collapsed;
 
         var trackItems = new List<FolderTrackItem>(directTracks.Count);
+        _trackItemById.Clear();
+        _activeTrackId = currentTrackId;
         for (int i = 0; i < directTracks.Count; i++)
         {
             var track = directTracks[i];
@@ -958,6 +1076,7 @@ public partial class FoldersView : UserControl
                 SelectionCheckVisibility = checkVis
             };
             trackItems.Add(item);
+            _trackItemById[track.Id] = item;
             listItems.Add(item);
         }
 
@@ -1000,6 +1119,8 @@ public partial class FoldersView : UserControl
             FolderItemsList.ItemsSource = null;
             FolderItemsList.Visibility = Visibility.Collapsed;
             _currentTrackItems = new List<FolderTrackItem>();
+            _trackItemById.Clear();
+            _activeTrackId = null;
         }
         finally
         {
@@ -1487,14 +1608,17 @@ public partial class FoldersView : UserControl
         };
         if (dlg.ShowDialog() != true) return;
 
-        try
+        await UiActionRunner.RunSafeAsync(async () =>
         {
-            await _ctx.Services.Library.AddRootAsync(dlg.FolderName);
-        }
-        catch (Exception ex)
-        {
-            _ctx.OpenConfirm(L.Get("Folders_CouldNotAddTitle"), ex.Message, L.Get("Common_OK"), null, false);
-        }
+            try
+            {
+                await _ctx.Services.Library.AddRootAsync(dlg.FolderName);
+            }
+            catch (Exception ex)
+            {
+                _ctx.OpenConfirm(L.Get("Folders_CouldNotAddTitle"), ex.Message, L.Get("Common_OK"), null, false);
+            }
+        }, "FoldersView.AddFolder", _ctx.ShowToast);
     }
 
     private async System.Threading.Tasks.Task PickAndRelocateAsync(Guid rootId)
@@ -1846,42 +1970,6 @@ public partial class FoldersView : UserControl
         return badge;
     }
 
-    private Button CreateCompactRowButton(
-        string glyph,
-        string label,
-        string tooltip,
-        Thickness margin,
-        RoutedEventHandler onClick,
-        bool isEnabled = true)
-    {
-        var btn = new Button
-        {
-            Style = (Style)FindResource("Win10ButtonStyle"),
-            ToolTip = tooltip,
-            Margin = margin,
-            Padding = new Thickness(8, 4, 8, 4),
-            IsEnabled = isEnabled
-        };
-        var content = new StackPanel { Orientation = Orientation.Horizontal };
-        content.Children.Add(new TextBlock
-        {
-            Text = glyph,
-            FontFamily = (FontFamily)FindResource("Win10GlyphFont"),
-            FontSize = 11,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 5, 0)
-        });
-        content.Children.Add(new TextBlock
-        {
-            Text = label,
-            FontSize = 12,
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        btn.Content = content;
-        btn.Click += onClick;
-        return btn;
-    }
-
     private void RemoveRoot_Click(object sender, RoutedEventArgs e)
     {
         if (_ctx is null || _currentRootId is not Guid rid) return;
@@ -1900,7 +1988,10 @@ public partial class FoldersView : UserControl
     private async void Rescan_Click(object sender, RoutedEventArgs e)
     {
         if (_ctx is null) return;
-        await _ctx.Services.Library.RescanAsync();
+        await UiActionRunner.RunSafeAsync(
+            () => _ctx.Services.Library.RescanAsync(),
+            "FoldersView.Rescan",
+            _ctx.ShowToast);
     }
 
     private void SortCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1914,22 +2005,23 @@ public partial class FoldersView : UserControl
     private void NewFolder_Click(object sender, RoutedEventArgs e)
     {
         if (_ctx is null || _currentRootId is not Guid rid) return;
+        string targetPath = _currentPath;
         _ctx.OpenTextPrompt(
             L.Get("Folders_NewFolder"),
             L.Get("Folders_NewFolderPrompt"),
             string.Empty,
             L.Get("Common_Create"),
-            async name =>
+            name => _ = UiActionRunner.RunSafeAsync(async () =>
             {
                 try
                 {
-                    await _ctx.Services.Library.CreateSubfolderAsync(rid, _currentPath, name);
+                    await _ctx.Services.Library.CreateSubfolderAsync(rid, targetPath, name);
                 }
                 catch (Exception ex)
                 {
                     _ctx.OpenConfirm(L.Get("Folders_CouldNotCreateTitle"), ex.Message, L.Get("Common_OK"), null, false);
                 }
-            });
+            }, "FoldersView.CreateSubfolder", _ctx.ShowToast));
     }
 
     private void PlayFolder_Click(object sender, RoutedEventArgs e)

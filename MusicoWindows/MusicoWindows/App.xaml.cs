@@ -342,6 +342,15 @@ public partial class App : Application
         {
             try
             {
+                ThemeManager.FlushPendingSave();
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.WriteCrashLog(ex, "App.OnExit.ThemeFlush", preferredDirectory: _smokeStateDir);
+            }
+
+            try
+            {
                 Services?.Dispose();
             }
             catch (Exception ex)
