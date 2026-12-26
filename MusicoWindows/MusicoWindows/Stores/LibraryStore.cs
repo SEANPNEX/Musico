@@ -1082,31 +1082,6 @@ public sealed class LibraryStore : ObservableStore, IDisposable
             updateQualityPrefs,
             ct);
 
-    [Obsolete("Use UpdateCloudTrackingAddressAsync")]
-    public void UpdateCloudTrackingAddress(
-        Guid rootId,
-        string relativePath,
-        string newSourceUrl,
-        string? cookie,
-        string? proxyUrl,
-        string? preferredProviderId = null,
-        string? streamQualityId = null,
-        string? downloadQualityId = null,
-        bool updateQualityPrefs = false)
-    {
-        Task.Run(() => UpdateCloudTrackingAddressAsync(
-            rootId,
-            relativePath,
-            newSourceUrl,
-            cookie,
-            proxyUrl,
-            preferredProviderId,
-            streamQualityId,
-            downloadQualityId,
-            updateQualityPrefs,
-            CancellationToken.None)).GetAwaiter().GetResult();
-    }
-
     internal void CommitCloudTrackingAddressUpdate(
         Guid rootId,
         string norm,
