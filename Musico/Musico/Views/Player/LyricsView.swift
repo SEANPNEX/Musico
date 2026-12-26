@@ -27,8 +27,8 @@ struct LyricsView: View {
     @State private var importError: String?
     /// Bumped after an import, cloud confirm, or removal to reload.
     @State private var revision = 0
-    @State private var isManualScrolling = false
-    @State private var scrollGraceTask: Task<Void, Never>?
+    /// Monotonic token bumped each time `lyrics` finishes loading, giving O(1) `Equatable` diffs in `TimedLyricsContentView`.
+    @State private var lyricsToken: UInt64 = 0
 
     private var loadKey: String { "\(player?.currentTrack?.id ?? "")#\(revision)" }
 
@@ -137,7 +137,11 @@ struct LyricsView: View {
     private var lyricsBodyContent: some View {
         Group {
             if let lyrics {
-                if lyrics.isTimed { timed(lyrics) } else { plain(lyrics) }
+                if lyrics.isTimed {
+                    TimedLyricsClockBridge(lyrics: lyrics, lyricsToken: lyricsToken)
+                } else {
+                    plain(lyrics)
+                }
             } else {
                 ContentUnavailableView {
                     Label(L10n.tr("No Lyrics"), systemImage: "quote.bubble")
@@ -324,6 +328,7 @@ struct LyricsView: View {
         guard let player, let library, let track = player.currentTrack else {
             lyrics = nil
             source = nil
+            lyricsToken &+= 1
             return
         }
         let embedded = await library.embeddedLyrics(for: track)
@@ -337,14 +342,7 @@ struct LyricsView: View {
         )
         lyrics = found?.0
         source = found?.1
-    }
-
-    private var timedLyricBaseFontSize: CGFloat {
-        switch themeManager.settings.lyricsFontSize {
-        case .compact: return 17
-        case .medium: return 20
-        case .large: return 24
-        }
+        lyricsToken &+= 1
     }
 
     private var plainLyricBaseFontSize: CGFloat {
@@ -352,6 +350,103 @@ struct LyricsView: View {
         case .compact: return 15
         case .medium: return 17
         case .large: return 20
+        }
+    }
+
+    private var lyricHorizontalAlignment: HorizontalAlignment {
+        themeManager.settings.lyricsAlignment == .center ? .center : .leading
+    }
+
+    private var lyricFrameAlignment: Alignment {
+        themeManager.settings.lyricsAlignment == .center ? .center : .leading
+    }
+
+    private var lyricTextAlignment: TextAlignment {
+        themeManager.settings.lyricsAlignment == .center ? .center : .leading
+    }
+
+    static func activeLineIndex(in lyrics: Lyrics, at time: TimeInterval) -> Int? {
+        guard let matchedIndex = lyrics.lineIndex(at: time),
+              lyrics.lines.indices.contains(matchedIndex) else {
+            return nil
+        }
+
+        guard let targetTime = lyrics.lines[matchedIndex].time else {
+            return matchedIndex
+        }
+
+        return lyrics.lines.firstIndex(where: { line in
+            guard let lineTime = line.time else { return false }
+            return abs(lineTime - targetTime) < 0.02
+        }) ?? matchedIndex
+    }
+
+    static func activeLineID(in lyrics: Lyrics, at time: TimeInterval) -> Int? {
+        activeLineIndex(in: lyrics, at: time).flatMap { idx in
+            lyrics.lines.indices.contains(idx) ? lyrics.lines[idx].id : nil
+        }
+    }
+
+    private func plain(_ lyrics: Lyrics) -> some View {
+        ScrollView {
+            VStack(alignment: lyricHorizontalAlignment, spacing: 10) {
+                ForEach(lyrics.lines) { line in
+                    Text(line.text)
+                        .font(.system(size: plainLyricBaseFontSize))
+                        .multilineTextAlignment(lyricTextAlignment)
+                        .frame(maxWidth: .infinity, alignment: lyricFrameAlignment)
+                }
+            }
+            .padding(24)
+        }
+        .scrollContentBackground(.hidden)
+        .scrollIndicators(.never)
+        .background(Color.clear)
+    }
+}
+
+/// Observes `player.currentTime` at 4 Hz in isolation and only invalidates `TimedLyricsContentView`
+/// when `activeLineIndex` actually advances to a new line.
+struct TimedLyricsClockBridge: View {
+    let lyrics: Lyrics
+    let lyricsToken: UInt64
+
+    @Environment(PlayerController.self) private var player: PlayerController?
+
+    var body: some View {
+        let activeIndex = LyricsView.activeLineIndex(in: lyrics, at: player?.currentTime ?? 0)
+        TimedLyricsContentView(
+            lyrics: lyrics,
+            lyricsToken: lyricsToken,
+            activeIndex: activeIndex
+        )
+        .equatable()
+    }
+}
+
+/// Renders timed lyric rows and auto-scroll chrome without observing `player.currentTime` in `body`.
+struct TimedLyricsContentView: View, Equatable {
+    let lyrics: Lyrics
+    let lyricsToken: UInt64
+    let activeIndex: Int?
+
+    @Environment(PlayerController.self) private var player: PlayerController?
+    @Environment(\.themeManager) private var themeManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isManualScrolling = false
+    @State private var scrollGraceTask: Task<Void, Never>?
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.activeIndex == rhs.activeIndex
+            && lhs.lyricsToken == rhs.lyricsToken
+            && (lhs.lyricsToken != 0 || lhs.lyrics == rhs.lyrics)
+    }
+
+    private var timedLyricBaseFontSize: CGFloat {
+        switch themeManager.settings.lyricsFontSize {
+        case .compact: return 17
+        case .medium: return 20
+        case .large: return 24
         }
     }
 
@@ -386,36 +481,12 @@ struct LyricsView: View {
         }
     }
 
-    private func activeLineIndex(in lyrics: Lyrics, at time: TimeInterval) -> Int? {
-        guard let matchedIndex = lyrics.lineIndex(at: time),
-              lyrics.lines.indices.contains(matchedIndex) else {
-            return nil
-        }
-
-        guard let targetTime = lyrics.lines[matchedIndex].time else {
-            return matchedIndex
-        }
-
-        return lyrics.lines.firstIndex(where: { line in
-            guard let lineTime = line.time else { return false }
-            return abs(lineTime - targetTime) < 0.02
-        }) ?? matchedIndex
-    }
-
-    private func activeLineID(in lyrics: Lyrics, at time: TimeInterval) -> Int? {
-        activeLineIndex(in: lyrics, at: time).flatMap { idx in
-            lyrics.lines.indices.contains(idx) ? lyrics.lines[idx].id : nil
-        }
-    }
-
-    private func timed(_ lyrics: Lyrics) -> some View {
-        let currentTime = player?.currentTime ?? 0
-        let activeIndex = activeLineIndex(in: lyrics, at: currentTime)
+    var body: some View {
         let activeID = activeIndex.flatMap { idx in
             lyrics.lines.indices.contains(idx) ? lyrics.lines[idx].id : nil
         }
 
-        return ScrollViewReader { proxy in
+        ScrollViewReader { proxy in
             ZStack(alignment: .bottom) {
                 let scroll = ScrollView {
                     LazyVStack(alignment: lyricHorizontalAlignment, spacing: 18) {
@@ -471,7 +542,7 @@ struct LyricsView: View {
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 6).onChanged { _ in
                         beginManualScrollGrace(proxy: proxy) {
-                            activeLineID(in: lyrics, at: player?.currentTime ?? 0)
+                            LyricsView.activeLineID(in: lyrics, at: player?.currentTime ?? 0)
                         }
                     }
                 )
@@ -481,7 +552,7 @@ struct LyricsView: View {
                         scroll.onScrollPhaseChange { _, newPhase in
                             if newPhase == .interacting || newPhase == .decelerating {
                                 beginManualScrollGrace(proxy: proxy) {
-                                    activeLineID(in: lyrics, at: player?.currentTime ?? 0)
+                                    LyricsView.activeLineID(in: lyrics, at: player?.currentTime ?? 0)
                                 }
                             }
                         }
@@ -533,22 +604,5 @@ struct LyricsView: View {
             }
             .animation(MusicoMotion.viewSwitch(reduceMotion: reduceMotion), value: isManualScrolling)
         }
-    }
-
-    private func plain(_ lyrics: Lyrics) -> some View {
-        ScrollView {
-            VStack(alignment: lyricHorizontalAlignment, spacing: 10) {
-                ForEach(lyrics.lines) { line in
-                    Text(line.text)
-                        .font(.system(size: plainLyricBaseFontSize))
-                        .multilineTextAlignment(lyricTextAlignment)
-                        .frame(maxWidth: .infinity, alignment: lyricFrameAlignment)
-                }
-            }
-            .padding(24)
-        }
-        .scrollContentBackground(.hidden)
-        .scrollIndicators(.never)
-        .background(Color.clear)
     }
 }

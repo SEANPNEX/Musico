@@ -36,9 +36,7 @@ struct MiniPlayerView: View {
                     platformRow(track: track, buttonSize: buttonSize)
                 } else {
                     VStack(spacing: 0) {
-                        ProgressView(value: min(player.currentTime, max(player.duration, 0.01)), total: max(player.duration, 0.01))
-                            .progressViewStyle(.linear)
-                            .scaleEffect(x: 1, y: 0.5, anchor: .top)
+                        MiniPlayerProgressBar()
                         platformRow(track: track, buttonSize: buttonSize)
                     }
                     .background {
@@ -298,5 +296,18 @@ struct MiniPlayerView: View {
         .tint(.primary)
         .padding(.horizontal, isGlassAccessory ? 12 : 14)
         .padding(.vertical, isGlassAccessory ? 4 : 6)
+    }
+}
+
+/// Isolated 4 Hz progress-bar leaf so `MiniPlayerView` does not re-evaluate on playback ticks.
+private struct MiniPlayerProgressBar: View {
+    @Environment(PlayerController.self) private var player
+
+    var body: some View {
+        let total = max(player.duration, 0.01)
+        let current = min(max(player.currentTime, 0), total)
+        ProgressView(value: current, total: total)
+            .progressViewStyle(.linear)
+            .scaleEffect(x: 1, y: 0.5, anchor: .top)
     }
 }

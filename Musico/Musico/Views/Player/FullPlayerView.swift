@@ -780,7 +780,7 @@ private struct PlayerPanelPillButtonStyle: ButtonStyle {
     }
 }
 
-/// Soft ambient glow tinted from the active track's artwork.
+/// Soft ambient glow tinted from the active track's artwork, pre-blurred off `@MainActor`.
 private struct AmbientPlayerBackdrop: View {
     @Environment(PlayerController.self) private var player
     @Environment(LibraryStore.self) private var library
@@ -796,8 +796,6 @@ private struct AmbientPlayerBackdrop: View {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
-                    .blur(radius: 72)
-                    .saturation(1.25)
                     .opacity(0.24)
                     .scaleEffect(1.25)
                     .transition(.opacity)
@@ -809,19 +807,48 @@ private struct AmbientPlayerBackdrop: View {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.6), value: taskID)
         .task(id: taskID) {
             if let key {
-                let cache = library.artwork
-                image = await Task.detached { cache.image(forKey: key) }.value
+                guard let raw = await library.artwork.loadImage(forKey: key, targetPixelSize: 360),
+                      !Task.isCancelled else {
+                    if !Task.isCancelled { image = nil }
+                    return
+                }
+                let processed = await Task.detached(priority: .utility) {
+                    BackdropBlurCache.shared.processedImage(
+                        from: raw,
+                        cacheKey: "ambient:art:\(key)",
+                        blurRadius: 56,
+                        saturation: 1.25,
+                        maxDimension: 360
+                    )
+                }.value
+                if !Task.isCancelled {
+                    image = processed
+                }
                 return
             }
             if let remoteURL {
+                let raw: UIImage?
                 if let cached = CloudThumbnailCache.shared.cachedImage(for: remoteURL) {
-                    image = cached
+                    raw = cached
+                } else {
+                    image = nil
+                    raw = await CloudThumbnailCache.shared.loadImage(from: remoteURL)
+                }
+                guard !Task.isCancelled, let raw else {
+                    if !Task.isCancelled { image = nil }
                     return
                 }
-                image = nil
-                let loaded = await CloudThumbnailCache.shared.loadImage(from: remoteURL)
+                let processed = await Task.detached(priority: .utility) {
+                    BackdropBlurCache.shared.processedImage(
+                        from: raw,
+                        cacheKey: "ambient:remote:\(remoteURL)",
+                        blurRadius: 56,
+                        saturation: 1.25,
+                        maxDimension: 360
+                    )
+                }.value
                 if !Task.isCancelled {
-                    image = loaded
+                    image = processed
                 }
                 return
             }

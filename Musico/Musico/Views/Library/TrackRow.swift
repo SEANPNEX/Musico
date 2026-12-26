@@ -9,16 +9,55 @@ struct ArtworkView: View {
     var cornerRadius: CGFloat? = nil
 
     @Environment(LibraryStore.self) private var library
-    @State private var image: UIImage?
+    @Environment(\.displayScale) private var displayScale
+    @State private var loaded: (key: String, image: UIImage)?
+
+    private var targetPixelSize: CGFloat? {
+        guard let size, size.isFinite, size > 0 else { return nil }
+        let scale = (displayScale.isFinite && displayScale > 0) ? displayScale : 2.0
+        return size * scale
+    }
+
+    private var pixelBucket: Int {
+        ArtworkCache.pixelBucket(for: targetPixelSize)
+    }
 
     private var taskKey: String {
-        "\(artworkKey ?? "")|\(remoteArtworkURL ?? "")"
+        Self.makeTaskKey(artworkKey: artworkKey, remoteArtworkURL: remoteArtworkURL, pixelBucket: pixelBucket)
+    }
+
+    static func makeTaskKey(artworkKey: String?, remoteArtworkURL: String?, pixelBucket: Int) -> String {
+        "\(artworkKey ?? "")|\(remoteArtworkURL ?? "")|\(pixelBucket)"
+    }
+
+    static func resolvedImage(
+        loaded: (key: String, image: UIImage)?,
+        taskKey: String,
+        cachedArtwork: UIImage?,
+        cachedRemote: UIImage?
+    ) -> UIImage? {
+        if let loaded, loaded.key == taskKey {
+            return loaded.image
+        }
+        return cachedArtwork ?? cachedRemote
     }
 
     var body: some View {
-        let displayImage = image
-            ?? artworkKey.flatMap { library.artwork.cachedImage(forKey: $0) }
-            ?? remoteArtworkURL.flatMap { CloudThumbnailCache.shared.cachedImage(for: $0) }
+        let currentTaskKey = taskKey
+        let targetPixels = targetPixelSize
+        let cachedArtwork = artworkKey.flatMap {
+            library.artwork.cachedImage(forKey: $0, targetPixelSize: targetPixels)
+        }
+        let cachedRemote = remoteArtworkURL.flatMap {
+            CloudThumbnailCache.shared.cachedImage(for: $0)
+        }
+        let displayImage = Self.resolvedImage(
+            loaded: loaded,
+            taskKey: currentTaskKey,
+            cachedArtwork: cachedArtwork,
+            cachedRemote: cachedRemote
+        )
+
         Color(.tertiarySystemFill)
             .aspectRatio(1, contentMode: .fit)
             .overlay {
@@ -32,36 +71,35 @@ struct ArtworkView: View {
             }
             .frame(width: size, height: size)
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius ?? ((size ?? 160) * 0.1), style: .continuous))
-            .task(id: taskKey) {
+            .task(id: currentTaskKey) {
                 if let artworkKey {
-                    if let cached = library.artwork.cachedImage(forKey: artworkKey) {
-                        if image !== cached {
-                            image = cached
+                    if let cached = library.artwork.cachedImage(forKey: artworkKey, targetPixelSize: targetPixels) {
+                        if loaded?.key != currentTaskKey || loaded?.image !== cached {
+                            loaded = (key: currentTaskKey, image: cached)
                         }
                         return
                     }
-                    let cache = library.artwork
-                    let loaded = await Task.detached { cache.image(forKey: artworkKey) }.value
+                    let decoded = await library.artwork.loadImage(forKey: artworkKey, targetPixelSize: targetPixels)
                     if !Task.isCancelled {
-                        image = loaded
+                        loaded = decoded.map { (key: currentTaskKey, image: $0) }
                     }
                     return
                 }
                 if let remoteArtworkURL {
                     if let cached = CloudThumbnailCache.shared.cachedImage(for: remoteArtworkURL) {
-                        if image !== cached {
-                            image = cached
+                        if loaded?.key != currentTaskKey || loaded?.image !== cached {
+                            loaded = (key: currentTaskKey, image: cached)
                         }
                         return
                     }
-                    image = nil
-                    let loaded = await CloudThumbnailCache.shared.loadImage(from: remoteArtworkURL)
+                    loaded = nil
+                    let decoded = await CloudThumbnailCache.shared.loadImage(from: remoteArtworkURL)
                     if !Task.isCancelled {
-                        image = loaded
+                        loaded = decoded.map { (key: currentTaskKey, image: $0) }
                     }
                     return
                 }
-                image = nil
+                loaded = nil
             }
     }
 }

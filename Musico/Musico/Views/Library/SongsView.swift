@@ -148,6 +148,14 @@ struct MacToolbarSearchState: Equatable {
 }
 
 struct SongsView: View {
+    struct DisplayedSongsCacheKey: Equatable {
+        let tracksVersion: UInt64
+        let sort: SongSort
+        let trimmedQuery: String
+        let searchField: SearchField
+        let isCloudMode: Bool
+    }
+
     private static let rowInsets = EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16)
     private struct PreviewTarget: Identifiable {
         let extensionDescriptor: CloudSearchExtensionDescriptor
@@ -178,6 +186,8 @@ struct SongsView: View {
     @State private var macSearchState = MacToolbarSearchState()
     @State private var macSearchFocusGeneration = 0
     @State private var lastHandledSearchFocusTrigger = 0
+    @State private var cachedSongsKey: DisplayedSongsCacheKey?
+    @State private var cachedSongs: [Track] = []
     #if targetEnvironment(macCatalyst)
     @State private var macContainerWidth: CGFloat = 0
     @State private var macSearchFocusRequestID = 0
@@ -213,17 +223,32 @@ struct SongsView: View {
     }
     #endif
 
-    private var songs: [Track] {
-        if isSearchingLocal {
-            return library.search(trimmedQuery, field: navigation.searchField)
-        }
+    private var displayedSongsKey: DisplayedSongsCacheKey {
+        DisplayedSongsCacheKey(
+            tracksVersion: library.tracksVersion,
+            sort: sort,
+            trimmedQuery: trimmedQuery,
+            searchField: navigation.searchField,
+            isCloudMode: isCloudMode
+        )
+    }
+
+    static func sortTracks(_ tracks: [Track], by sort: SongSort) -> [Track] {
         func ascending(_ a: String, _ b: String) -> Bool { a.localizedStandardCompare(b) == .orderedAscending }
         switch sort {
-        case .title: return library.tracks
-        case .artist: return library.tracks.sorted { $0.artist == $1.artist ? ascending($0.title, $1.title) : ascending($0.artist, $1.artist) }
-        case .album: return library.tracks.sorted { $0.album == $1.album ? ascending($0.title, $1.title) : ascending($0.album, $1.album) }
-        case .dateAdded: return library.tracks.sorted { $0.dateAdded > $1.dateAdded }
+        case .title: return tracks
+        case .artist: return tracks.sorted { $0.artist == $1.artist ? ascending($0.title, $1.title) : ascending($0.artist, $1.artist) }
+        case .album: return tracks.sorted { $0.album == $1.album ? ascending($0.title, $1.title) : ascending($0.album, $1.album) }
+        case .dateAdded: return tracks.sorted { $0.dateAdded > $1.dateAdded }
         }
+    }
+
+    private func computeSongs(for key: DisplayedSongsCacheKey) -> [Track] {
+        if key.isCloudMode { return [] }
+        if !key.trimmedQuery.isEmpty {
+            return library.search(key.trimmedQuery, field: key.searchField)
+        }
+        return Self.sortTracks(library.tracks, by: key.sort)
     }
 
     private var searchPrompt: String {
@@ -237,6 +262,8 @@ struct SongsView: View {
         let cloudSearch = navigation.cloudSearch
         let searchExtensions = activeSearchExtensions
         let selectedExt = selectedCloudExtension
+        let songsKey = displayedSongsKey
+        let displayedSongs = (cachedSongsKey == songsKey) ? cachedSongs : computeSongs(for: songsKey)
         let searchTextBinding = Binding<String>(
             get: { navigation.searchQuery },
             set: { navigation.updateSearchQueryFromUser($0) }
@@ -262,7 +289,7 @@ struct SongsView: View {
                 if let selectedExt {
                     cloudSearchListBody(ext: selectedExt, cloudSearch: cloudSearch)
                 } else {
-                    localListBody
+                    localListBody(songs: displayedSongs)
                 }
             }
             .listStyle(.plain)
@@ -362,8 +389,8 @@ struct SongsView: View {
             #endif
 
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if !isCloudMode && !songs.isEmpty {
-                    let selectableIDs = songs.filter { !$0.isEphemeral }.map(\.id)
+                if !isCloudMode && !displayedSongs.isEmpty {
+                    let selectableIDs = displayedSongs.filter { !$0.isEphemeral }.map(\.id)
                     let allSelected = !selectableIDs.isEmpty && selectableIDs.allSatisfy { selectedTrackIDs.contains($0) }
                     if isSelecting {
                         Button(allSelected ? L10n.tr("Deselect All") : L10n.tr("Select All")) {
@@ -398,7 +425,7 @@ struct SongsView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if isSelecting && !isCloudMode {
-                let selectableIDs = songs.filter { !$0.isEphemeral }.map(\.id)
+                let selectableIDs = displayedSongs.filter { !$0.isEphemeral }.map(\.id)
                 BatchSelectionBottomBar(
                     selectedCount: selectedTrackIDs.count,
                     totalCount: selectableIDs.count,
@@ -440,6 +467,10 @@ struct SongsView: View {
             .applyTheme(themeManager)
         }
         .onAppear {
+            if cachedSongsKey != songsKey {
+                cachedSongs = displayedSongs
+                cachedSongsKey = songsKey
+            }
             cloudSearch.reconcileActiveExtensions(searchExtensions, navigation: navigation)
             lastHandledSearchFocusTrigger = navigation.searchFocusTrigger
             if navigation.isSearchPresented {
@@ -470,6 +501,11 @@ struct SongsView: View {
         #endif
         .onChange(of: searchExtensions) { _, updated in
             cloudSearch.reconcileActiveExtensions(updated, navigation: navigation)
+        }
+        .onChange(of: songsKey) { _, newKey in
+            guard cachedSongsKey != newKey else { return }
+            cachedSongs = (newKey == songsKey) ? displayedSongs : computeSongs(for: newKey)
+            cachedSongsKey = newKey
         }
         .sheet(item: $previewTarget) { target in
             CloudCollectionPreviewSheet(
@@ -1502,8 +1538,7 @@ struct SongsView: View {
     // MARK: - Local Library Body
 
     @ViewBuilder
-    private var localListBody: some View {
-        let songs = self.songs
+    private func localListBody(songs: [Track]) -> some View {
         if isSearchingLocal && navigation.searchField != .keyword {
             HStack(spacing: 8) {
                 Image(systemName: "line.3.horizontal.decrease.circle.fill")

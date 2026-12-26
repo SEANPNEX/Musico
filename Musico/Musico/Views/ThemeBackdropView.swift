@@ -299,19 +299,35 @@ struct TransparentNavigationContainerApplier: UIViewRepresentable {
         #endif
     }
 
+    struct AppliedState: Equatable {
+        let isEnabled: Bool
+        let refreshTrigger: AnyHashable
+        let interfaceStyle: UIUserInterfaceStyle
+        let windowID: ObjectIdentifier?
+    }
+
     func makeUIView(context: Context) -> ProbeView {
         let view = ProbeView()
-        view.isEnabled = isEnabled
+        view.configure(isEnabled: isEnabled, refreshTrigger: refreshTrigger)
         return view
     }
 
     func updateUIView(_ uiView: ProbeView, context: Context) {
-        uiView.isEnabled = isEnabled
-        uiView.scheduleApply()
+        uiView.configure(isEnabled: isEnabled, refreshTrigger: refreshTrigger)
+    }
+
+    static func dismantleUIView(_ uiView: ProbeView, coordinator: ()) {
+        uiView.cancelPendingApplies()
     }
 
     final class ProbeView: UIView {
         var isEnabled = false
+        var refreshTrigger: AnyHashable = AnyHashable(0)
+        private(set) var lastAppliedState: AppliedState?
+        private(set) var hierarchyWalkCount = 0
+
+        private var pendingAsyncWorkItem: DispatchWorkItem?
+        private var pendingDelayedWorkItem: DispatchWorkItem?
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -319,7 +335,7 @@ struct TransparentNavigationContainerApplier: UIViewRepresentable {
             isOpaque = false
             backgroundColor = .clear
             registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: ProbeView, _) in
-                self.scheduleApply()
+                self.scheduleApplyIfStateChanged()
             }
         }
 
@@ -328,34 +344,93 @@ struct TransparentNavigationContainerApplier: UIViewRepresentable {
             fatalError("init(coder:) has not been implemented")
         }
 
+        private var currentState: AppliedState {
+            AppliedState(
+                isEnabled: isEnabled,
+                refreshTrigger: refreshTrigger,
+                interfaceStyle: traitCollection.userInterfaceStyle,
+                windowID: window.map(ObjectIdentifier.init)
+            )
+        }
+
+        func configure(isEnabled: Bool, refreshTrigger: AnyHashable) {
+            self.isEnabled = isEnabled
+            self.refreshTrigger = refreshTrigger
+            if !isEnabled {
+                cancelPendingApplies()
+                lastAppliedState = nil
+                return
+            }
+            scheduleApplyIfStateChanged()
+        }
+
+        func cancelPendingApplies() {
+            pendingAsyncWorkItem?.cancel()
+            pendingAsyncWorkItem = nil
+            pendingDelayedWorkItem?.cancel()
+            pendingDelayedWorkItem = nil
+        }
+
         override func didMoveToSuperview() {
             super.didMoveToSuperview()
-            scheduleApply()
+            if superview == nil {
+                cancelPendingApplies()
+                lastAppliedState = nil
+            } else {
+                scheduleApplyIfStateChanged()
+            }
         }
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            scheduleApply()
+            if window == nil {
+                cancelPendingApplies()
+                lastAppliedState = nil
+            } else {
+                scheduleApplyIfStateChanged()
+            }
         }
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            applyNow()
+            guard isEnabled, window != nil else { return }
+            if currentState != lastAppliedState {
+                applyNow()
+            }
+        }
+
+        func scheduleApplyIfStateChanged() {
+            guard isEnabled, window != nil else { return }
+            guard currentState != lastAppliedState else { return }
+            scheduleApply()
         }
 
         func scheduleApply() {
+            cancelPendingApplies()
+            guard isEnabled, window != nil else { return }
             applyNow()
-            DispatchQueue.main.async { [weak self] in
-                self?.applyNow()
+
+            let asyncItem = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pendingAsyncWorkItem = nil
+                self.applyNow()
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-                self?.applyNow()
+            pendingAsyncWorkItem = asyncItem
+            DispatchQueue.main.async(execute: asyncItem)
+
+            let delayedItem = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pendingDelayedWorkItem = nil
+                self.applyNow()
             }
+            pendingDelayedWorkItem = delayedItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: delayedItem)
         }
 
         func applyNow() {
             guard isEnabled, window != nil else { return }
             guard let hostVC = enclosingViewController() else { return }
+            hierarchyWalkCount += 1
             let targetVC: UIViewController = hostVC.navigationController ?? hostVC
             let clearColor = TransparentNavigationContainerApplier.clearFillColor
 
@@ -380,6 +455,7 @@ struct TransparentNavigationContainerApplier: UIViewRepresentable {
 
             // Clear the enclosing navigation controller, its child VCs, and structural container subviews.
             Self.clearControllerHierarchy(targetVC, clearColor: clearColor)
+            lastAppliedState = currentState
         }
 
         private func enclosingViewController() -> UIViewController? {
