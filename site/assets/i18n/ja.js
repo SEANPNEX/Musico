@@ -37,43 +37,20 @@ window.MUSICO_I18N.ja = {
   "home.hero.pauseAria": "ショーケース映像を一時停止",
   "home.hero.playAria": "ショーケース映像を再生",
 
-  /* Home — Three Feature Pillars */
+  /* Home — Core Craft Matrix */
   "home.pillars.title": "自分の音楽ライブラリを大切にする人へ",
   "home.pillars.sub": "毎日のリスニングを落ち着いて任せられる、3 つの基本設計。",
-  "home.p1.kicker": "01 · フォルダ",
   "home.p1.title": "フォルダ構成をそのまま残す",
   "home.p1.desc": "ドライブ上の好きなフォルダをそのまま追加できます。階層を平坦化したり、曲を別に複製したりしません。あとでドライブを移しても、場所を選び直せば再生履歴がそのまま残ります。",
-  "home.p2.kicker": "02 · キュー",
+  "home.p1.link": "フォルダとライブラリ →",
   "home.p2.title": "聴いていた続きを忘れない",
   "home.p2.desc": "仕事中、移動中、夜ふかしなど、場面ごとに別々のキューを持てます。曲名も再生位置も、シャッフルやリピートの設定も、キューごとに記憶します。",
-  "home.p3.kicker": "03 · デバイス",
+  "home.p2.link": "キューと再生 →",
   "home.p3.title": "どの端末でも自然になじむ",
   "home.p3.desc": "Mac、iPhone、iPad、Android、Windows のそれぞれに合わせて作られています。操作感もジェスチャーもショートカットも、1 曲目から手になじみます。",
+  "home.p3.link": "インストールと更新 →",
 
-  /* Home — Tactile Sound Craft Strip */
-  "home.tactile.title": "音も手触りも、ていねいに整えて",
-  "home.tactile.sub": "カーブをなぞり、ガラスのバーを動かし、スリープタイマーのダイヤルを回してみてください。触れるまでは静かに休んでいます。",
-  "home.tactile.b1.label": "音のカーブ",
-  "home.tactile.b1.title": "好みの音色に寄せる",
-  "home.tactile.b1.desc": "あたたかい音、バランス、ボーカル寄り、明るい響きのあいだをなめらかに行き来できます。",
-  "home.tactile.b1.aria": "音色カーブスライダー",
-  "home.tactile.moodWarm": "ウォーム",
-  "home.tactile.moodBalanced": "バランス",
-  "home.tactile.moodVocal": "ボーカル",
-  "home.tactile.moodBright": "ブライト",
-  "home.tactile.b2.label": "再生位置",
-  "home.tactile.b2.title": "聴きたい小節へぴたりと",
-  "home.tactile.b2.desc": "ガラスのつまみが指やカーソルに素直に追従し、長い曲でも聴きたい箇所へ迷わず移れます。",
-  "home.tactile.b2.aria": "再生位置のガラススライダー",
-  "home.tactile.b3.label": "スリープタイマー",
-  "home.tactile.b3.title": "決めた時間で静かに停止",
-  "home.tactile.b3.desc": "ガラスのダイヤルを回して分数を選ぶか、再生中の曲が終わり次第そっと一時停止できます。",
-  "home.tactile.b3.aria": "スリープタイマーダイヤル。ドラッグ、スクロール、または矢印キーで調整できます。",
-  "home.tactile.timerOff": "オフ",
-  "home.tactile.timerMin": "{n} 分",
-  "home.tactile.timerEnd": "この曲の終わりまで",
-
-  /* Home — Quiet-Details 4-Column Index */
+  /* Home — Quiet-Details Index */
   "home.details.title": "毎日の聴き心地を支える細部",
   "home.details.sub": "使わない機能は前に出さず、必要なときだけ手が届く場所に置いています。",
   "home.details.d1.title": "曲に合わせて流れる歌詞",
@@ -136,6 +113,7 @@ window.MUSICO_I18N.ja = {
   /* Home — Downloads & First-Open Notes */
   "home.dl.title": "最新ビルドを入手",
   "home.dl.sub": "無料で使えるオープンソースアプリです。GitHub Releases から直接ダウンロードでき、Mac・Android・Windows ではアプリ内更新にも対応しています。",
+  "dl.recommended": "このデバイス向け",
   "dl.apple.title": "Apple",
   "dl.apple.meta": "Mac · iPhone · iPad",
   "dl.apple.desc": "Mac 版は「アプリケーション」フォルダへドラッグするだけ。iPhone・iPad 版はご自身の Apple アカウントで署名して導入できます。",

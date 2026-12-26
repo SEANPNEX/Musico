@@ -37,43 +37,20 @@ window.MUSICO_I18N.fr = {
   "home.hero.pauseAria": "Mettre le film en pause",
   "home.hero.playAria": "Lire le film de présentation",
 
-  /* Home — Three Feature Pillars */
+  /* Home — Core Craft Matrix */
   "home.pillars.title": "Pensé pour celles et ceux qui tiennent à leur bibliothèque",
   "home.pillars.sub": "Trois attentions discrètes qui rendent l’écoute quotidienne plus calme et plus fiable.",
-  "home.p1.kicker": "01 · Dossiers",
   "home.p1.title": "Gardez vos propres dossiers",
   "home.p1.desc": "Ajoutez n’importe quel dossier de votre disque sans rien aplatir ni dupliquer. Si vous changez de disque plus tard, indiquez simplement le nouvel emplacement et votre historique d’écoute reste intact.",
-  "home.p2.kicker": "02 · Files d’attente",
+  "home.p1.link": "Dossiers et bibliothèque →",
   "home.p2.title": "Ne perdez jamais le fil",
   "home.p2.desc": "Tenez des files séparées pour le travail, les trajets ou tard le soir. Chaque file retient son titre, sa position exacte, son mode aléatoire et sa répétition.",
-  "home.p3.kicker": "03 · Appareils",
+  "home.p2.link": "Files et lecture →",
   "home.p3.title": "À sa place sur chaque écran",
   "home.p3.desc": "Écrit séparément pour Mac, iPhone, iPad, Android et Windows, afin que les boutons, les gestes et les raccourcis tombent juste dès le premier morceau.",
+  "home.p3.link": "Installation →",
 
-  /* Home — Tactile Sound Craft Strip */
-  "home.tactile.title": "Le son et le toucher, réglés avec soin",
-  "home.tactile.sub": "Glissez sur la courbe, déplacez le curseur de verre ou tournez le cadran du minuteur. Chaque commande reste calme tant que vous n’y touchez pas.",
-  "home.tactile.b1.label": "Courbe sonore",
-  "home.tactile.b1.title": "Ajuster la couleur du son",
-  "home.tactile.b1.desc": "Passez en douceur d’un rendu chaleureux, équilibré, vocal ou clair, sans vous perdre dans des réglages complexes.",
-  "home.tactile.b1.aria": "Curseur de courbe sonore",
-  "home.tactile.moodWarm": "Chaleureux",
-  "home.tactile.moodBalanced": "Équilibré",
-  "home.tactile.moodVocal": "Vocal",
-  "home.tactile.moodBright": "Clair",
-  "home.tactile.b2.label": "Défilement",
-  "home.tactile.b2.title": "Tomber sur la bonne mesure",
-  "home.tactile.b2.desc": "Un curseur de verre suit le doigt ou le pointeur sans à-coup pour parcourir facilement les morceaux longs.",
-  "home.tactile.b2.aria": "Curseur de lecture en verre",
-  "home.tactile.b3.label": "Minuteur",
-  "home.tactile.b3.title": "Programmer un arrêt en douceur",
-  "home.tactile.b3.desc": "Tournez le cadran de verre pour mettre en pause après quelques minutes ou dès la fin du morceau en cours.",
-  "home.tactile.b3.aria": "Cadran du minuteur de mise en veille. Tournez-le, faites défiler ou utilisez les touches fléchées.",
-  "home.tactile.timerOff": "Désactivé",
-  "home.tactile.timerMin": "{n} min",
-  "home.tactile.timerEnd": "Fin du morceau",
-
-  /* Home — Quiet-Details 4-Column Index */
+  /* Home — Quiet-Details Index */
   "home.details.title": "Des attentions discrètes au quotidien",
   "home.details.sub": "Tout le reste s’efface jusqu’au moment où vous en avez besoin.",
   "home.details.d1.title": "Les paroles au rythme du morceau",
@@ -136,6 +113,7 @@ window.MUSICO_I18N.fr = {
   /* Home — Downloads & First-Open Notes */
   "home.dl.title": "Obtenir la dernière version",
   "home.dl.sub": "Gratuit et open source. Téléchargement direct depuis GitHub Releases, avec mises à jour intégrées sur Mac, Android et Windows.",
+  "dl.recommended": "Recommandé pour cet appareil",
   "dl.apple.title": "Apple",
   "dl.apple.meta": "Mac · iPhone · iPad",
   "dl.apple.desc": "Glissez l’application dans Applications sur Mac, ou installez le paquet iPhone et iPad avec votre propre compte Apple.",

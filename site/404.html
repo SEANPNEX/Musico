@@ -24,13 +24,13 @@
         var lang = p || localStorage.getItem('musico-lang') || 'en';
         if (lang === 'zh' || lang === 'ja' || lang === 'fr') {
           root.lang = lang === 'zh' ? 'zh-Hans' : lang;
-          var cached = sessionStorage.getItem('musico-i18n:20261209c:' + lang);
+          var cached = sessionStorage.getItem('musico-i18n:20261227a:' + lang);
           if (!cached) {
             var base = location.pathname.indexOf('/musico') === 0 ? '/musico/' : '/';
             var pre = document.createElement('link');
             pre.rel = 'preload';
             pre.as = 'script';
-            pre.href = base + 'assets/i18n/' + lang + '.js?v=20261209c';
+            pre.href = base + 'assets/i18n/' + lang + '.js?v=20261227a';
             document.head.appendChild(pre);
           }
         } else {
@@ -43,16 +43,16 @@
   <meta name="i18n-title" content="page.title.404">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@400;500&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,500;0,8..60,600;1,8..60,400&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,500;0,8..60,600;1,8..60,400&display=swap" rel="stylesheet">
   <link id="err-favicon" rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32.png">
-  <link id="err-styles" rel="stylesheet" href="/assets/styles.css?v=20261209c">
+  <link id="err-styles" rel="stylesheet" href="/assets/css/base.css?v=20261227a">
   <script>
     (function () {
       if (location.pathname.indexOf('/musico') === 0) {
         var fav = document.getElementById('err-favicon');
         if (fav) fav.href = '/musico/assets/favicon-32.png';
         var st = document.getElementById('err-styles');
-        if (st) st.href = '/musico/assets/styles.css?v=20261209c';
+        if (st) st.href = '/musico/assets/css/base.css?v=20261227a';
       }
     })();
   </script>
@@ -81,40 +81,21 @@
       </a>
 
       <nav class="nav-links" aria-label="Primary" data-i18n-aria="nav.primaryAria">
-        <a id="err-nav-home" href="/" data-internal-link data-i18n="nav.home">Home</a>
-        <a id="err-nav-guide" href="/guide/" data-internal-link data-i18n="nav.guide">User Guide</a>
-        <a id="err-nav-dev" href="/developers/" data-internal-link data-i18n="nav.devs">Developers</a>
+        <a id="err-nav-home" href="/" data-internal-link data-i18n="nav.home" data-i18n-morph>Home</a>
+        <a id="err-nav-guide" href="/guide/" data-internal-link data-i18n="nav.guide" data-i18n-morph>User Guide</a>
+        <a id="err-nav-dev" href="/developers/" data-internal-link data-i18n="nav.devs" data-i18n-morph>Developers</a>
       </nav>
 
       <div class="nav-actions">
-        <div class="lang-menu-wrap">
-          <button id="lang-btn" class="ctrl-pill lang-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Language" data-i18n-aria="nav.lang">
-            <span id="lang-label">EN</span>
-            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-              <path d="m6 9 6 6 6-6"/>
-            </svg>
-          </button>
-          <div id="lang-menu" class="lang-menu" role="listbox" aria-label="Language" data-i18n-aria="nav.lang" hidden>
-            <button type="button" class="lang-opt" role="option" data-lang-val="en" aria-selected="true">EN</button>
-            <button type="button" class="lang-opt" role="option" data-lang-val="zh" aria-selected="false">简体中文</button>
-            <button type="button" class="lang-opt" role="option" data-lang-val="ja" aria-selected="false">日本語</button>
-            <button type="button" class="lang-opt" role="option" data-lang-val="fr" aria-selected="false">Français</button>
-          </div>
+        <div id="lang-capsule" class="locale-capsule segmented" role="radiogroup" aria-label="Language" data-i18n-aria="nav.lang">
+          <button type="button" role="radio" data-lang-val="en" aria-checked="true" title="English" aria-label="English">EN</button>
+          <button type="button" role="radio" data-lang-val="zh" aria-checked="false" title="简体中文" aria-label="简体中文">中</button>
+          <button type="button" role="radio" data-lang-val="ja" aria-checked="false" title="日本語" aria-label="日本語">日</button>
+          <button type="button" role="radio" data-lang-val="fr" aria-checked="false" title="Français" aria-label="Français">FR</button>
         </div>
 
-        <button id="theme-toggle" class="ctrl-pill" type="button" aria-pressed="false" aria-label="Switch appearance" data-i18n-aria="nav.themeAria">
-          <span class="theme-icon theme-icon--moon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
-            </svg>
-          </span>
-          <span class="theme-icon theme-icon--sun" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="12" cy="12" r="4"/>
-              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
-            </svg>
-          </span>
-          <span class="hide-xs" data-i18n="nav.theme">Theme</span>
+        <button id="theme-toggle" class="eclipse-switch" type="button" role="switch" aria-checked="false" aria-label="Switch appearance" data-i18n-aria="nav.themeAria">
+          <canvas class="eclipse-switch__canvas" width="116" height="56" aria-hidden="true"></canvas>
         </button>
 
         <button id="mobile-menu-btn" class="ctrl-pill mobile-menu-btn" type="button" aria-expanded="false" aria-controls="mobile-drawer">
@@ -128,6 +109,14 @@
   </header>
 
   <div id="mobile-drawer" class="mobile-drawer" role="dialog" aria-label="Mobile navigation" data-i18n-aria="nav.mobileAria">
+    <div class="mobile-drawer-lang">
+      <div id="mobile-lang-capsule" class="locale-capsule segmented" role="radiogroup" aria-label="Language" data-i18n-aria="nav.lang">
+        <button type="button" role="radio" data-lang-val="en" aria-checked="true">EN</button>
+        <button type="button" role="radio" data-lang-val="zh" aria-checked="false">简体中文</button>
+        <button type="button" role="radio" data-lang-val="ja" aria-checked="false">日本語</button>
+        <button type="button" role="radio" data-lang-val="fr" aria-checked="false">Français</button>
+      </div>
+    </div>
     <a id="err-mob-home" href="/" data-internal-link><span data-i18n="nav.home">Home</span><span aria-hidden="true">→</span></a>
     <a id="err-mob-guide" href="/guide/" data-internal-link><span data-i18n="nav.guide">User Guide</span><span aria-hidden="true">→</span></a>
     <a id="err-mob-dev" href="/developers/" data-internal-link><span data-i18n="nav.devs">Developers</span><span aria-hidden="true">→</span></a>
@@ -136,7 +125,7 @@
   <main id="main" class="notfound-stage">
     <section class="notfound-panel">
       <span class="notfound-code">404</span>
-      <h1 data-i18n="err404.title">Page not found</h1>
+      <h1 data-i18n="err404.title" data-i18n-morph>Page not found</h1>
       <p data-i18n="err404.desc">This link does not match any page in the Musico site. Head back home or open one of the guides below.</p>
       <div class="notfound-actions">
         <a id="err-home" class="btn-primary" href="/" data-internal-link data-i18n="err404.home">Back to Home</a>
@@ -167,21 +156,15 @@
         if (el) el.href = links[id];
       });
 
-      function loadScript(src, next) {
-        var s = document.createElement('script');
-        s.src = src;
-        if (next) {
-          s.onload = next;
-          s.onerror = next;
-        }
-        document.body.appendChild(s);
-      }
-
-      loadScript(base + 'assets/i18n/en.js?v=20261209c', function () {
-        loadScript(base + 'assets/studio-engines.js?v=20261209c', function () {
-          loadScript(base + 'assets/app.js?v=20261209c');
-        });
-      });
+      var enScript = document.createElement('script');
+      enScript.src = base + 'assets/i18n/en.js?v=20261227a';
+      enScript.onload = enScript.onerror = function () {
+        var mod = document.createElement('script');
+        mod.type = 'module';
+        mod.src = base + 'assets/js/entry-404.js?v=20261227a';
+        document.body.appendChild(mod);
+      };
+      document.body.appendChild(enScript);
     })();
   </script>
 </body>

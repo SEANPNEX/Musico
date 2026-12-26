@@ -37,43 +37,20 @@ window.MUSICO_I18N.zh = {
   "home.hero.pauseAria": "暂停演示影片",
   "home.hero.playAria": "播放演示影片",
 
-  /* Home — Three Feature Pillars */
+  /* Home — Core Craft Matrix */
   "home.pillars.title": "为自己整理曲库的人而做",
   "home.pillars.sub": "三个克制而踏实的细节，让每天听歌更顺手、更省心。",
-  "home.p1.kicker": "01 · 文件夹",
   "home.p1.title": "保留你自己的文件夹",
   "home.p1.desc": "直接添加硬盘上的任意目录，不打平结构，也不额外复制一份文件。日后换盘或挪动目录，重新指向新位置，听歌记录依然在。",
-  "home.p2.kicker": "02 · 播放队列",
+  "home.p1.link": "文件夹与曲库 →",
   "home.p2.title": "随时接回上次听的地方",
   "home.p2.desc": "工作、通勤、深夜各建一条队列。每条队列各自记住当前曲目、播放进度，以及随机与循环状态。",
-  "home.p3.kicker": "03 · 多端体验",
+  "home.p2.link": "队列与播放 →",
   "home.p3.title": "每台设备上都顺手",
   "home.p3.desc": "针对 Mac、iPhone、iPad、Android 与 Windows 分别编写，按钮布局、手势与快捷键从第一首歌起都合乎直觉。",
+  "home.p3.link": "安装与更新 →",
 
-  /* Home — Tactile Sound Craft Strip */
-  "home.tactile.title": "声音与触感，都调到顺手",
-  "home.tactile.sub": "拖动声学曲线、滑动玻璃进度条，或旋动睡眠定时转盘。未触碰时一切安静静止，指尖落上去才会回应。",
-  "home.tactile.b1.label": "声音曲线",
-  "home.tactile.b1.title": "调出顺耳的声底",
-  "home.tactile.b1.desc": "在温暖、均衡、人声与明亮之间平滑切换，不必对着密密麻麻的推子犯愁。",
-  "home.tactile.b1.aria": "声音曲线滑块",
-  "home.tactile.moodWarm": "温暖",
-  "home.tactile.moodBalanced": "均衡",
-  "home.tactile.moodVocal": "人声",
-  "home.tactile.moodBright": "明亮",
-  "home.tactile.b2.label": "进度微调",
-  "home.tactile.b2.title": "稳稳停在想听的那一句",
-  "home.tactile.b2.desc": "顺滑的玻璃滑块紧跟指尖或光标，再长的专辑曲目也能轻松跳到想听的位置。",
-  "home.tactile.b2.aria": "曲目进度玻璃滑块",
-  "home.tactile.b3.label": "睡眠定时",
-  "home.tactile.b3.title": "定好时间，安心入睡",
-  "home.tactile.b3.desc": "轻轻旋动玻璃转盘，按设定分钟数自动暂停，或在当前这首歌播完后安静收尾。",
-  "home.tactile.b3.aria": "睡眠定时转盘。拖动旋转、滚动滚轮或按方向键即可调节。",
-  "home.tactile.timerOff": "关闭",
-  "home.tactile.timerMin": "{n} 分钟",
-  "home.tactile.timerEnd": "播完当前曲目",
-
-  /* Home — Quiet-Details 4-Column Index */
+  /* Home — Quiet-Details Index */
   "home.details.title": "每天听歌时用得上的小细节",
   "home.details.sub": "其余功能平时安静收起，需要时顺手就在眼前。",
   "home.details.d1.title": "跟着歌声同步滚动歌词",
@@ -136,6 +113,7 @@ window.MUSICO_I18N.zh = {
   /* Home — Downloads & First-Open Notes */
   "home.dl.title": "获取最新版本",
   "home.dl.sub": "免费开源，直接从 GitHub Releases 下载。Mac、Android 与 Windows 均可在应用内检查更新。",
+  "dl.recommended": "适合当前设备",
   "dl.apple.title": "Apple",
   "dl.apple.meta": "Mac · iPhone · iPad",
   "dl.apple.desc": "Mac 端打开后拖入「应用程序」即可；iPhone 与 iPad 可通过个人 Apple 账号签名安装。",

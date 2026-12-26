@@ -37,43 +37,20 @@ window.MUSICO_I18N.en = {
   "home.hero.pauseAria": "Pause showcase film",
   "home.hero.playAria": "Play showcase film",
 
-  /* Home — Three Feature Pillars */
+  /* Home — Core Craft Matrix */
   "home.pillars.title": "Built for people who keep their own library",
   "home.pillars.sub": "Three quiet details that make everyday listening calmer and easier to trust.",
-  "home.p1.kicker": "01 · Folders",
   "home.p1.title": "Keep your own folders",
   "home.p1.desc": "Add any folder from your drive without flattening or duplicating your files. Move a drive later and point Musico to it without losing your play history.",
-  "home.p2.kicker": "02 · Queues",
+  "home.p1.link": "Folders & library →",
   "home.p2.title": "Never lose your place",
   "home.p2.desc": "Hold separate queues for work, commuting, and late nights. Each queue remembers its own song, timestamp, shuffle, and repeat setting.",
-  "home.p3.kicker": "03 · Devices",
+  "home.p2.link": "Queues & playback →",
   "home.p3.title": "At home on every device",
   "home.p3.desc": "Built specifically for Mac, iPhone, iPad, Android, and Windows so controls, gestures, and shortcuts feel natural from the first song.",
+  "home.p3.link": "Install & setup →",
 
-  /* Home — Tactile Sound Craft Strip */
-  "home.tactile.title": "Sound and touch, tuned with care",
-  "home.tactile.sub": "Drag across the curve, scrub the glass track, or turn the sleep timer dial. Every control stays quiet until you touch it.",
-  "home.tactile.b1.label": "Sound shape",
-  "home.tactile.b1.title": "Shape the tone",
-  "home.tactile.b1.desc": "Slide smoothly between warm, balanced, vocal, and bright listening moods without wrestling with dense sliders.",
-  "home.tactile.b1.aria": "Sound tone curve slider",
-  "home.tactile.moodWarm": "Warm",
-  "home.tactile.moodBalanced": "Balanced",
-  "home.tactile.moodVocal": "Vocal",
-  "home.tactile.moodBright": "Bright",
-  "home.tactile.b2.label": "Track scrub",
-  "home.tactile.b2.title": "Land on the exact bar",
-  "home.tactile.b2.desc": "A smooth glass scrubber responds immediately to your thumb or cursor, making long tracks easy to navigate.",
-  "home.tactile.b2.aria": "Track position glass scrubber",
-  "home.tactile.b3.label": "Sleep timer",
-  "home.tactile.b3.title": "Set a quiet fade-out",
-  "home.tactile.b3.desc": "Turn the glass dial to pause after a chosen span of minutes, or right when the current song finishes.",
-  "home.tactile.b3.aria": "Sleep timer dial. Drag around the dial, scroll, or use arrow keys to adjust.",
-  "home.tactile.timerOff": "Off",
-  "home.tactile.timerMin": "{n} min",
-  "home.tactile.timerEnd": "End of track",
-
-  /* Home — Quiet-Details 4-Column Index */
+  /* Home — Quiet-Details Index */
   "home.details.title": "Quiet touches for daily listening",
   "home.details.sub": "Everything else stays out of the way until the moment you reach for it.",
   "home.details.d1.title": "Lyrics in step with the song",
@@ -136,6 +113,7 @@ window.MUSICO_I18N.en = {
   /* Home — Downloads & First-Open Notes */
   "home.dl.title": "Get the latest build",
   "home.dl.sub": "Free and open source. Direct downloads from GitHub Releases, with built-in updates on Mac, Android, and Windows.",
+  "dl.recommended": "Recommended for this device",
   "dl.apple.title": "Apple",
   "dl.apple.meta": "Mac · iPhone · iPad",
   "dl.apple.desc": "Drag into Applications on Mac, or install the iPhone and iPad package using your own Apple account.",
