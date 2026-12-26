@@ -10,6 +10,8 @@ Options:
   --run-ci                Run ./scripts/local-ci.sh before bumping/releasing
   --arm64-only            Build Apple Silicon (arm64) only for macOS DMG (cuts Catalyst build time roughly in half)
   --reuse-apple           Reuse existing Musico/dist/Musico-<version>-macOS.dmg & iOS IPA if present
+  --local-windows         Build Windows Portable ZIP & NSIS Setup.exe locally via MusicoWindows/scripts/build-release.sh
+  --reuse-windows         Reuse existing MusicoWindows/dist/MusicoWindows-<version>-win-x64-{Setup.exe,portable.zip} if present
   --local-android         Force building Android APKs locally (default: auto when local keystore is present)
   --cloud-android         Force building Android APKs on GitHub Actions instead of locally
   --release-only-android  Skip building MusicoAndroid-<version>-debug.apk for faster releases
@@ -32,6 +34,8 @@ DO_BUMP=0
 RUN_CI=0
 ARM64_ONLY=0
 REUSE_APPLE=0
+LOCAL_WINDOWS=0
+REUSE_WINDOWS=0
 ANDROID_MODE="auto"
 BUILD_DEBUG_APK=1
 NO_CI_TRIGGER=0
@@ -46,6 +50,8 @@ while [[ "$#" -gt 0 ]]; do
     --run-ci)               RUN_CI=1 ;;
     --arm64-only)           ARM64_ONLY=1 ;;
     --reuse-apple)          REUSE_APPLE=1 ;;
+    --local-windows)        LOCAL_WINDOWS=1 ;;
+    --reuse-windows)        REUSE_WINDOWS=1 ;;
     --local-android)        ANDROID_MODE="local" ;;
     --cloud-android)        ANDROID_MODE="cloud" ;;
     --release-only-android) BUILD_DEBUG_APK=0 ;;
@@ -471,13 +477,13 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "==> [Dry Run] Planned actions:"
   [[ "$DO_BUMP" -eq 1 ]] && echo "  1. Commit version bump to main, tag ${TAG}, and push main + ${TAG}."
   echo "  2. Create/update GitHub release ${TAG} cleanly up front."
-  echo "  3. Dispatch release.yml (tag=${TAG}, build_android=$((1 - LOCAL_ANDROID)), build_debug_apk=${BUILD_DEBUG_APK}, include_apple=false, direct_upload=true)."
-  if [[ "$LOCAL_ANDROID" -eq 1 ]]; then
-    echo "  4. In parallel on this Mac, build Apple DMG/IPA (arm64_only=${ARM64_ONLY}, reuse=${REUSE_APPLE}) + signed Android APKs ($(has_local_android_signing && echo 'keystore=ready' || echo 'keystore=missing!')) and upload directly to ${TAG}."
+  if [[ "$NO_CI_TRIGGER" -eq 0 && ! ( "$LOCAL_WINDOWS" -eq 1 && "$LOCAL_ANDROID" -eq 1 ) ]]; then
+    echo "  3. Dispatch release.yml (tag=${TAG}, build_windows=$((1 - LOCAL_WINDOWS)), build_android=$((1 - LOCAL_ANDROID)), build_debug_apk=${BUILD_DEBUG_APK}, include_apple=false, direct_upload=true)."
   else
-    echo "  4. In parallel on this Mac, build Apple DMG/IPA (arm64_only=${ARM64_ONLY}, reuse=${REUSE_APPLE}) and upload directly to ${TAG}."
+    echo "  3. Skip GitHub Actions CI dispatch (local-only build)."
   fi
-  [[ "$NO_CI_TRIGGER" -eq 0 && "$WATCH_CI" -eq 1 ]] && echo "  5. Wait for Windows CI direct upload and finalize SHA256SUMS.txt."
+  echo "  4. On this Mac, build/reuse Apple DMG/IPA (arm64_only=${ARM64_ONLY}, reuse=${REUSE_APPLE}), Android APKs (local=${LOCAL_ANDROID}), and Windows EXE/ZIP (local=${LOCAL_WINDOWS}, reuse=${REUSE_WINDOWS}), then upload directly to ${TAG}."
+  [[ "$NO_CI_TRIGGER" -eq 0 && "$WATCH_CI" -eq 1 && ! ( "$LOCAL_WINDOWS" -eq 1 && "$LOCAL_ANDROID" -eq 1 ) ]] && echo "  5. Wait for GitHub Actions direct upload and finalize SHA256SUMS.txt + release.json."
   rm -f "$GENERATED_NOTES_FILE"
   exit 0
 fi
@@ -506,7 +512,11 @@ echo "==> [GitHub] Preparing release ${TAG}..."
 
 # Dispatch minimal Windows (+ optional Android) CI BEFORE starting local builds so cloud & Mac run in parallel.
 CI_RUN_ID=""
-if [[ "$NO_CI_TRIGGER" -eq 0 ]]; then
+if [[ "$NO_CI_TRIGGER" -eq 0 && ! ( "$LOCAL_WINDOWS" -eq 1 && "$LOCAL_ANDROID" -eq 1 ) ]]; then
+  BUILD_WINDOWS_FLAG="true"
+  if [[ "$LOCAL_WINDOWS" -eq 1 ]]; then
+    BUILD_WINDOWS_FLAG="false"
+  fi
   BUILD_ANDROID_FLAG="true"
   if [[ "$LOCAL_ANDROID" -eq 1 ]]; then
     BUILD_ANDROID_FLAG="false"
@@ -519,11 +529,12 @@ if [[ "$NO_CI_TRIGGER" -eq 0 ]]; then
   REPO_SLUG="$(cd "$ROOT_DIR" && gh repo view --json nameWithOwner -q .nameWithOwner)"
   PREV_LATEST_RUN_ID="$(gh run list -R "$REPO_SLUG" --workflow=release.yml --limit 1 --json databaseId -q '.[0].databaseId // ""' || true)"
   DISPATCH_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "==> [GitHub Actions] Dispatching release.yml in parallel (tag=${TAG}, build_android=${BUILD_ANDROID_FLAG}, build_debug_apk=${DEBUG_APK_FLAG}, include_apple=false, direct_upload=true)..."
+  echo "==> [GitHub Actions] Dispatching release.yml in parallel (tag=${TAG}, build_windows=${BUILD_WINDOWS_FLAG}, build_android=${BUILD_ANDROID_FLAG}, build_debug_apk=${DEBUG_APK_FLAG}, include_apple=false, direct_upload=true)..."
   (
     cd "$ROOT_DIR"
     gh workflow run release.yml --ref main \
       -f tag="$TAG" \
+      -f build_windows="$BUILD_WINDOWS_FLAG" \
       -f build_android="$BUILD_ANDROID_FLAG" \
       -f build_debug_apk="$DEBUG_APK_FLAG" \
       -f include_apple=false \
@@ -541,15 +552,20 @@ if [[ "$NO_CI_TRIGGER" -eq 0 ]]; then
   done
 fi
 
-# Build Apple (DMG + IPA) AND Android (signed APK) in parallel locally!
+# Build Apple (DMG + IPA), Android (signed APK), AND optional Windows (Setup.exe + portable.zip) in parallel locally!
 DMG_SRC="$ROOT_DIR/Musico/dist/Musico-${VERSION}-macOS.dmg"
 IPA_SRC="$ROOT_DIR/Musico/dist/Musico-${VERSION}-iOS-unsigned.ipa"
+WIN_SETUP_SRC="$ROOT_DIR/MusicoWindows/dist/MusicoWindows-${VERSION}-win-x64-Setup.exe"
+WIN_PORTABLE_SRC="$ROOT_DIR/MusicoWindows/dist/MusicoWindows-${VERSION}-win-x64-portable.zip"
 APPLE_LOG="$LOG_DIR/apple-build.log"
 ANDROID_LOG="$LOG_DIR/android-build.log"
+WINDOWS_LOG="$LOG_DIR/windows-build.log"
 APPLE_PID=""
 ANDROID_PID=""
+WINDOWS_PID=""
 APPLE_RC=0
 ANDROID_RC=0
+WINDOWS_RC=0
 
 if [[ "$REUSE_APPLE" -eq 1 && -f "$DMG_SRC" && -f "$IPA_SRC" ]]; then
   echo "==> [Apple] Reusing existing ${VERSION} artifacts in Musico/dist/..."
@@ -591,17 +607,46 @@ if [[ "$LOCAL_ANDROID" -eq 1 ]]; then
   ANDROID_PID=$!
 fi
 
+if [[ "$LOCAL_WINDOWS" -eq 1 ]]; then
+  if [[ "$REUSE_WINDOWS" -eq 1 && -s "$WIN_SETUP_SRC" && -s "$WIN_PORTABLE_SRC" ]]; then
+    echo "==> [Windows] Reusing existing ${VERSION} artifacts in MusicoWindows/dist/..."
+  else
+    echo "==> [Windows] Building ${VERSION} Portable ZIP & NSIS Setup.exe locally (parallel)..."
+    (
+      cd "$ROOT_DIR/MusicoWindows"
+      chmod +x scripts/build-release.sh
+      ./scripts/build-release.sh "$VERSION"
+    ) >"$WINDOWS_LOG" 2>&1 &
+    WINDOWS_PID=$!
+  fi
+fi
+
 if [[ -n "$APPLE_PID" ]]; then
   wait "$APPLE_PID" || APPLE_RC=$?
   if [[ "$APPLE_RC" -ne 0 ]]; then
     echo "Apple local build failed (exit ${APPLE_RC}). Last 80 lines of ${APPLE_LOG}:" >&2
     tail -n 80 "$APPLE_LOG" >&2 || true
     [[ -n "$ANDROID_PID" ]] && wait "$ANDROID_PID" || true
+    [[ -n "$WINDOWS_PID" ]] && wait "$WINDOWS_PID" || true
     exit "$APPLE_RC"
   fi
   echo "==> [Apple] Local build succeeded."
 fi
 cp "$DMG_SRC" "$IPA_SRC" "$STAGE_DIR/"
+
+if [[ -n "$WINDOWS_PID" ]]; then
+  wait "$WINDOWS_PID" || WINDOWS_RC=$?
+  if [[ "$WINDOWS_RC" -ne 0 ]]; then
+    echo "Windows local build failed (exit ${WINDOWS_RC}). Last 80 lines of ${WINDOWS_LOG}:" >&2
+    tail -n 80 "$WINDOWS_LOG" >&2 || true
+    [[ -n "$ANDROID_PID" ]] && wait "$ANDROID_PID" || true
+    exit "$WINDOWS_RC"
+  fi
+  echo "==> [Windows] Local build succeeded."
+fi
+if [[ "$LOCAL_WINDOWS" -eq 1 ]]; then
+  cp "$WIN_SETUP_SRC" "$WIN_PORTABLE_SRC" "$STAGE_DIR/"
+fi
 
 if [[ -n "$ANDROID_PID" ]]; then
   wait "$ANDROID_PID" || ANDROID_RC=$?
