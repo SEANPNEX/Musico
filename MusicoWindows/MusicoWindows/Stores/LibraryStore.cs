@@ -1,6 +1,4 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
-using System.Globalization;
 using System.Net.Http;
 using MusicoWindows.Cloud;
 using MusicoWindows.Core;
@@ -18,95 +16,65 @@ public sealed record CloudSyncProgress(
     string? CurrentFolderPath = null);
 
 /// <summary>
-/// The music library: folder roots, the track index, albums, artists, playlists, and favourites.
+/// Public facade for the music library: folder roots, the track index, albums, artists, playlists, and favourites.
+/// Delegates indexing, debounced DPAPI persistence, local scanning, cloud sync, metadata editing,
+/// and playlists/favourites to dedicated collaborators under a strict lock hierarchy:
+///   1. <c>DebouncedPersistence._writeLock</c>
+///   2. <c>_libraryMutationLock</c>
+///   3. <c>_ephemeralLock</c>
+///   4. <c>CloudRootSyncManager._cloudSyncLock</c>
+///   5. Leaf timer locks (<c>DebouncedPersistence._scheduleLock</c>, <c>_enrichmentFlushLock</c>)
 /// </summary>
 public sealed class LibraryStore : ObservableStore, IDisposable
 {
-    private sealed class LibraryFile
-    {
-        public List<LibraryRoot> Roots { get; set; } = new();
-        public List<Track> Tracks { get; set; } = new();
-        public Dictionary<string, Track>? EphemeralTracks { get; set; }
-        public int? ReaderVersion { get; set; }
-        public bool? AppFolderRemoved { get; set; }
-        public Dictionary<string, TrackMetadataOverride> MetadataOverrides { get; set; } = new();
-        public Dictionary<string, FolderViewPrefs> FolderPrefs { get; set; } = new();
-    }
-
-    private sealed class PlaylistFile
-    {
-        public List<Playlist> Playlists { get; set; } = new();
-        public HashSet<string> Favourites { get; set; } = new();
-        public List<string>? FavouritesOrder { get; set; }
-        public TrackSortMode? FavouritesSortMode { get; set; }
-    }
-
     private const int CurrentReaderVersion = 3;
     public const string AppFolderName = "Music Folder";
+    public const int AutoProbeTrackThreshold = 80;
+    public const int MaxFolderProbeBatch = 80;
 
     private readonly string _stateDirectory;
     private readonly string _musicDirectory;
     private readonly IMetadataReader _reader;
-    private readonly int _scanBatchSize;
     private readonly bool _appFolderRemovable;
-    private readonly GoogleDriveClient _googleDrive;
     private readonly CloudProviderRegistry _providerRegistry;
     private readonly ExtensionStore? _extensions;
-    private readonly HttpMessageHandler? _artworkHandler;
     private readonly CloudAudioCache? _cloudCache;
     private readonly CloudMetadataProbeSettingsStore _probeSettings;
 
-    private sealed class ActiveCloudSync
-    {
-        public CancellationTokenSource Cts { get; } = new();
-        public CloudTreeTraversalHandle? Handle { get; set; }
-        public Task Task { get; set; } = Task.CompletedTask;
-    }
-
-    private readonly object _cloudSyncLock = new();
     private readonly object _libraryMutationLock = new();
-    private readonly object _diskSaveLock = new();
-    private readonly object _saveScheduleLock = new();
-    private readonly object _enrichmentFlushLock = new();
-    private readonly Dictionary<Guid, ActiveCloudSync> _activeCloudSyncs = new();
-    private readonly Dictionary<Guid, CloudSyncProgress> _cloudSyncProgress = new();
-    private readonly Dictionary<Guid, HashSet<string>> _knownCloudSubfolders = new();
-
-    private readonly Dictionary<Guid, string> _rootPaths = new();
-    private ConcurrentDictionary<string, Track> _byId = new(StringComparer.Ordinal);
     private readonly object _ephemeralLock = new();
-    private Dictionary<string, Track> _ephemeralTracks = new(StringComparer.Ordinal);
-    private bool _saveDirty;
-    private Timer? _saveDebounceTimer;
-    private bool _enrichmentPublishDirty;
-    private Timer? _enrichmentFlushTimer;
-    private Guid? _lastPrioritizedRootId;
-    private string? _lastPrioritizedFolderPath;
-    private bool _disposed;
+    private readonly object _enrichmentFlushLock = new();
+    private readonly object _scanControlLock = new();
 
-    public const int AutoProbeTrackThreshold = 80;
-    public const int MaxFolderProbeBatch = 80;
+    private readonly LibraryPersistenceCoordinator _persistence;
+    private readonly LocalLibraryScanner _localScanner;
+    private readonly TrackMetadataEditor _metadataEditor;
+    private readonly PlaylistAndFavouritesStore _playlistsStore;
+    private readonly CloudRootSyncManager _cloudSync;
 
     private List<LibraryRoot> _roots = new();
-    private IReadOnlyDictionary<Guid, LibraryRoot> _rootsById = new Dictionary<Guid, LibraryRoot>();
+    private readonly Dictionary<Guid, string> _rootPaths = new();
     private List<Track> _tracks = new();
-    private List<AlbumInfo> _albums = new();
-    private List<string> _artists = new();
-    private Dictionary<string, List<Track>> _tracksByArtist = new(StringComparer.Ordinal);
-    private Dictionary<string, List<AlbumInfo>> _albumsByArtist = new(StringComparer.Ordinal);
-    private List<Playlist> _playlists = new();
-    private HashSet<string> _favourites = new();
-    private List<string> _favouritesOrder = new();
-    private TrackSortMode _favouritesSortMode = TrackSortMode.Custom;
     private Dictionary<string, TrackMetadataOverride> _metadataOverrides = new(StringComparer.Ordinal);
     private Dictionary<string, FolderViewPrefs> _folderPrefs = new(StringComparer.Ordinal);
-    private bool _isScanning;
+    private Dictionary<string, Track> _ephemeralTracks = new(StringComparer.Ordinal);
+
+    private volatile LibraryIndex _index = LibraryIndex.Empty;
+    private readonly ConcurrentDictionary<string, Track> _pendingEnrichedById = new(StringComparer.Ordinal);
+    private volatile RootSnapshot _rootSnapshot = RootSnapshot.Empty;
+    private volatile IReadOnlyDictionary<string, FolderViewPrefs> _folderPrefsSnapshot =
+        new Dictionary<string, FolderViewPrefs>(StringComparer.Ordinal);
+
+    private bool _enrichmentPublishDirty;
+    private Timer? _enrichmentFlushTimer;
+    private volatile bool _isScanning;
     private int _scanDone;
     private int _scanTotal;
     private bool _appFolderRemoved;
     private bool _rereadAll;
     private bool _rescanRequested;
     private Task? _activeScanTask;
+    private bool _disposed;
 
     public LibraryStore(
         string stateDirectory,
@@ -126,15 +94,32 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         _musicDirectory = musicDirectory;
         _reader = reader;
         Artwork = artwork;
-        _scanBatchSize = Math.Max(scanBatchSize, 1);
         _appFolderRemovable = appFolderRemovable;
-        _googleDrive = googleDriveClient ?? providerRegistry?.GoogleDrive ?? new GoogleDriveClient();
-        _providerRegistry = providerRegistry ?? new CloudProviderRegistry(_googleDrive);
+        _providerRegistry = providerRegistry ?? new CloudProviderRegistry(googleDriveClient ?? new GoogleDriveClient());
         _providerRegistry.Changed += OnCloudProvidersChanged;
         _extensions = extensions;
-        _artworkHandler = artworkHandler;
         _cloudCache = cloudCache;
         _probeSettings = new CloudMetadataProbeSettingsStore(Path.Combine(_stateDirectory, "cloud_probe_settings.json"));
+
+        _persistence = new LibraryPersistenceCoordinator(
+            _stateDirectory,
+            CreateLibrarySnapshot,
+            () => _playlistsStore!.CreateSnapshot());
+
+        _playlistsStore = new PlaylistAndFavouritesStore(
+            _libraryMutationLock,
+            () => _persistence.SchedulePlaylistsSave(),
+            OnPropertyChanged);
+
+        _localScanner = new LocalLibraryScanner(_reader, Artwork, scanBatchSize);
+
+        _metadataEditor = new TrackMetadataEditor(
+            Artwork,
+            GetTrack,
+            GetFilePath,
+            CommitTrackMetadataEdits,
+            updated => TrackUpdated?.Invoke(updated));
+
         MetadataProber = new CloudMetadataProber(
             providerRegistry: _providerRegistry,
             extensions: _extensions,
@@ -150,82 +135,104 @@ public sealed class LibraryStore : ObservableStore, IDisposable
             onIdle: () =>
             {
                 FlushPendingEnrichmentPublish(saveImmediately: true);
-                FlushPendingLibrarySave();
+                _persistence.FlushLibrary();
             });
 
-        var file = Persistence.Load<LibraryFile>(LibraryPath);
-        _rereadAll = file is not null && file.ReaderVersion != CurrentReaderVersion;
+        _cloudSync = new CloudRootSyncManager(
+            this,
+            _providerRegistry,
+            Artwork,
+            _reader,
+            _cloudCache,
+            artworkHandler,
+            _probeSettings,
+            MetadataProber);
 
-        var savedAppRoot = file?.Roots.FirstOrDefault(r => r.Kind == RootKind.AppFolder);
-        var loadedRoots = file?.Roots.Where(r => r.Kind != RootKind.AppFolder).ToList() ?? new List<LibraryRoot>();
-        _appFolderRemoved = _appFolderRemovable && file?.AppFolderRemoved == true;
-
-        if (!_appFolderRemoved)
-        {
-            loadedRoots.Insert(0, CreateAppFolderRoot() with
-            {
-                SourceUrl = savedAppRoot?.SourceUrl,
-                RemoteId = savedAppRoot?.RemoteId,
-                Cookie = savedAppRoot?.Cookie,
-                ProxyUrl = savedAppRoot?.ProxyUrl,
-                LastSyncedUtc = savedAppRoot?.LastSyncedUtc,
-                ExcludedPaths = savedAppRoot?.ExcludedPaths,
-                LinkedCloudKind = savedAppRoot?.LinkedCloudKind,
-                TrackedSubfolders = savedAppRoot?.TrackedSubfolders,
-                LinkedProviderId = savedAppRoot?.LinkedProviderId,
-                StreamQualityId = savedAppRoot?.StreamQualityId,
-                DownloadQualityId = savedAppRoot?.DownloadQualityId
-            });
-            _rootPaths[LibraryRoot.AppFolderId] = _musicDirectory;
-        }
-
-        foreach (var root in loadedRoots)
-        {
-            if (root.Kind == RootKind.Picked && !string.IsNullOrWhiteSpace(root.Path) && Directory.Exists(root.Path))
-            {
-                _rootPaths[root.Id] = root.Path;
-            }
-        }
-
-        SetRoots(loadedRoots);
-        _tracks = file?.Tracks ?? new List<Track>();
-        if (file?.EphemeralTracks is { Count: > 0 })
-        {
-            lock (_ephemeralLock)
-            {
-                foreach (var kvp in file.EphemeralTracks)
-                {
-                    if (string.IsNullOrWhiteSpace(kvp.Key) || kvp.Value is null) continue;
-                    _ephemeralTracks[kvp.Key] = kvp.Value with { IsEphemeral = true };
-                }
-            }
-        }
-        _metadataOverrides = file?.MetadataOverrides is not null
-            ? new Dictionary<string, TrackMetadataOverride>(file.MetadataOverrides, StringComparer.Ordinal)
-            : new Dictionary<string, TrackMetadataOverride>(StringComparer.Ordinal);
-        _folderPrefs = file?.FolderPrefs is not null
-            ? new Dictionary<string, FolderViewPrefs>(file.FolderPrefs, StringComparer.Ordinal)
-            : new Dictionary<string, FolderViewPrefs>(StringComparer.Ordinal);
-        if (_metadataOverrides.Count > 0 && _tracks.Count > 0)
-        {
-            _tracks = _tracks.Select(ApplyMetadataOverride).ToList();
-        }
-        RebuildIndex();
-
-        var lists = Persistence.Load<PlaylistFile>(PlaylistsPath);
-        _playlists = lists?.Playlists ?? new List<Playlist>();
-        _favourites = lists?.Favourites ?? new HashSet<string>();
-        _favouritesOrder = lists?.FavouritesOrder ?? new List<string>();
-        _favouritesSortMode = lists?.FavouritesSortMode ?? TrackSortMode.Custom;
+        LoadInitialState();
     }
 
-    public IReadOnlyList<LibraryRoot> Roots => _roots;
-    public IReadOnlyList<Track> Tracks => _tracks;
-    public IReadOnlyList<AlbumInfo> Albums => _albums;
-    public IReadOnlyList<string> Artists => _artists;
-    public IReadOnlyList<Playlist> Playlists => _playlists;
-    public IReadOnlySet<string> Favourites => _favourites;
-    public bool IsScanning { get => _isScanning; private set => SetProperty(ref _isScanning, value); }
+    private void LoadInitialState()
+    {
+        var file = _persistence.LoadLibrary();
+        var lists = _persistence.LoadPlaylists();
+
+        lock (_libraryMutationLock)
+        {
+            _rereadAll = file is not null && file.ReaderVersion != CurrentReaderVersion;
+
+            var savedAppRoot = file?.Roots.FirstOrDefault(r => r.Kind == RootKind.AppFolder);
+            var loadedRoots = file?.Roots.Where(r => r.Kind != RootKind.AppFolder).ToList() ?? new List<LibraryRoot>();
+            _appFolderRemoved = _appFolderRemovable && file?.AppFolderRemoved == true;
+
+            if (!_appFolderRemoved)
+            {
+                loadedRoots.Insert(0, CreateAppFolderRoot() with
+                {
+                    SourceUrl = savedAppRoot?.SourceUrl,
+                    RemoteId = savedAppRoot?.RemoteId,
+                    Cookie = savedAppRoot?.Cookie,
+                    ProxyUrl = savedAppRoot?.ProxyUrl,
+                    LastSyncedUtc = savedAppRoot?.LastSyncedUtc,
+                    ExcludedPaths = savedAppRoot?.ExcludedPaths,
+                    LinkedCloudKind = savedAppRoot?.LinkedCloudKind,
+                    TrackedSubfolders = savedAppRoot?.TrackedSubfolders,
+                    LinkedProviderId = savedAppRoot?.LinkedProviderId,
+                    StreamQualityId = savedAppRoot?.StreamQualityId,
+                    DownloadQualityId = savedAppRoot?.DownloadQualityId
+                });
+                _rootPaths[LibraryRoot.AppFolderId] = _musicDirectory;
+            }
+
+            foreach (var root in loadedRoots)
+            {
+                if (root.Kind == RootKind.Picked && !string.IsNullOrWhiteSpace(root.Path) && Directory.Exists(root.Path))
+                {
+                    _rootPaths[root.Id] = root.Path;
+                }
+            }
+
+            SetRootsLocked(loadedRoots);
+            _tracks = file?.Tracks ?? new List<Track>();
+
+            if (file?.EphemeralTracks is { Count: > 0 })
+            {
+                lock (_ephemeralLock)
+                {
+                    foreach (var kvp in file.EphemeralTracks)
+                    {
+                        if (string.IsNullOrWhiteSpace(kvp.Key) || kvp.Value is null) continue;
+                        _ephemeralTracks[kvp.Key] = kvp.Value with { IsEphemeral = true };
+                    }
+                }
+            }
+
+            _metadataOverrides = file?.MetadataOverrides is not null
+                ? new Dictionary<string, TrackMetadataOverride>(file.MetadataOverrides, StringComparer.Ordinal)
+                : new Dictionary<string, TrackMetadataOverride>(StringComparer.Ordinal);
+            _folderPrefs = file?.FolderPrefs is not null
+                ? new Dictionary<string, FolderViewPrefs>(file.FolderPrefs, StringComparer.Ordinal)
+                : new Dictionary<string, FolderViewPrefs>(StringComparer.Ordinal);
+            RefreshFolderPrefsSnapshotLocked();
+
+            if (_metadataOverrides.Count > 0 && _tracks.Count > 0)
+            {
+                _tracks = _tracks.Select(t => TrackMetadataEditor.ApplyMetadataOverride(t, _metadataOverrides)).ToList();
+            }
+
+            RebuildIndexLocked();
+        }
+
+        _playlistsStore.Load(lists);
+    }
+
+    // Lock-free tear-free public properties reading immutable volatile snapshots
+    public IReadOnlyList<LibraryRoot> Roots => _rootSnapshot.Roots;
+    public IReadOnlyList<Track> Tracks => _index.Tracks;
+    public IReadOnlyList<AlbumInfo> Albums => _index.Albums;
+    public IReadOnlyList<string> Artists => _index.Artists;
+    public IReadOnlyList<Playlist> Playlists => _playlistsStore.Playlists;
+    public IReadOnlySet<string> Favourites => _playlistsStore.Favourites;
+    public bool IsScanning => _isScanning;
     public int ScanDone { get => _scanDone; private set => SetProperty(ref _scanDone, value); }
     public int ScanTotal { get => _scanTotal; private set => SetProperty(ref _scanTotal, value); }
     public bool AppFolderRemoved { get => _appFolderRemoved; private set => SetProperty(ref _appFolderRemoved, value); }
@@ -234,27 +241,9 @@ public sealed class LibraryStore : ObservableStore, IDisposable
     public CloudMetadataProber MetadataProber { get; }
     public bool CloudMetadataProbeEnabled => _probeSettings.IsEnabled;
 
-    public void SetCloudMetadataProbeEnabled(bool enabled)
-    {
-        if (_probeSettings.IsEnabled == enabled) return;
-        _probeSettings.SetEnabled(enabled);
-        OnPropertyChanged(nameof(CloudMetadataProbeEnabled));
-        if (enabled)
-        {
-            EnqueueCloudMetadataProbingForRoots(_tracks);
-        }
-    }
+    internal LibraryIndex CurrentIndex => _index;
+    internal RootSnapshot CurrentRootSnapshot => _rootSnapshot;
 
-    private void SetRoots(List<LibraryRoot> roots)
-    {
-        _roots = roots;
-        var map = new Dictionary<Guid, LibraryRoot>(roots.Count);
-        foreach (var root in roots)
-        {
-            map[root.Id] = root;
-        }
-        _rootsById = map;
-    }
     public Action<ISet<string>>? OnBeforeDeletingTracks { get; set; }
     public Action<ISet<string>>? OnTracksRemoved { get; set; }
     public Action<IReadOnlyDictionary<string, string>>? OnTracksMigrated { get; set; }
@@ -262,96 +251,89 @@ public sealed class LibraryStore : ObservableStore, IDisposable
     public event Action<Guid, Guid, string>? CloudRootMerged;
     public event Action<Track>? TrackUpdated;
 
-    private string LibraryPath => Path.Combine(_stateDirectory, "library.json");
-    private string PlaylistsPath => Path.Combine(_stateDirectory, "playlists.json");
-
     private LibraryRoot CreateAppFolderRoot() =>
         new(LibraryRoot.AppFolderId, AppFolderName, RootKind.AppFolder, _musicDirectory);
 
-    private void SaveLibrary()
+    /// <summary>Flushes any pending enrichment publications and debounced JSON saves synchronously.</summary>
+    public void Flush()
     {
-        lock (_saveScheduleLock)
+        FlushPendingEnrichmentPublish(saveImmediately: false);
+        _persistence.Flush();
+    }
+
+    internal void FlushPendingLibrarySave() => _persistence.FlushLibrary();
+
+    public void SetCloudMetadataProbeEnabled(bool enabled)
+    {
+        if (_probeSettings.IsEnabled == enabled) return;
+        _probeSettings.SetEnabled(enabled);
+        OnPropertyChanged(nameof(CloudMetadataProbeEnabled));
+        if (enabled)
         {
-            _saveDirty = false;
-        }
-
-        try
-        {
-            List<LibraryRoot> rootsSnapshot;
-            List<Track> tracksSnapshot;
-            Dictionary<string, TrackMetadataOverride> overridesSnapshot;
-            Dictionary<string, FolderViewPrefs> prefsSnapshot;
-            bool rereadAll;
-            bool appFolderRemoved;
-
-            lock (_libraryMutationLock)
-            {
-                rootsSnapshot = new List<LibraryRoot>(_roots);
-                tracksSnapshot = new List<Track>(_tracks);
-                overridesSnapshot = new Dictionary<string, TrackMetadataOverride>(_metadataOverrides, StringComparer.Ordinal);
-                prefsSnapshot = new Dictionary<string, FolderViewPrefs>(_folderPrefs, StringComparer.Ordinal);
-                rereadAll = _rereadAll;
-                appFolderRemoved = _appFolderRemoved;
-            }
-
-            Dictionary<string, Track>? ephemeralSnapshot = null;
-            lock (_ephemeralLock)
-            {
-                if (_ephemeralTracks.Count > 0)
-                {
-                    ephemeralSnapshot = new Dictionary<string, Track>(_ephemeralTracks, StringComparer.Ordinal);
-                }
-            }
-
-            lock (_diskSaveLock)
-            {
-                Persistence.Save(new LibraryFile
-                {
-                    Roots = rootsSnapshot,
-                    Tracks = tracksSnapshot,
-                    EphemeralTracks = ephemeralSnapshot,
-                    ReaderVersion = rereadAll ? null : CurrentReaderVersion,
-                    AppFolderRemoved = appFolderRemoved ? true : null,
-                    MetadataOverrides = overridesSnapshot,
-                    FolderPrefs = prefsSnapshot
-                }, LibraryPath);
-            }
-        }
-        catch
-        {
-            // Best-effort persistence on background/shutdown.
+            _cloudSync.EnqueueCloudMetadataProbingForRoots(_index.Tracks);
         }
     }
 
-    private void ScheduleLibrarySave()
+    private void SetRootsLocked(List<LibraryRoot> roots)
     {
-        lock (_saveScheduleLock)
-        {
-            if (_disposed) return;
-            _saveDirty = true;
-            if (_saveDebounceTimer is null)
-            {
-                _saveDebounceTimer = new Timer(_ => FlushPendingLibrarySave(), null, 5000, Timeout.Infinite);
-            }
-            else
-            {
-                _saveDebounceTimer.Change(5000, Timeout.Infinite);
-            }
-        }
+        _roots = roots;
+        _rootSnapshot = new RootSnapshot(roots.ToArray(), _rootPaths);
     }
 
-    internal void FlushPendingLibrarySave()
+    private void RebuildIndexLocked()
     {
-        bool shouldSave;
-        lock (_saveScheduleLock)
+        _index = LibraryIndex.Build(_tracks);
+        _pendingEnrichedById.Clear();
+    }
+
+    private void RefreshRootSnapshotLocked()
+    {
+        _rootSnapshot = new RootSnapshot(_roots.ToArray(), _rootPaths);
+    }
+
+    private void RefreshFolderPrefsSnapshotLocked()
+    {
+        _folderPrefsSnapshot = new Dictionary<string, FolderViewPrefs>(_folderPrefs, StringComparer.Ordinal);
+    }
+
+    private LibraryPersistenceCoordinator.LibraryFile CreateLibrarySnapshot()
+    {
+        List<LibraryRoot> rootsSnapshot;
+        List<Track> tracksSnapshot;
+        Dictionary<string, TrackMetadataOverride> overridesSnapshot;
+        Dictionary<string, FolderViewPrefs> prefsSnapshot;
+        bool rereadAll;
+        bool appFolderRemoved;
+
+        lock (_libraryMutationLock)
         {
-            shouldSave = _saveDirty;
-            _saveDirty = false;
+            rootsSnapshot = new List<LibraryRoot>(_roots);
+            tracksSnapshot = new List<Track>(_tracks);
+            overridesSnapshot = new Dictionary<string, TrackMetadataOverride>(_metadataOverrides, StringComparer.Ordinal);
+            prefsSnapshot = new Dictionary<string, FolderViewPrefs>(_folderPrefs, StringComparer.Ordinal);
+            rereadAll = _rereadAll;
+            appFolderRemoved = _appFolderRemoved;
         }
-        if (shouldSave)
+
+        Dictionary<string, Track>? ephemeralSnapshot = null;
+        lock (_ephemeralLock)
         {
-            SaveLibrary();
+            if (_ephemeralTracks.Count > 0)
+            {
+                ephemeralSnapshot = new Dictionary<string, Track>(_ephemeralTracks, StringComparer.Ordinal);
+            }
         }
+
+        return new LibraryPersistenceCoordinator.LibraryFile
+        {
+            Roots = rootsSnapshot,
+            Tracks = tracksSnapshot,
+            EphemeralTracks = ephemeralSnapshot,
+            ReaderVersion = rereadAll ? null : CurrentReaderVersion,
+            AppFolderRemoved = appFolderRemoved ? true : null,
+            MetadataOverrides = overridesSnapshot,
+            FolderPrefs = prefsSnapshot
+        };
     }
 
     private void ScheduleEnrichmentPublish()
@@ -383,34 +365,28 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         {
             if (saveImmediately)
             {
-                FlushPendingLibrarySave();
+                _persistence.FlushLibrary();
             }
             return;
         }
 
-        List<Track> snapshot;
         lock (_libraryMutationLock)
         {
-            snapshot = new List<Track>(_tracks);
+            var activeRoots = _rootSnapshot.RootsById;
+            _tracks = _tracks
+                .Where(t => activeRoots.TryGetValue(t.RootId, out var r) && !r.IsExcluded(t.RelativePath))
+                .OrderBy(t => t.Title, StringComparer.CurrentCultureIgnoreCase)
+                .ToList();
+            RebuildIndexLocked();
         }
-        Publish(snapshot, saveToDisk: saveImmediately);
-    }
 
-    private void SavePlaylists()
-    {
-        try
+        OnPropertyChanged(nameof(Albums));
+        OnPropertyChanged(nameof(Artists));
+        OnPropertyChanged(nameof(Tracks));
+        _persistence.ScheduleLibrarySave();
+        if (saveImmediately)
         {
-            Persistence.Save(new PlaylistFile
-            {
-                Playlists = _playlists,
-                Favourites = _favourites,
-                FavouritesOrder = _favouritesOrder,
-                FavouritesSortMode = _favouritesSortMode
-            }, PlaylistsPath);
-        }
-        catch
-        {
-            // Best-effort persistence.
+            _persistence.FlushLibrary();
         }
     }
 
@@ -428,7 +404,7 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         {
             return _providerRegistry.GetProvider(root) is { IsAvailable: true };
         }
-        return _rootPaths.ContainsKey(root.Id);
+        return _rootSnapshot.RootPaths.ContainsKey(root.Id);
     }
 
     public IReadOnlyList<ICloudSourceProvider> GetCompatibleRecoveryProviders(LibraryRoot root)
@@ -452,15 +428,14 @@ public sealed class LibraryStore : ObservableStore, IDisposable
             }
             return _providerRegistry.GetBySourceOrProviderId(track.CloudSource) is { IsAvailable: true };
         }
-        return _rootPaths.ContainsKey(track.RootId);
+        return _rootSnapshot.RootPaths.ContainsKey(track.RootId);
     }
 
-    public string? GetRootPath(Guid rootId) => _rootPaths.TryGetValue(rootId, out string? p) ? p : null;
+    public string? GetRootPath(Guid rootId) => _rootSnapshot.GetRootPath(rootId);
 
-    public LibraryRoot? GetRoot(Guid rootId) =>
-        _rootsById.TryGetValue(rootId, out var root) ? root : null;
+    public LibraryRoot? GetRoot(Guid rootId) => _rootSnapshot.GetRoot(rootId);
 
-    private static string NormalizeDirPath(string path)
+    internal static string NormalizeDirPath(string path)
     {
         string full = Path.GetFullPath(path);
         return full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
@@ -471,9 +446,10 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         if (string.IsNullOrWhiteSpace(folderPath)) return false;
 
         string target = NormalizeDirPath(folderPath);
-        foreach (var root in _roots)
+        var snapshot = _rootSnapshot;
+        foreach (var root in snapshot.Roots)
         {
-            if (!root.IsLocal || !_rootPaths.TryGetValue(root.Id, out string? rootPath)) continue;
+            if (!root.IsLocal || !snapshot.RootPaths.TryGetValue(root.Id, out string? rootPath)) continue;
 
             string normRoot = NormalizeDirPath(rootPath);
             if (string.Equals(target, normRoot, StringComparison.OrdinalIgnoreCase))
@@ -504,29 +480,10 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         return childNormalized.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static (string Key, CloudTrackingInfo Value)? FindTrackedSubfolderEntry(
-        Dictionary<string, CloudTrackingInfo>? map,
-        string normalizedRelativePath)
-    {
-        if (map is null || map.Count == 0 || string.IsNullOrEmpty(normalizedRelativePath)) return null;
-        if (map.TryGetValue(normalizedRelativePath, out var exact))
-        {
-            return (normalizedRelativePath, exact);
-        }
-        foreach (var kvp in map)
-        {
-            if (string.Equals(LibraryRoot.NormalizeFolderPath(kvp.Key), normalizedRelativePath, StringComparison.OrdinalIgnoreCase))
-            {
-                return (kvp.Key, kvp.Value);
-            }
-        }
-        return null;
-    }
-
     public Task AddRootAsync(string path, LibraryRoot? cloudSourceRoot = null) =>
         AddRootInternalAsync(path, cloudSourceRoot, notifyFolderAdded: true);
 
-    private async Task<LibraryRoot> AddRootInternalAsync(
+    internal async Task<LibraryRoot> AddRootInternalAsync(
         string path,
         LibraryRoot? cloudSourceRoot,
         bool notifyFolderAdded)
@@ -537,22 +494,8 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         }
 
         string normalized = NormalizeDirPath(path);
-        foreach (var existingRoot in _roots)
-        {
-            if (!existingRoot.IsLocal || !_rootPaths.TryGetValue(existingRoot.Id, out string? existingPath)) continue;
-            string normExisting = NormalizeDirPath(existingPath);
-            if (string.Equals(normExisting, normalized, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidOperationException("That folder is already in your library.");
-            }
-            if (IsStrictSubdirectory(normExisting, normalized))
-            {
-                throw new InvalidOperationException("That folder is already inside an indexed library folder.");
-            }
-        }
-
-        Guid newRootId = Guid.NewGuid();
         string name = new DirectoryInfo(normalized).Name;
+
         string? sourceUrl = null;
         string? remoteId = null;
         string? cookie = null;
@@ -582,124 +525,169 @@ public sealed class LibraryStore : ObservableStore, IDisposable
             sourceUrl = manifest.SourceUrl.Trim();
             remoteId = manifest.RemoteId;
             lastSyncedUtc = manifest.LastSyncedUtc;
-            (linkedCloudKind, linkedProviderId) = ResolveCloudFromManifest(manifest, sourceUrl);
+            (linkedCloudKind, linkedProviderId) = _cloudSync.ResolveCloudFromManifest(manifest, sourceUrl);
             streamQualityId = manifest.StreamQualityId;
             downloadQualityId = manifest.DownloadQualityId;
         }
 
-        var migratedTrackedSubfolders = new Dictionary<string, CloudTrackingInfo>(StringComparer.Ordinal);
-        var migratedExcluded = new List<string>();
+        LibraryRoot root;
         var idMigrations = new Dictionary<string, string>(StringComparer.Ordinal);
-        var childIdsToRemove = new HashSet<Guid>();
+        bool playlistsChanged = false;
+        bool favsChanged = false;
+        bool appFolderRemovedChanged = false;
+        bool tracksChanged = false;
 
-        foreach (var existingRoot in _roots)
+        lock (_libraryMutationLock)
         {
-            if (!existingRoot.IsLocal || !_rootPaths.TryGetValue(existingRoot.Id, out string? existingPath)) continue;
-            if (existingRoot.Kind == RootKind.AppFolder && !_appFolderRemovable) continue;
-
-            string normChild = NormalizeDirPath(existingPath);
-            if (!IsStrictSubdirectory(normalized, normChild)) continue;
-
-            childIdsToRemove.Add(existingRoot.Id);
-            string relPrefix = LibraryRoot.NormalizeFolderPath(Path.GetRelativePath(normalized, normChild));
-
-            if (existingRoot.IsCloudTrackedLocal && existingRoot.EffectiveCloudKind is { } childCloudKind)
+            foreach (var existingRoot in _roots)
             {
-                migratedTrackedSubfolders[relPrefix] = new CloudTrackingInfo(
-                    existingRoot.SourceUrl!.Trim(),
-                    existingRoot.RemoteId,
-                    childCloudKind,
-                    existingRoot.Cookie,
-                    existingRoot.ProxyUrl,
-                    existingRoot.LastSyncedUtc,
-                    existingRoot.EffectiveProviderId,
-                    existingRoot.StreamQualityId,
-                    existingRoot.DownloadQualityId);
-            }
-
-            if (existingRoot.TrackedSubfolders is { Count: > 0 })
-            {
-                foreach (var kvp in existingRoot.TrackedSubfolders)
+                if (!existingRoot.IsLocal || !_rootPaths.TryGetValue(existingRoot.Id, out string? existingPath)) continue;
+                string normExisting = NormalizeDirPath(existingPath);
+                if (string.Equals(normExisting, normalized, StringComparison.OrdinalIgnoreCase))
                 {
-                    string normSub = LibraryRoot.NormalizeFolderPath(kvp.Key);
-                    string combined = string.IsNullOrEmpty(normSub) ? relPrefix : $"{relPrefix}/{normSub}";
-                    migratedTrackedSubfolders[combined] = kvp.Value;
+                    throw new InvalidOperationException("That folder is already in your library.");
+                }
+                if (IsStrictSubdirectory(normExisting, normalized))
+                {
+                    throw new InvalidOperationException("That folder is already inside an indexed library folder.");
                 }
             }
 
-            if (existingRoot.ExcludedPaths is { Count: > 0 })
+            Guid newRootId = Guid.NewGuid();
+            var migratedTrackedSubfolders = new Dictionary<string, CloudTrackingInfo>(StringComparer.Ordinal);
+            var migratedExcluded = new List<string>();
+            var childIdsToRemove = new HashSet<Guid>();
+
+            foreach (var existingRoot in _roots)
             {
-                foreach (string ex in existingRoot.ExcludedPaths)
+                if (!existingRoot.IsLocal || !_rootPaths.TryGetValue(existingRoot.Id, out string? existingPath)) continue;
+                if (existingRoot.Kind == RootKind.AppFolder && !_appFolderRemovable) continue;
+
+                string normChild = NormalizeDirPath(existingPath);
+                if (!IsStrictSubdirectory(normalized, normChild)) continue;
+
+                childIdsToRemove.Add(existingRoot.Id);
+                string relPrefix = LibraryRoot.NormalizeFolderPath(Path.GetRelativePath(normalized, normChild));
+
+                if (existingRoot.IsCloudTrackedLocal && existingRoot.EffectiveCloudKind is { } childCloudKind)
                 {
-                    string normEx = LibraryRoot.NormalizeFolderPath(ex);
-                    if (normEx.Length > 0)
+                    migratedTrackedSubfolders[relPrefix] = new CloudTrackingInfo(
+                        existingRoot.SourceUrl!.Trim(),
+                        existingRoot.RemoteId,
+                        childCloudKind,
+                        existingRoot.Cookie,
+                        existingRoot.ProxyUrl,
+                        existingRoot.LastSyncedUtc,
+                        existingRoot.EffectiveProviderId,
+                        existingRoot.StreamQualityId,
+                        existingRoot.DownloadQualityId);
+                }
+
+                if (existingRoot.TrackedSubfolders is { Count: > 0 })
+                {
+                    foreach (var kvp in existingRoot.TrackedSubfolders)
                     {
-                        migratedExcluded.Add($"{relPrefix}/{normEx}");
+                        string normSub = LibraryRoot.NormalizeFolderPath(kvp.Key);
+                        string combined = string.IsNullOrEmpty(normSub) ? relPrefix : $"{relPrefix}/{normSub}";
+                        migratedTrackedSubfolders[combined] = kvp.Value;
                     }
                 }
-            }
 
-            if (existingRoot.Kind == RootKind.AppFolder)
-            {
-                AppFolderRemoved = true;
-            }
-        }
-
-        if (childIdsToRemove.Count > 0)
-        {
-            var remappedTracks = new List<Track>(_tracks.Count);
-            foreach (var t in _tracks)
-            {
-                if (childIdsToRemove.Contains(t.RootId) &&
-                    _rootPaths.TryGetValue(t.RootId, out string? childPath))
+                if (existingRoot.ExcludedPaths is { Count: > 0 })
                 {
-                    string relPrefix = LibraryRoot.NormalizeFolderPath(Path.GetRelativePath(normalized, NormalizeDirPath(childPath)));
-                    string newRel = string.IsNullOrEmpty(relPrefix) ? t.RelativePath : $"{relPrefix}/{t.RelativePath}";
-                    string newId = Track.MakeId(newRootId, newRel);
-                    if (!string.Equals(t.Id, newId, StringComparison.Ordinal))
+                    foreach (string ex in existingRoot.ExcludedPaths)
                     {
-                        idMigrations[t.Id] = newId;
+                        string normEx = LibraryRoot.NormalizeFolderPath(ex);
+                        if (normEx.Length > 0)
+                        {
+                            migratedExcluded.Add($"{relPrefix}/{normEx}");
+                        }
                     }
-                    remappedTracks.Add(t with { Id = newId, RootId = newRootId, RelativePath = newRel });
                 }
-                else
+
+                if (existingRoot.Kind == RootKind.AppFolder && !_appFolderRemoved)
                 {
-                    remappedTracks.Add(t);
+                    _appFolderRemoved = true;
+                    appFolderRemovedChanged = true;
                 }
             }
-            _tracks = remappedTracks;
 
-            foreach (var childId in childIdsToRemove)
+            if (childIdsToRemove.Count > 0)
             {
-                _rootPaths.Remove(childId);
-                RemoveFolderPrefsForRoot(childId);
+                var remappedTracks = new List<Track>(_tracks.Count);
+                foreach (var t in _tracks)
+                {
+                    if (childIdsToRemove.Contains(t.RootId) &&
+                        _rootPaths.TryGetValue(t.RootId, out string? childPath))
+                    {
+                        string relPrefix = LibraryRoot.NormalizeFolderPath(Path.GetRelativePath(normalized, NormalizeDirPath(childPath)));
+                        string newRel = string.IsNullOrEmpty(relPrefix) ? t.RelativePath : $"{relPrefix}/{t.RelativePath}";
+                        string newId = Track.MakeId(newRootId, newRel);
+                        if (!string.Equals(t.Id, newId, StringComparison.Ordinal))
+                        {
+                            idMigrations[t.Id] = newId;
+                        }
+                        remappedTracks.Add(t with { Id = newId, RootId = newRootId, RelativePath = newRel });
+                    }
+                    else
+                    {
+                        remappedTracks.Add(t);
+                    }
+                }
+                _tracks = remappedTracks;
+                tracksChanged = true;
+
+                foreach (var childId in childIdsToRemove)
+                {
+                    _rootPaths.Remove(childId);
+                    RemoveFolderPrefsForRootLocked(childId);
+                }
+
+                if (idMigrations.Count > 0)
+                {
+                    (playlistsChanged, favsChanged) = MigrateTrackReferencesLocked(idMigrations);
+                }
+
+                RebuildIndexLocked();
             }
 
-            SetRoots(_roots.Where(r => !childIdsToRemove.Contains(r.Id)).ToList());
-            MigrateTrackReferences(idMigrations);
-            RebuildIndex();
+            root = new LibraryRoot(
+                Id: newRootId,
+                Name: name,
+                Kind: RootKind.Picked,
+                Path: normalized,
+                SourceUrl: sourceUrl,
+                RemoteId: remoteId,
+                Cookie: cookie,
+                ProxyUrl: proxyUrl,
+                LastSyncedUtc: lastSyncedUtc,
+                ExcludedPaths: migratedExcluded.Count > 0 ? migratedExcluded : null,
+                LinkedCloudKind: linkedCloudKind,
+                TrackedSubfolders: migratedTrackedSubfolders.Count > 0 ? migratedTrackedSubfolders : null,
+                LinkedProviderId: linkedProviderId,
+                StreamQualityId: streamQualityId,
+                DownloadQualityId: downloadQualityId);
+
+            var nextRoots = _roots.Where(r => !childIdsToRemove.Contains(r.Id)).ToList();
+            nextRoots.Add(root);
+            _rootPaths[root.Id] = normalized;
+            SetRootsLocked(nextRoots);
         }
 
-        var root = new LibraryRoot(
-            Id: newRootId,
-            Name: name,
-            Kind: RootKind.Picked,
-            Path: normalized,
-            SourceUrl: sourceUrl,
-            RemoteId: remoteId,
-            Cookie: cookie,
-            ProxyUrl: proxyUrl,
-            LastSyncedUtc: lastSyncedUtc,
-            ExcludedPaths: migratedExcluded.Count > 0 ? migratedExcluded : null,
-            LinkedCloudKind: linkedCloudKind,
-            TrackedSubfolders: migratedTrackedSubfolders.Count > 0 ? migratedTrackedSubfolders : null,
-            LinkedProviderId: linkedProviderId,
-            StreamQualityId: streamQualityId,
-            DownloadQualityId: downloadQualityId);
-        SetRoots([.. _roots, root]);
-        _rootPaths[root.Id] = normalized;
+        if (appFolderRemovedChanged) OnPropertyChanged(nameof(AppFolderRemoved));
+        if (playlistsChanged) OnPropertyChanged(nameof(Playlists));
+        if (favsChanged) OnPropertyChanged(nameof(Favourites));
+        if (playlistsChanged || favsChanged) _persistence.SchedulePlaylistsSave();
+        if (idMigrations.Count > 0) OnTracksMigrated?.Invoke(idMigrations);
+        if (tracksChanged)
+        {
+            OnPropertyChanged(nameof(Albums));
+            OnPropertyChanged(nameof(Artists));
+            OnPropertyChanged(nameof(Tracks));
+        }
         OnPropertyChanged(nameof(Roots));
-        SaveLibrary();
+        _persistence.ScheduleLibrarySave();
+
         await RescanAsync();
         if (notifyFolderAdded)
         {
@@ -713,9 +701,10 @@ public sealed class LibraryStore : ObservableStore, IDisposable
     {
         if (string.IsNullOrWhiteSpace(folderPath)) return null;
         string target = NormalizeDirPath(folderPath);
-        foreach (var root in _roots)
+        var snapshot = _rootSnapshot;
+        foreach (var root in snapshot.Roots)
         {
-            if (!root.IsLocal || !_rootPaths.TryGetValue(root.Id, out string? rootPath)) continue;
+            if (!root.IsLocal || !snapshot.RootPaths.TryGetValue(root.Id, out string? rootPath)) continue;
             string normRoot = NormalizeDirPath(rootPath);
             if (string.Equals(target, normRoot, StringComparison.OrdinalIgnoreCase))
             {
@@ -733,333 +722,203 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         return null;
     }
 
-    public async Task RegisterExportedCloudFolderAsync(
+    public Task RegisterExportedCloudFolderAsync(
         string destinationFolder,
         LibraryRoot cloudRoot,
-        bool mergeCloudRoot = false)
+        bool mergeCloudRoot = false) =>
+        _cloudSync.RegisterExportedCloudFolderAsync(destinationFolder, cloudRoot, mergeCloudRoot);
+
+    internal (bool MatchedExisting, Guid TargetRootId, string TargetRelPath) TryAttachExportedFolderToExistingRoot(
+        string targetNormalized,
+        CloudTrackingInfo? tracking)
     {
-        if (string.IsNullOrWhiteSpace(destinationFolder)) return;
-        string target = NormalizeDirPath(destinationFolder);
-
-        CloudTrackingInfo? tracking = null;
-        if ((cloudRoot.EffectiveCloudKind is { } || !string.IsNullOrWhiteSpace(cloudRoot.EffectiveProviderId)) &&
-            !string.IsNullOrWhiteSpace(cloudRoot.SourceUrl))
-        {
-            tracking = new CloudTrackingInfo(
-                cloudRoot.SourceUrl.Trim(),
-                cloudRoot.RemoteId,
-                cloudRoot.EffectiveCloudKind ?? RootKind.CloudExtension,
-                cloudRoot.Cookie,
-                cloudRoot.ProxyUrl,
-                DateTimeOffset.UtcNow,
-                cloudRoot.EffectiveProviderId,
-                cloudRoot.StreamQualityId,
-                cloudRoot.DownloadQualityId);
-        }
-
+        bool matchedExisting = false;
+        bool rootModified = false;
         Guid targetRootId = Guid.Empty;
         string targetRelPath = string.Empty;
-        bool isNewStandaloneRoot = false;
-        bool matchedExisting = false;
 
-        for (int i = 0; i < _roots.Count; i++)
+        lock (_libraryMutationLock)
         {
-            var root = _roots[i];
-            if (!root.IsLocal || !_rootPaths.TryGetValue(root.Id, out string? rootPath)) continue;
-            string normRoot = NormalizeDirPath(rootPath);
-
-            if (string.Equals(target, normRoot, StringComparison.OrdinalIgnoreCase))
+            for (int i = 0; i < _roots.Count; i++)
             {
-                if (tracking is not null)
+                var root = _roots[i];
+                if (!root.IsLocal || !_rootPaths.TryGetValue(root.Id, out string? rootPath)) continue;
+                string normRoot = NormalizeDirPath(rootPath);
+
+                if (string.Equals(targetNormalized, normRoot, StringComparison.OrdinalIgnoreCase))
                 {
-                    var updated = new List<LibraryRoot>(_roots);
-                    updated[i] = root with
+                    if (tracking is not null)
                     {
-                        SourceUrl = tracking.SourceUrl,
-                        RemoteId = tracking.RemoteId ?? root.RemoteId,
-                        Cookie = tracking.Cookie ?? root.Cookie,
-                        ProxyUrl = tracking.ProxyUrl ?? root.ProxyUrl,
-                        LastSyncedUtc = tracking.LastSynced,
-                        LinkedCloudKind = tracking.CloudKind,
-                        LinkedProviderId = tracking.ResolvedProviderId,
-                        StreamQualityId = tracking.StreamQualityId ?? root.StreamQualityId,
-                        DownloadQualityId = tracking.DownloadQualityId ?? root.DownloadQualityId
-                    };
-                    SetRoots(updated);
-                    OnPropertyChanged(nameof(Roots));
-                    SaveLibrary();
-                }
-
-                targetRootId = root.Id;
-                targetRelPath = string.Empty;
-                matchedExisting = true;
-                await RescanAsync();
-                break;
-            }
-
-            if (IsStrictSubdirectory(normRoot, target))
-            {
-                string relPath = LibraryRoot.NormalizeFolderPath(Path.GetRelativePath(normRoot, target));
-                var updatedRoot = root;
-
-                if (root.ExcludedPaths is { Count: > 0 } && root.IsExcluded(relPath))
-                {
-                    var nextExcluded = root.ExcludedPaths
-                        .Select(LibraryRoot.NormalizeFolderPath)
-                        .Where(ex => ex.Length > 0 &&
-                                     !string.Equals(ex, relPath, StringComparison.Ordinal) &&
-                                     !relPath.StartsWith(ex + "/", StringComparison.Ordinal) &&
-                                     !ex.StartsWith(relPath + "/", StringComparison.Ordinal))
-                        .ToList();
-                    updatedRoot = updatedRoot with
-                    {
-                        ExcludedPaths = nextExcluded.Count > 0 ? nextExcluded : null
-                    };
-                }
-
-                if (tracking is not null && relPath.Length > 0)
-                {
-                    var nextTracked = updatedRoot.TrackedSubfolders is not null
-                        ? new Dictionary<string, CloudTrackingInfo>(updatedRoot.TrackedSubfolders, StringComparer.Ordinal)
-                        : new Dictionary<string, CloudTrackingInfo>(StringComparer.Ordinal);
-                    if (FindTrackedSubfolderEntry(nextTracked, relPath) is { } existing &&
-                        !string.Equals(existing.Key, relPath, StringComparison.Ordinal))
-                    {
-                        nextTracked.Remove(existing.Key);
+                        var updated = new List<LibraryRoot>(_roots);
+                        updated[i] = root with
+                        {
+                            SourceUrl = tracking.SourceUrl,
+                            RemoteId = tracking.RemoteId ?? root.RemoteId,
+                            Cookie = tracking.Cookie ?? root.Cookie,
+                            ProxyUrl = tracking.ProxyUrl ?? root.ProxyUrl,
+                            LastSyncedUtc = tracking.LastSynced,
+                            LinkedCloudKind = tracking.CloudKind,
+                            LinkedProviderId = tracking.ResolvedProviderId,
+                            StreamQualityId = tracking.StreamQualityId ?? root.StreamQualityId,
+                            DownloadQualityId = tracking.DownloadQualityId ?? root.DownloadQualityId
+                        };
+                        SetRootsLocked(updated);
+                        rootModified = true;
                     }
-                    nextTracked[relPath] = tracking;
-                    updatedRoot = updatedRoot with { TrackedSubfolders = nextTracked };
+
+                    targetRootId = root.Id;
+                    targetRelPath = string.Empty;
+                    matchedExisting = true;
+                    break;
                 }
 
-                if (!ReferenceEquals(updatedRoot, root))
+                if (IsStrictSubdirectory(normRoot, targetNormalized))
                 {
-                    var updated = new List<LibraryRoot>(_roots);
-                    updated[i] = updatedRoot;
-                    SetRoots(updated);
-                    OnPropertyChanged(nameof(Roots));
-                    SaveLibrary();
+                    string relPath = LibraryRoot.NormalizeFolderPath(Path.GetRelativePath(normRoot, targetNormalized));
+                    var updatedRoot = root;
+
+                    if (root.ExcludedPaths is { Count: > 0 } && root.IsExcluded(relPath))
+                    {
+                        var nextExcluded = root.ExcludedPaths
+                            .Select(LibraryRoot.NormalizeFolderPath)
+                            .Where(ex => ex.Length > 0 &&
+                                         !string.Equals(ex, relPath, StringComparison.Ordinal) &&
+                                         !relPath.StartsWith(ex + "/", StringComparison.Ordinal) &&
+                                         !ex.StartsWith(relPath + "/", StringComparison.Ordinal))
+                            .ToList();
+                        updatedRoot = updatedRoot with
+                        {
+                            ExcludedPaths = nextExcluded.Count > 0 ? nextExcluded : null
+                        };
+                    }
+
+                    if (tracking is not null && relPath.Length > 0)
+                    {
+                        var nextTracked = updatedRoot.TrackedSubfolders is not null
+                            ? new Dictionary<string, CloudTrackingInfo>(updatedRoot.TrackedSubfolders, StringComparer.Ordinal)
+                            : new Dictionary<string, CloudTrackingInfo>(StringComparer.Ordinal);
+                        if (CloudRootSyncManager.FindTrackedSubfolderEntry(nextTracked, relPath) is { } existing &&
+                            !string.Equals(existing.Key, relPath, StringComparison.Ordinal))
+                        {
+                            nextTracked.Remove(existing.Key);
+                        }
+                        nextTracked[relPath] = tracking;
+                        updatedRoot = updatedRoot with { TrackedSubfolders = nextTracked };
+                    }
+
+                    if (!ReferenceEquals(updatedRoot, root))
+                    {
+                        var updated = new List<LibraryRoot>(_roots);
+                        updated[i] = updatedRoot;
+                        SetRootsLocked(updated);
+                        rootModified = true;
+                    }
+
+                    targetRootId = root.Id;
+                    targetRelPath = relPath;
+                    matchedExisting = true;
+                    break;
                 }
-
-                targetRootId = root.Id;
-                targetRelPath = relPath;
-                matchedExisting = true;
-                await RescanAsync();
-                break;
             }
         }
 
-        if (!matchedExisting)
+        if (rootModified)
         {
-            var addedRoot = await AddRootInternalAsync(target, cloudRoot, notifyFolderAdded: !mergeCloudRoot);
-            targetRootId = addedRoot.Id;
-            targetRelPath = string.Empty;
-            isNewStandaloneRoot = true;
+            OnPropertyChanged(nameof(Roots));
+            _persistence.ScheduleLibrarySave();
         }
 
-        bool hasCloudRootToMerge = mergeCloudRoot &&
-                                   cloudRoot.Kind.IsCloud() &&
-                                   _roots.Any(r => r.Id == cloudRoot.Id);
+        return (matchedExisting, targetRootId, targetRelPath);
+    }
 
-        if (!hasCloudRootToMerge)
+    internal void CompleteCloudRootMerge(
+        Guid cloudRootId,
+        Guid targetRootId,
+        string targetRelPath,
+        bool isNewStandaloneRoot,
+        Dictionary<string, string> trackIdMap,
+        HashSet<string> oldCloudTrackIds)
+    {
+        bool playlistsChanged = false;
+        bool favsChanged = false;
+
+        lock (_libraryMutationLock)
         {
-            if (matchedExisting)
+            MigrateCloudFolderPrefsToLocalLocked(cloudRootId, targetRootId, targetRelPath);
+
+            if (trackIdMap.Count > 0)
             {
-                NotifyFolderAddedByPath(target);
-            }
-            return;
-        }
+                (playlistsChanged, favsChanged) = MigrateTrackReferencesLocked(trackIdMap);
 
-        var oldCloudTracks = _tracks.Where(t => t.RootId == cloudRoot.Id).ToList();
-        var localTracks = GetTracksUnder(targetRootId, targetRelPath).Where(t => !t.IsCloud).ToList();
-        var manifest = CloudExporter.LoadManifest(target);
-        var trackIdMap = BuildCloudToLocalTrackIdMap(oldCloudTracks, localTracks, targetRelPath, manifest);
-
-        var oldCloudTrackIds = new HashSet<string>(oldCloudTracks.Select(t => t.Id), StringComparer.Ordinal);
-        var unmappedCloudTrackIds = new HashSet<string>(
-            oldCloudTrackIds.Where(id => !trackIdMap.ContainsKey(id)),
-            StringComparer.Ordinal);
-        if (oldCloudTracks.Count == 0 || unmappedCloudTrackIds.Count > 0)
-        {
-            if (matchedExisting)
-            {
-                NotifyFolderAddedByPath(target);
-            }
-            return;
-        }
-
-        MigrateCloudFolderPrefsToLocal(cloudRoot.Id, targetRootId, targetRelPath);
-
-        if (trackIdMap.Count > 0)
-        {
-            MigrateTrackReferences(trackIdMap);
-
-            var migratedLocalIds = new HashSet<string>(trackIdMap.Values, StringComparer.Ordinal);
-            foreach (string localId in migratedLocalIds)
-            {
-                SanitizeMergedLocalMetadataOverride(localId);
-            }
-
-            bool appliedAnyOverride = false;
-            var refreshedTracks = new List<Track>(_tracks.Count);
-            foreach (var t in _tracks)
-            {
-                if (migratedLocalIds.Contains(t.Id))
+                var migratedLocalIds = new HashSet<string>(trackIdMap.Values, StringComparer.Ordinal);
+                foreach (string localId in migratedLocalIds)
                 {
-                    var updated = ApplyMetadataOverride(t);
-                    if (!ReferenceEquals(updated, t)) appliedAnyOverride = true;
-                    refreshedTracks.Add(updated);
+                    TrackMetadataEditor.SanitizeMergedLocalMetadataOverride(localId, _metadataOverrides);
                 }
-                else
+
+                bool appliedAnyOverride = false;
+                var refreshedTracks = new List<Track>(_tracks.Count);
+                foreach (var t in _tracks)
                 {
-                    refreshedTracks.Add(t);
+                    if (migratedLocalIds.Contains(t.Id))
+                    {
+                        var updated = TrackMetadataEditor.ApplyMetadataOverride(t, _metadataOverrides);
+                        if (!ReferenceEquals(updated, t)) appliedAnyOverride = true;
+                        refreshedTracks.Add(updated);
+                    }
+                    else
+                    {
+                        refreshedTracks.Add(t);
+                    }
+                }
+                if (appliedAnyOverride)
+                {
+                    _tracks = refreshedTracks;
                 }
             }
-            if (appliedAnyOverride)
-            {
-                _tracks = refreshedTracks;
-            }
-        }
 
-        CancelCloudSync(cloudRoot.Id);
-
-        int cloudRootIndex = _roots.FindIndex(r => r.Id == cloudRoot.Id);
-        var nextRoots = _roots.Where(r => r.Id != cloudRoot.Id).ToList();
-        if (isNewStandaloneRoot && cloudRootIndex >= 0)
-        {
-            int newRootIdx = nextRoots.FindIndex(r => r.Id == targetRootId);
-            if (newRootIdx >= 0)
+            int cloudRootIndex = _roots.FindIndex(r => r.Id == cloudRootId);
+            var nextRoots = _roots.Where(r => r.Id != cloudRootId).ToList();
+            if (isNewStandaloneRoot && cloudRootIndex >= 0)
             {
-                var standaloneRoot = nextRoots[newRootIdx];
-                nextRoots.RemoveAt(newRootIdx);
-                int insertAt = Math.Clamp(cloudRootIndex, 0, nextRoots.Count);
-                nextRoots.Insert(insertAt, standaloneRoot);
+                int newRootIdx = nextRoots.FindIndex(r => r.Id == targetRootId);
+                if (newRootIdx >= 0)
+                {
+                    var standaloneRoot = nextRoots[newRootIdx];
+                    nextRoots.RemoveAt(newRootIdx);
+                    int insertAt = Math.Clamp(cloudRootIndex, 0, nextRoots.Count);
+                    nextRoots.Insert(insertAt, standaloneRoot);
+                }
             }
+            SetRootsLocked(nextRoots);
+
+            if (oldCloudTrackIds.Count > 0)
+            {
+                _tracks = _tracks.Where(t => t.RootId != cloudRootId).ToList();
+            }
+
+            RemoveFolderPrefsForRootLocked(cloudRootId);
+            RebuildIndexLocked();
         }
-        SetRoots(nextRoots);
 
         if (oldCloudTrackIds.Count > 0)
         {
-            _tracks = _tracks.Where(t => t.RootId != cloudRoot.Id).ToList();
             _cloudCache?.RemoveForTracks(oldCloudTrackIds);
         }
+        if (playlistsChanged) OnPropertyChanged(nameof(Playlists));
+        if (favsChanged) OnPropertyChanged(nameof(Favourites));
+        if (playlistsChanged || favsChanged) _persistence.SchedulePlaylistsSave();
+        if (trackIdMap.Count > 0) OnTracksMigrated?.Invoke(trackIdMap);
 
-        RemoveFolderPrefsForRoot(cloudRoot.Id);
-        RebuildIndex();
-
-        SaveLibrary();
-        CloudRootMerged?.Invoke(cloudRoot.Id, targetRootId, targetRelPath);
+        _persistence.ScheduleLibrarySave();
+        CloudRootMerged?.Invoke(cloudRootId, targetRootId, targetRelPath);
         OnPropertyChanged(nameof(Roots));
+        OnPropertyChanged(nameof(Albums));
+        OnPropertyChanged(nameof(Artists));
         OnPropertyChanged(nameof(Tracks));
     }
 
-    private static Dictionary<string, string> BuildCloudToLocalTrackIdMap(
-        IReadOnlyList<Track> cloudTracks,
-        IReadOnlyList<Track> localTracks,
-        string targetRelPath,
-        CloudFolderManifest? manifest)
-    {
-        var map = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (cloudTracks.Count == 0 || localTracks.Count == 0) return map;
-
-        string GetRelToDest(Track localTrack)
-        {
-            string normRel = LibraryRoot.NormalizeFolderPath(localTrack.RelativePath);
-            if (string.IsNullOrEmpty(targetRelPath)) return normRel;
-            string prefix = targetRelPath + "/";
-            return normRel.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-                ? normRel[prefix.Length..]
-                : localTrack.FileName;
-        }
-
-        var usedLocalIds = new HashSet<string>(StringComparer.Ordinal);
-        var localEntries = localTracks
-            .Select(lt => (
-                Track: lt,
-                RelToDest: GetRelToDest(lt),
-                FileName: lt.FileName,
-                Stem: Path.GetFileNameWithoutExtension(lt.FileName),
-                TitleNorm: lt.Title.Trim(),
-                ArtistNorm: lt.Artist.Trim()))
-            .ToList();
-
-        Track? TakeFirstMatch(Func<(Track Track, string RelToDest, string FileName, string Stem, string TitleNorm, string ArtistNorm), bool> predicate)
-        {
-            foreach (var entry in localEntries)
-            {
-                if (usedLocalIds.Contains(entry.Track.Id)) continue;
-                if (predicate(entry))
-                {
-                    usedLocalIds.Add(entry.Track.Id);
-                    return entry.Track;
-                }
-            }
-            return null;
-        }
-
-        foreach (var ct in cloudTracks)
-        {
-            Track? matched = null;
-
-            string? manifestRelFile = null;
-            if (manifest?.Tracks is { Count: > 0 })
-            {
-                if (!string.IsNullOrWhiteSpace(ct.RemoteTrackId))
-                {
-                    manifest.Tracks.TryGetValue(ct.RemoteTrackId, out manifestRelFile);
-                }
-                if (string.IsNullOrWhiteSpace(manifestRelFile) && !string.IsNullOrWhiteSpace(ct.RelativePath))
-                {
-                    manifest.Tracks.TryGetValue(ct.RelativePath, out manifestRelFile);
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(manifestRelFile))
-            {
-                string normManifest = LibraryRoot.NormalizeFolderPath(manifestRelFile);
-                string manifestFileName = Path.GetFileName(normManifest);
-                matched = TakeFirstMatch(e =>
-                    string.Equals(e.RelToDest, normManifest, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(e.FileName, manifestFileName, StringComparison.OrdinalIgnoreCase));
-            }
-
-            if (matched is null)
-            {
-                string fallbackName = string.IsNullOrWhiteSpace(ct.RemoteTrackId) ? "Track" : ct.RemoteTrackId;
-                string sanitizedTitle = CloudExporter.SanitizeFileName(ct.Title, fallbackName);
-                string cloudFileName = ct.FileName;
-                string cloudStem = Path.GetFileNameWithoutExtension(cloudFileName);
-                matched = TakeFirstMatch(e =>
-                    (!string.IsNullOrWhiteSpace(cloudFileName) &&
-                     string.Equals(e.FileName, cloudFileName, StringComparison.OrdinalIgnoreCase)) ||
-                    string.Equals(e.Stem, sanitizedTitle, StringComparison.OrdinalIgnoreCase) ||
-                    (!string.IsNullOrWhiteSpace(cloudStem) &&
-                     string.Equals(e.Stem, cloudStem, StringComparison.OrdinalIgnoreCase)));
-            }
-
-            if (matched is null && !string.IsNullOrWhiteSpace(ct.Title))
-            {
-                string ctTitle = ct.Title.Trim();
-                string ctArtist = ct.Artist.Trim();
-                if (!string.IsNullOrWhiteSpace(ctArtist))
-                {
-                    matched = TakeFirstMatch(e =>
-                        string.Equals(e.TitleNorm, ctTitle, StringComparison.OrdinalIgnoreCase) &&
-                        string.Equals(e.ArtistNorm, ctArtist, StringComparison.OrdinalIgnoreCase));
-                }
-                matched ??= TakeFirstMatch(e =>
-                    string.Equals(e.TitleNorm, ctTitle, StringComparison.OrdinalIgnoreCase));
-            }
-
-            if (matched is not null && !string.Equals(ct.Id, matched.Id, StringComparison.Ordinal))
-            {
-                map[ct.Id] = matched.Id;
-            }
-        }
-
-        return map;
-    }
-
-    private void MigrateCloudFolderPrefsToLocal(Guid cloudRootId, Guid targetRootId, string targetRelPath)
+    private void MigrateCloudFolderPrefsToLocalLocked(Guid cloudRootId, Guid targetRootId, string targetRelPath)
     {
         string oldPrefix = $"{cloudRootId:D}:";
         var oldKeys = _folderPrefs.Keys
@@ -1083,77 +942,93 @@ public sealed class LibraryStore : ObservableStore, IDisposable
                 _folderPrefs[newKey] = prefs;
             }
         }
+        RefreshFolderPrefsSnapshotLocked();
     }
 
     public void AttachCloudTracking(string folderPath, LibraryRoot cloudSourceRoot)
     {
         if (string.IsNullOrWhiteSpace(folderPath)) return;
-        if ((cloudSourceRoot.EffectiveCloudKind is not { } cloudKind && string.IsNullOrWhiteSpace(cloudSourceRoot.EffectiveProviderId)) ||
+        if ((cloudSourceRoot.EffectiveCloudKind is null && string.IsNullOrWhiteSpace(cloudSourceRoot.EffectiveProviderId)) ||
             string.IsNullOrWhiteSpace(cloudSourceRoot.SourceUrl)) return;
 
         string normalized = NormalizeDirPath(folderPath);
-        int idx = _roots.FindIndex(r =>
-            r.IsLocal &&
-            _rootPaths.TryGetValue(r.Id, out string? existingPath) &&
-            string.Equals(NormalizeDirPath(existingPath), normalized, StringComparison.OrdinalIgnoreCase));
-        if (idx < 0) return;
+        bool updatedAny = false;
 
-        var updated = new List<LibraryRoot>(_roots);
-        updated[idx] = updated[idx] with
+        lock (_libraryMutationLock)
         {
-            SourceUrl = cloudSourceRoot.SourceUrl.Trim(),
-            RemoteId = cloudSourceRoot.RemoteId ?? updated[idx].RemoteId,
-            Cookie = cloudSourceRoot.Cookie ?? updated[idx].Cookie,
-            ProxyUrl = cloudSourceRoot.ProxyUrl ?? updated[idx].ProxyUrl,
-            LastSyncedUtc = DateTimeOffset.UtcNow,
-            LinkedCloudKind = cloudSourceRoot.EffectiveCloudKind ?? RootKind.CloudExtension,
-            LinkedProviderId = cloudSourceRoot.EffectiveProviderId,
-            StreamQualityId = cloudSourceRoot.StreamQualityId ?? updated[idx].StreamQualityId,
-            DownloadQualityId = cloudSourceRoot.DownloadQualityId ?? updated[idx].DownloadQualityId
-        };
-        SetRoots(updated);
+            int idx = _roots.FindIndex(r =>
+                r.IsLocal &&
+                _rootPaths.TryGetValue(r.Id, out string? existingPath) &&
+                string.Equals(NormalizeDirPath(existingPath), normalized, StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0)
+            {
+                var updated = new List<LibraryRoot>(_roots);
+                updated[idx] = updated[idx] with
+                {
+                    SourceUrl = cloudSourceRoot.SourceUrl.Trim(),
+                    RemoteId = cloudSourceRoot.RemoteId ?? updated[idx].RemoteId,
+                    Cookie = cloudSourceRoot.Cookie ?? updated[idx].Cookie,
+                    ProxyUrl = cloudSourceRoot.ProxyUrl ?? updated[idx].ProxyUrl,
+                    LastSyncedUtc = DateTimeOffset.UtcNow,
+                    LinkedCloudKind = cloudSourceRoot.EffectiveCloudKind ?? RootKind.CloudExtension,
+                    LinkedProviderId = cloudSourceRoot.EffectiveProviderId,
+                    StreamQualityId = cloudSourceRoot.StreamQualityId ?? updated[idx].StreamQualityId,
+                    DownloadQualityId = cloudSourceRoot.DownloadQualityId ?? updated[idx].DownloadQualityId
+                };
+                SetRootsLocked(updated);
+                updatedAny = true;
+            }
+        }
+
+        if (!updatedAny) return;
         OnPropertyChanged(nameof(Roots));
-        SaveLibrary();
+        _persistence.ScheduleLibrarySave();
     }
 
     public void MarkRootCloudSynced(Guid rootId) => MarkCloudSynced(rootId, string.Empty);
 
     public void MarkCloudSynced(Guid rootId, string relativePath)
     {
-        int idx = _roots.FindIndex(r => r.Id == rootId);
-        if (idx < 0) return;
-
         string norm = LibraryRoot.NormalizeFolderPath(relativePath);
-        var updated = new List<LibraryRoot>(_roots);
-        var current = updated[idx];
+        bool changed = false;
 
-        if (norm.Length == 0)
+        lock (_libraryMutationLock)
         {
-            updated[idx] = current with { LastSyncedUtc = DateTimeOffset.UtcNow };
-        }
-        else if (FindTrackedSubfolderEntry(current.TrackedSubfolders, norm) is { } entry)
-        {
-            var nextTracked = new Dictionary<string, CloudTrackingInfo>(current.TrackedSubfolders!, StringComparer.Ordinal);
-            nextTracked[entry.Key] = new CloudTrackingInfo(
-                entry.Value.SourceUrl,
-                entry.Value.RemoteId,
-                entry.Value.CloudKind,
-                entry.Value.Cookie,
-                entry.Value.ProxyUrl,
-                DateTimeOffset.UtcNow,
-                entry.Value.ProviderId,
-                entry.Value.StreamQualityId,
-                entry.Value.DownloadQualityId);
-            updated[idx] = current with { TrackedSubfolders = nextTracked };
-        }
-        else
-        {
-            return;
+            int idx = _roots.FindIndex(r => r.Id == rootId);
+            if (idx >= 0)
+            {
+                var updated = new List<LibraryRoot>(_roots);
+                var current = updated[idx];
+
+                if (norm.Length == 0)
+                {
+                    updated[idx] = current with { LastSyncedUtc = DateTimeOffset.UtcNow };
+                    SetRootsLocked(updated);
+                    changed = true;
+                }
+                else if (CloudRootSyncManager.FindTrackedSubfolderEntry(current.TrackedSubfolders, norm) is { } entry)
+                {
+                    var nextTracked = new Dictionary<string, CloudTrackingInfo>(current.TrackedSubfolders!, StringComparer.Ordinal);
+                    nextTracked[entry.Key] = new CloudTrackingInfo(
+                        entry.Value.SourceUrl,
+                        entry.Value.RemoteId,
+                        entry.Value.CloudKind,
+                        entry.Value.Cookie,
+                        entry.Value.ProxyUrl,
+                        DateTimeOffset.UtcNow,
+                        entry.Value.ProviderId,
+                        entry.Value.StreamQualityId,
+                        entry.Value.DownloadQualityId);
+                    updated[idx] = current with { TrackedSubfolders = nextTracked };
+                    SetRootsLocked(updated);
+                    changed = true;
+                }
+            }
         }
 
-        SetRoots(updated);
+        if (!changed) return;
         OnPropertyChanged(nameof(Roots));
-        SaveLibrary();
+        _persistence.ScheduleLibrarySave();
     }
 
     public CloudTrackingInfo? GetCloudTracking(Guid rootId, string relativePath)
@@ -1164,7 +1039,7 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         string norm = LibraryRoot.NormalizeFolderPath(relativePath);
         if (norm.Length == 0)
         {
-            if ((root.EffectiveCloudKind is { } || !string.IsNullOrWhiteSpace(root.EffectiveProviderId)) &&
+            if ((root.EffectiveCloudKind is not null || !string.IsNullOrWhiteSpace(root.EffectiveProviderId)) &&
                 !string.IsNullOrWhiteSpace(root.SourceUrl))
             {
                 return new CloudTrackingInfo(
@@ -1181,21 +1056,33 @@ public sealed class LibraryStore : ObservableStore, IDisposable
             return null;
         }
 
-        return FindTrackedSubfolderEntry(root.TrackedSubfolders, norm)?.Value;
+        return CloudRootSyncManager.FindTrackedSubfolderEntry(root.TrackedSubfolders, norm)?.Value;
     }
 
-    private static string? NormalizeQualityForProvider(ICloudSourceProvider provider, string? qualityId)
-    {
-        if (provider.AvailableQualities.Count == 0 || string.IsNullOrWhiteSpace(qualityId))
-        {
-            return null;
-        }
-        string trimmed = qualityId.Trim();
-        var match = provider.AvailableQualities.FirstOrDefault(q =>
-            string.Equals(q.Id.Trim(), trimmed, StringComparison.OrdinalIgnoreCase));
-        return match?.Id.Trim();
-    }
+    public Task UpdateCloudTrackingAddressAsync(
+        Guid rootId,
+        string relativePath,
+        string newSourceUrl,
+        string? cookie,
+        string? proxyUrl,
+        string? preferredProviderId = null,
+        string? streamQualityId = null,
+        string? downloadQualityId = null,
+        bool updateQualityPrefs = false,
+        CancellationToken ct = default) =>
+        _cloudSync.UpdateCloudTrackingAddressAsync(
+            rootId,
+            relativePath,
+            newSourceUrl,
+            cookie,
+            proxyUrl,
+            preferredProviderId,
+            streamQualityId,
+            downloadQualityId,
+            updateQualityPrefs,
+            ct);
 
+    [Obsolete("Use UpdateCloudTrackingAddressAsync")]
     public void UpdateCloudTrackingAddress(
         Guid rootId,
         string relativePath,
@@ -1207,455 +1094,166 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         string? downloadQualityId = null,
         bool updateQualityPrefs = false)
     {
-        var (provider, match) = Task.Run(() =>
-            CloudUrlClassifier.ClassifyAsync(newSourceUrl, _providerRegistry, preferredProviderId, CancellationToken.None))
-            .GetAwaiter()
-            .GetResult();
-
-        string extractedUrl = !string.IsNullOrWhiteSpace(match.NormalizedUrl)
-            ? match.NormalizedUrl!
-            : CloudUrlClassifier.ExtractCloudUrl(newSourceUrl, _providerRegistry);
-        RootKind newKind = provider.RootKind;
-        string? normalizedProxy = provider.SupportsProxy ? CloudProxyUtils.NormalizeProxyUrl(proxyUrl) : null;
-        string? trimmedCookie = provider.SupportsCookies && !string.IsNullOrWhiteSpace(cookie) ? cookie.Trim() : null;
-        string? resolvedRemoteId = match.RemoteId ?? provider.TryExtractRemoteId(extractedUrl);
-
-        int idx = _roots.FindIndex(r => r.Id == rootId);
-        if (idx < 0) return;
-
-        var current = _roots[idx];
-        string norm = LibraryRoot.NormalizeFolderPath(relativePath);
-        var updated = new List<LibraryRoot>(_roots);
-
-        if (norm.Length == 0)
-        {
-            string? resolvedStreamQuality = updateQualityPrefs
-                ? NormalizeQualityForProvider(provider, streamQualityId)
-                : NormalizeQualityForProvider(provider, streamQualityId ?? current.StreamQualityId);
-            string? resolvedDownloadQuality = updateQualityPrefs
-                ? NormalizeQualityForProvider(provider, downloadQualityId)
-                : NormalizeQualityForProvider(provider, downloadQualityId ?? current.DownloadQualityId);
-
-            updated[idx] = current.IsCloud
-                ? current with
-                {
-                    Kind = newKind,
-                    Path = extractedUrl,
-                    SourceUrl = extractedUrl,
-                    RemoteId = resolvedRemoteId ?? current.RemoteId,
-                    Cookie = trimmedCookie,
-                    ProxyUrl = normalizedProxy,
-                    ProviderId = provider.ProviderId,
-                    StreamQualityId = resolvedStreamQuality,
-                    DownloadQualityId = resolvedDownloadQuality
-                }
-                : current with
-                {
-                    SourceUrl = extractedUrl,
-                    RemoteId = resolvedRemoteId ?? current.RemoteId,
-                    LinkedCloudKind = newKind,
-                    Cookie = trimmedCookie,
-                    ProxyUrl = normalizedProxy,
-                    LinkedProviderId = provider.ProviderId,
-                    StreamQualityId = resolvedStreamQuality,
-                    DownloadQualityId = resolvedDownloadQuality
-                };
-
-            if (current.IsLocal && _rootPaths.TryGetValue(rootId, out string? rootDiskPath) && Directory.Exists(rootDiskPath))
-            {
-                UpdateManifestOnDisk(
-                    rootDiskPath,
-                    extractedUrl,
-                    resolvedRemoteId ?? current.RemoteId,
-                    newKind,
-                    provider.ProviderId,
-                    resolvedStreamQuality,
-                    resolvedDownloadQuality);
-            }
-        }
-        else
-        {
-            var nextTracked = current.TrackedSubfolders is not null
-                ? new Dictionary<string, CloudTrackingInfo>(current.TrackedSubfolders, StringComparer.Ordinal)
-                : new Dictionary<string, CloudTrackingInfo>(StringComparer.Ordinal);
-            var existing = FindTrackedSubfolderEntry(nextTracked, norm);
-            string key = existing?.Key ?? norm;
-
-            string? resolvedStreamQuality = updateQualityPrefs
-                ? NormalizeQualityForProvider(provider, streamQualityId)
-                : NormalizeQualityForProvider(provider, streamQualityId ?? existing?.Value.StreamQualityId);
-            string? resolvedDownloadQuality = updateQualityPrefs
-                ? NormalizeQualityForProvider(provider, downloadQualityId)
-                : NormalizeQualityForProvider(provider, downloadQualityId ?? existing?.Value.DownloadQualityId);
-
-            nextTracked[key] = new CloudTrackingInfo(
-                sourceUrl: extractedUrl,
-                remoteId: resolvedRemoteId ?? existing?.Value.RemoteId,
-                cloudKind: newKind,
-                cookie: trimmedCookie,
-                proxyUrl: normalizedProxy,
-                lastSynced: existing?.Value.LastSynced,
-                providerId: provider.ProviderId,
-                streamQualityId: resolvedStreamQuality,
-                downloadQualityId: resolvedDownloadQuality);
-
-            updated[idx] = current with { TrackedSubfolders = nextTracked };
-
-            if (current.IsLocal && _rootPaths.TryGetValue(rootId, out string? rootDiskPath))
-            {
-                string subDiskPath = FolderScanner.CombinePath(rootDiskPath, norm);
-                if (Directory.Exists(subDiskPath))
-                {
-                    UpdateManifestOnDisk(
-                        subDiskPath,
-                        extractedUrl,
-                        resolvedRemoteId ?? existing?.Value.RemoteId,
-                        newKind,
-                        provider.ProviderId,
-                        resolvedStreamQuality,
-                        resolvedDownloadQuality);
-                }
-            }
-        }
-
-        SetRoots(updated);
-        OnPropertyChanged(nameof(Roots));
-        SaveLibrary();
+        Task.Run(() => UpdateCloudTrackingAddressAsync(
+            rootId,
+            relativePath,
+            newSourceUrl,
+            cookie,
+            proxyUrl,
+            preferredProviderId,
+            streamQualityId,
+            downloadQualityId,
+            updateQualityPrefs,
+            CancellationToken.None)).GetAwaiter().GetResult();
     }
 
-    private static void UpdateManifestOnDisk(
-        string folderPath,
-        string sourceUrl,
-        string? remoteId,
-        RootKind cloudKind,
-        string? providerId,
-        string? streamQualityId = null,
-        string? downloadQualityId = null)
+    internal void CommitCloudTrackingAddressUpdate(
+        Guid rootId,
+        string norm,
+        ICloudSourceProvider provider,
+        string extractedUrl,
+        RootKind newKind,
+        string? resolvedRemoteId,
+        string? trimmedCookie,
+        string? normalizedProxy,
+        string? streamQualityId,
+        string? downloadQualityId,
+        bool updateQualityPrefs)
     {
-        var existing = CloudExporter.LoadManifest(folderPath);
-        var manifest = new CloudFolderManifest(
-            SourceUrl: sourceUrl,
-            RemoteId: remoteId ?? existing?.RemoteId,
-            CloudKind: cloudKind.ToString(),
-            LastSyncedUtc: existing?.LastSyncedUtc ?? DateTimeOffset.UtcNow,
-            Tracks: existing?.Tracks is not null
-                ? new Dictionary<string, string>(existing.Tracks, StringComparer.Ordinal)
-                : new Dictionary<string, string>(StringComparer.Ordinal),
-            ProviderId: providerId ?? existing?.ProviderId,
-            StreamQualityId: streamQualityId,
-            DownloadQualityId: downloadQualityId);
-        CloudExporter.SaveManifest(folderPath, manifest);
-    }
-
-    private (RootKind? Kind, string? ProviderId) ResolveCloudFromManifest(CloudFolderManifest manifest, string sourceUrl)
-    {
-        if (!string.IsNullOrWhiteSpace(manifest.ProviderId))
-        {
-            var provider = _providerRegistry.GetById(manifest.ProviderId);
-            RootKind kind = provider?.RootKind
-                ?? (RootKindExtensions.TryParseCloudOrLegacy(manifest.CloudKind, out var parsed) && parsed.IsCloud()
-                    ? parsed
-                    : RootKind.CloudExtension);
-            return (kind, manifest.ProviderId);
-        }
-
-        if (RootKindExtensions.TryParseCloudOrLegacy(manifest.CloudKind, out var parsedKind) && parsedKind.IsCloud())
-        {
-            return (parsedKind, parsedKind.BuiltinProviderId());
-        }
-
-        try
-        {
-            var classified = CloudUrlClassifier.Classify(sourceUrl, _providerRegistry);
-            return (classified, classified.BuiltinProviderId());
-        }
-        catch
-        {
-            return (null, null);
-        }
-    }
-
-    public CloudSyncProgress? GetCloudSyncProgress(Guid rootId)
-    {
-        lock (_cloudSyncLock)
-        {
-            return _cloudSyncProgress.TryGetValue(rootId, out var progress) ? progress : null;
-        }
-    }
-
-    public void PrioritizeCloudFolder(Guid rootId, string path)
-    {
-        string normPath = LibraryRoot.NormalizeFolderPath(path);
-        CloudTreeTraversalHandle? handle;
-        bool isSameSelection;
-        lock (_cloudSyncLock)
-        {
-            _activeCloudSyncs.TryGetValue(rootId, out var active);
-            handle = active?.Handle;
-            isSameSelection = _lastPrioritizedRootId == rootId &&
-                              string.Equals(_lastPrioritizedFolderPath, normPath, StringComparison.OrdinalIgnoreCase);
-            _lastPrioritizedRootId = rootId;
-            _lastPrioritizedFolderPath = normPath;
-        }
-
-        handle?.PrioritizeFolder(normPath);
-        MetadataProber.SetPrioritizedFolder(rootId, normPath);
-
-        if (isSameSelection) return;
-
-        EnqueueDirectFolderTracksForProbing(rootId, normPath);
-    }
-
-    public void ProbeCloudTrackOnDemand(Track? track)
-    {
-        if (track is null || !_probeSettings.IsEnabled) return;
-        if (!NeedsCloudMetadataEnrichment(track)) return;
-        MetadataProber.Enqueue([track]);
-    }
-
-    private void EnqueueDirectFolderTracksForProbing(Guid rootId, string normPath)
-    {
-        if (!_probeSettings.IsEnabled) return;
-        string prefix = string.IsNullOrEmpty(normPath) ? string.Empty : normPath + "/";
-        var directTracks = new List<Track>();
-        var subtreeTracks = new List<Track>();
+        string? manifestTargetDir = null;
+        string? manifestRemoteId = null;
+        string? manifestStreamQuality = null;
+        string? manifestDownloadQuality = null;
+        bool updatedRoot = false;
 
         lock (_libraryMutationLock)
         {
-            foreach (var track in _tracks)
+            int idx = _roots.FindIndex(r => r.Id == rootId);
+            if (idx < 0) return;
+
+            var current = _roots[idx];
+            var updated = new List<LibraryRoot>(_roots);
+
+            if (norm.Length == 0)
             {
-                if (track.RootId != rootId) continue;
-                if (!string.IsNullOrEmpty(prefix) &&
-                    !track.RelativePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                string? resolvedStreamQuality = updateQualityPrefs
+                    ? CloudRootSyncManager.NormalizeQualityForProvider(provider, streamQualityId)
+                    : CloudRootSyncManager.NormalizeQualityForProvider(provider, streamQualityId ?? current.StreamQualityId);
+                string? resolvedDownloadQuality = updateQualityPrefs
+                    ? CloudRootSyncManager.NormalizeQualityForProvider(provider, downloadQualityId)
+                    : CloudRootSyncManager.NormalizeQualityForProvider(provider, downloadQualityId ?? current.DownloadQualityId);
+
+                updated[idx] = current.IsCloud
+                    ? current with
+                    {
+                        Kind = newKind,
+                        Path = extractedUrl,
+                        SourceUrl = extractedUrl,
+                        RemoteId = resolvedRemoteId ?? current.RemoteId,
+                        Cookie = trimmedCookie,
+                        ProxyUrl = normalizedProxy,
+                        ProviderId = provider.ProviderId,
+                        StreamQualityId = resolvedStreamQuality,
+                        DownloadQualityId = resolvedDownloadQuality
+                    }
+                    : current with
+                    {
+                        SourceUrl = extractedUrl,
+                        RemoteId = resolvedRemoteId ?? current.RemoteId,
+                        LinkedCloudKind = newKind,
+                        Cookie = trimmedCookie,
+                        ProxyUrl = normalizedProxy,
+                        LinkedProviderId = provider.ProviderId,
+                        StreamQualityId = resolvedStreamQuality,
+                        DownloadQualityId = resolvedDownloadQuality
+                    };
+
+                if (current.IsLocal && _rootPaths.TryGetValue(rootId, out string? rootDiskPath))
                 {
-                    continue;
+                    manifestTargetDir = rootDiskPath;
+                    manifestRemoteId = resolvedRemoteId ?? current.RemoteId;
+                    manifestStreamQuality = resolvedStreamQuality;
+                    manifestDownloadQuality = resolvedDownloadQuality;
                 }
-                subtreeTracks.Add(track);
-                string rest = string.IsNullOrEmpty(prefix) ? track.RelativePath : track.RelativePath[prefix.Length..];
-                if (rest.IndexOf('/') < 0)
+            }
+            else
+            {
+                var nextTracked = current.TrackedSubfolders is not null
+                    ? new Dictionary<string, CloudTrackingInfo>(current.TrackedSubfolders, StringComparer.Ordinal)
+                    : new Dictionary<string, CloudTrackingInfo>(StringComparer.Ordinal);
+                var existing = CloudRootSyncManager.FindTrackedSubfolderEntry(nextTracked, norm);
+                string key = existing?.Key ?? norm;
+
+                string? resolvedStreamQuality = updateQualityPrefs
+                    ? CloudRootSyncManager.NormalizeQualityForProvider(provider, streamQualityId)
+                    : CloudRootSyncManager.NormalizeQualityForProvider(provider, streamQualityId ?? existing?.Value.StreamQualityId);
+                string? resolvedDownloadQuality = updateQualityPrefs
+                    ? CloudRootSyncManager.NormalizeQualityForProvider(provider, downloadQualityId)
+                    : CloudRootSyncManager.NormalizeQualityForProvider(provider, downloadQualityId ?? existing?.Value.DownloadQualityId);
+
+                nextTracked[key] = new CloudTrackingInfo(
+                    sourceUrl: extractedUrl,
+                    remoteId: resolvedRemoteId ?? existing?.Value.RemoteId,
+                    cloudKind: newKind,
+                    cookie: trimmedCookie,
+                    proxyUrl: normalizedProxy,
+                    lastSynced: existing?.Value.LastSynced,
+                    providerId: provider.ProviderId,
+                    streamQualityId: resolvedStreamQuality,
+                    downloadQualityId: resolvedDownloadQuality);
+
+                updated[idx] = current with { TrackedSubfolders = nextTracked };
+
+                if (current.IsLocal && _rootPaths.TryGetValue(rootId, out string? rootDiskPath))
                 {
-                    directTracks.Add(track);
+                    manifestTargetDir = FolderScanner.CombinePath(rootDiskPath, norm);
+                    manifestRemoteId = resolvedRemoteId ?? existing?.Value.RemoteId;
+                    manifestStreamQuality = resolvedStreamQuality;
+                    manifestDownloadQuality = resolvedDownloadQuality;
                 }
             }
+
+            SetRootsLocked(updated);
+            updatedRoot = true;
         }
 
-        if (subtreeTracks.Count == 0) return;
+        if (!updatedRoot) return;
 
-        if (subtreeTracks.Count <= AutoProbeTrackThreshold)
+        if (!string.IsNullOrWhiteSpace(manifestTargetDir) && Directory.Exists(manifestTargetDir))
         {
-            EnqueueCloudMetadataProbing(subtreeTracks);
+            CloudRootSyncManager.UpdateManifestOnDisk(
+                manifestTargetDir,
+                extractedUrl,
+                manifestRemoteId,
+                newKind,
+                provider.ProviderId,
+                manifestStreamQuality,
+                manifestDownloadQuality);
         }
-        else if (directTracks.Count > 0)
-        {
-            EnqueueCloudMetadataProbing(directTracks.Take(MaxFolderProbeBatch));
-        }
+
+        OnPropertyChanged(nameof(Roots));
+        _persistence.ScheduleLibrarySave();
     }
 
-    private void EnqueueCloudMetadataProbingForRoots(IEnumerable<Track> tracks)
-    {
-        if (!_probeSettings.IsEnabled || tracks is null) return;
+    public CloudSyncProgress? GetCloudSyncProgress(Guid rootId) => _cloudSync.GetCloudSyncProgress(rootId);
 
-        var byRoot = new Dictionary<Guid, List<Track>>();
-        foreach (var track in tracks)
-        {
-            if (!track.IsCloud) continue;
-            if (!byRoot.TryGetValue(track.RootId, out var list))
-            {
-                list = new List<Track>();
-                byRoot[track.RootId] = list;
-            }
-            list.Add(track);
-        }
+    public void PrioritizeCloudFolder(Guid rootId, string path) => _cloudSync.PrioritizeCloudFolder(rootId, path);
 
-        if (byRoot.Count == 0) return;
+    public void ProbeCloudTrackOnDemand(Track? track) => _cloudSync.ProbeCloudTrackOnDemand(track);
 
-        Guid? prioritizedRootId;
-        string? prioritizedFolderPath;
-        lock (_cloudSyncLock)
-        {
-            prioritizedRootId = _lastPrioritizedRootId;
-            prioritizedFolderPath = _lastPrioritizedFolderPath;
-        }
+    public Task WaitForCloudSyncAsync(Guid rootId) => _cloudSync.WaitForCloudSyncAsync(rootId);
 
-        foreach (var kvp in byRoot)
-        {
-            if (kvp.Value.Count <= AutoProbeTrackThreshold)
-            {
-                EnqueueCloudMetadataProbing(kvp.Value);
-            }
-            else if (prioritizedRootId == kvp.Key)
-            {
-                EnqueueDirectFolderTracksForProbing(kvp.Key, prioritizedFolderPath ?? string.Empty);
-            }
-        }
-    }
-
-    public Task WaitForCloudSyncAsync(Guid rootId)
-    {
-        lock (_cloudSyncLock)
-        {
-            return _activeCloudSyncs.TryGetValue(rootId, out var active)
-                ? active.Task
-                : Task.CompletedTask;
-        }
-    }
-
-    private void CancelCloudSync(Guid rootId)
-    {
-        ActiveCloudSync? active;
-        lock (_cloudSyncLock)
-        {
-            if (_activeCloudSyncs.Remove(rootId, out active))
-            {
-                active.Cts.Cancel();
-            }
-            _cloudSyncProgress.Remove(rootId);
-            _knownCloudSubfolders.Remove(rootId);
-        }
-    }
-
-    private bool IsDuplicateCloudRoot(RootKind kind, string? providerId, string? remoteId, Guid? excludeRootId = null) =>
-        !string.IsNullOrWhiteSpace(remoteId) &&
-        _roots.Any(r =>
-            r.Id != excludeRootId &&
-            r.Kind == kind &&
-            string.Equals(r.ResolvedProviderId, providerId, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(r.RemoteId, remoteId, StringComparison.OrdinalIgnoreCase));
-
-    public async Task<LibraryRoot> AddCloudRootAsync(
+    public Task<LibraryRoot> AddCloudRootAsync(
         string sourceUrl,
         string? cookie = null,
         string? proxyUrl = null,
         CancellationToken ct = default,
         string? preferredProviderId = null,
         string? streamQualityId = null,
-        string? downloadQualityId = null)
-    {
-        var (provider, match) = await CloudUrlClassifier
-            .ClassifyAsync(sourceUrl, _providerRegistry, preferredProviderId, ct)
-            .ConfigureAwait(false);
-        string effectiveUrl = !string.IsNullOrWhiteSpace(match.NormalizedUrl)
-            ? match.NormalizedUrl!
-            : CloudUrlClassifier.ExtractCloudUrl(sourceUrl, _providerRegistry);
-        string? normalizedProxy = provider.SupportsProxy ? CloudProxyUtils.NormalizeProxyUrl(proxyUrl) : null;
-        string? trimmedCookie = provider.SupportsCookies && !string.IsNullOrWhiteSpace(cookie) ? cookie.Trim() : null;
-        string? normalizedStreamQuality = NormalizeQualityForProvider(provider, streamQualityId);
-        string? normalizedDownloadQuality = NormalizeQualityForProvider(provider, downloadQualityId);
+        string? downloadQualityId = null) =>
+        _cloudSync.AddCloudRootAsync(sourceUrl, cookie, proxyUrl, ct, preferredProviderId, streamQualityId, downloadQualityId);
 
-        if (!provider.UsesFlatCloudListing)
-        {
-            var session = await provider
-                .StartProgressiveFetchAsync(effectiveUrl, trimmedCookie, normalizedProxy, ct)
-                .ConfigureAwait(false);
-
-            if (session is not null)
-            {
-                var rootResult = session.RootResult;
-                string resolvedProviderId = rootResult.ResolvedProviderId ?? provider.ProviderId;
-                if (IsDuplicateCloudRoot(rootResult.Kind, resolvedProviderId, rootResult.RemoteId))
-                {
-                    session.Dispose();
-                    throw new InvalidOperationException("That cloud playlist is already in your library.");
-                }
-
-                var root = new LibraryRoot(
-                    Id: Guid.NewGuid(),
-                    Name: rootResult.Title,
-                    Kind: rootResult.Kind,
-                    Path: rootResult.SourceUrl,
-                    SourceUrl: rootResult.SourceUrl,
-                    RemoteId: rootResult.RemoteId,
-                    Cookie: trimmedCookie,
-                    ProxyUrl: normalizedProxy,
-                    LastSyncedUtc: DateTimeOffset.UtcNow,
-                    ProviderId: resolvedProviderId,
-                    StreamQualityId: normalizedStreamQuality,
-                    DownloadQualityId: normalizedDownloadQuality);
-
-                var initialTracks = await BuildCloudTracksAsync(root, rootResult, Array.Empty<Track>(), ct, provider: provider)
-                    .ConfigureAwait(false);
-
-                lock (_cloudSyncLock)
-                {
-                    if (session.DiscoveredSubfolderPaths.Count > 0)
-                    {
-                        var known = new HashSet<string>(StringComparer.Ordinal);
-                        foreach (string sub in session.DiscoveredSubfolderPaths)
-                        {
-                            string normSub = LibraryRoot.NormalizeFolderPath(sub);
-                            if (normSub.Length > 0) known.Add(normSub);
-                        }
-                        _knownCloudSubfolders[root.Id] = known;
-                    }
-
-                    _cloudSyncProgress[root.Id] = new CloudSyncProgress(
-                        RootId: root.Id,
-                        FoldersDone: 1,
-                        FoldersTotal: 1 + session.DiscoveredSubfolderPaths.Count,
-                        TracksDiscovered: initialTracks.Count,
-                        IsCompleted: !session.HasMoreSubfolders);
-                }
-
-                SetRoots([.. _roots, root]);
-                OnPropertyChanged(nameof(Roots));
-                Publish([.. _tracks, .. initialTracks]);
-                OnFolderAdded?.Invoke(root.Name, initialTracks.Select(t => t.Id).ToList());
-                EnqueueCloudMetadataProbing(initialTracks.Take(AutoProbeTrackThreshold));
-
-                if (session.HasMoreSubfolders)
-                {
-                    var active = new ActiveCloudSync { Handle = session.TraversalHandle };
-                    lock (_cloudSyncLock)
-                    {
-                        _activeCloudSyncs[root.Id] = active;
-                    }
-                    active.Task = Task.Run(() => RunTreeBackgroundSyncAsync(root, provider, session, active, initialTracks), CancellationToken.None);
-                }
-                else
-                {
-                    session.Dispose();
-                }
-
-                return root;
-            }
-        }
-
-        CloudPlaylistResult result = await provider
-            .FetchPlaylistAsync(effectiveUrl, trimmedCookie, normalizedProxy, ct)
-            .ConfigureAwait(false);
-
-        string flatProviderId = result.ResolvedProviderId ?? provider.ProviderId;
-        if (IsDuplicateCloudRoot(result.Kind, flatProviderId, result.RemoteId))
-        {
-            throw new InvalidOperationException("That cloud playlist is already in your library.");
-        }
-
-        var flatRoot = new LibraryRoot(
-            Id: Guid.NewGuid(),
-            Name: result.Title,
-            Kind: result.Kind,
-            Path: result.SourceUrl,
-            SourceUrl: result.SourceUrl,
-            RemoteId: result.RemoteId,
-            Cookie: trimmedCookie,
-            ProxyUrl: normalizedProxy,
-            LastSyncedUtc: DateTimeOffset.UtcNow,
-            ProviderId: flatProviderId,
-            StreamQualityId: normalizedStreamQuality,
-            DownloadQualityId: normalizedDownloadQuality);
-
-        var newTracks = await BuildCloudTracksAsync(flatRoot, result, Array.Empty<Track>(), ct, provider: provider)
-            .ConfigureAwait(false);
-
-        SetRoots([.. _roots, flatRoot]);
-        OnPropertyChanged(nameof(Roots));
-        Publish([.. _tracks, .. newTracks]);
-        OnFolderAdded?.Invoke(flatRoot.Name, newTracks.Select(t => t.Id).ToList());
-        EnqueueCloudMetadataProbing(newTracks.Take(AutoProbeTrackThreshold));
-        return flatRoot;
-    }
-
-    public async Task<LibraryRoot> UpdateCloudRootSourceAsync(
+    public Task<LibraryRoot> UpdateCloudRootSourceAsync(
         Guid rootId,
         string newSourceUrl,
         string? cookie,
@@ -1664,216 +1262,89 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         string? streamQualityId = null,
         string? downloadQualityId = null,
         bool updateQualityPrefs = true,
-        CancellationToken ct = default)
+        CancellationToken ct = default) =>
+        _cloudSync.UpdateCloudRootSourceAsync(
+            rootId,
+            newSourceUrl,
+            cookie,
+            proxyUrl,
+            preferredProviderId,
+            streamQualityId,
+            downloadQualityId,
+            updateQualityPrefs,
+            ct);
+
+    internal void AddCloudRootAndInitialTracks(LibraryRoot root, IReadOnlyList<Track> initialTracks)
     {
-        var current = GetRoot(rootId);
-        if (current is null || !current.IsCloud)
+        lock (_libraryMutationLock)
         {
-            throw new InvalidOperationException("Cloud folder was not found.");
+            SetRootsLocked([.. _roots, root]);
+            var activeRoots = _rootSnapshot.RootsById;
+            var merged = new List<Track>(_tracks.Count + initialTracks.Count);
+            merged.AddRange(_tracks);
+            foreach (var t in initialTracks)
+            {
+                if (activeRoots.TryGetValue(t.RootId, out var r) && !r.IsExcluded(t.RelativePath))
+                {
+                    merged.Add(TrackMetadataEditor.ApplyMetadataOverride(t, _metadataOverrides));
+                }
+            }
+            merged.Sort((a, b) => StringComparer.CurrentCultureIgnoreCase.Compare(a.Title, b.Title));
+            _tracks = merged;
+            RebuildIndexLocked();
         }
 
-        var (provider, match) = await CloudUrlClassifier
-            .ClassifyAsync(newSourceUrl, _providerRegistry, preferredProviderId, ct)
-            .ConfigureAwait(false);
+        OnPropertyChanged(nameof(Roots));
+        OnPropertyChanged(nameof(Albums));
+        OnPropertyChanged(nameof(Artists));
+        OnPropertyChanged(nameof(Tracks));
+        _persistence.ScheduleLibrarySave();
+    }
 
-        string effectiveUrl = !string.IsNullOrWhiteSpace(match.NormalizedUrl)
-            ? match.NormalizedUrl!
-            : CloudUrlClassifier.ExtractCloudUrl(newSourceUrl, _providerRegistry);
-        string? normalizedProxy = provider.SupportsProxy ? CloudProxyUtils.NormalizeProxyUrl(proxyUrl) : null;
-        string? trimmedCookie = provider.SupportsCookies && !string.IsNullOrWhiteSpace(cookie) ? cookie.Trim() : null;
-        string? normalizedStreamQuality = updateQualityPrefs
-            ? NormalizeQualityForProvider(provider, streamQualityId)
-            : NormalizeQualityForProvider(provider, streamQualityId ?? current.StreamQualityId);
-        string? normalizedDownloadQuality = updateQualityPrefs
-            ? NormalizeQualityForProvider(provider, downloadQualityId)
-            : NormalizeQualityForProvider(provider, downloadQualityId ?? current.DownloadQualityId);
-
-        bool providerChanged = !string.Equals(current.ResolvedProviderId, provider.ProviderId, StringComparison.OrdinalIgnoreCase) ||
-                               current.Kind != provider.RootKind;
-        bool urlChanged = !string.Equals(current.SourceUrl, effectiveUrl, StringComparison.Ordinal);
-        bool authOrProxyChanged = !string.Equals(current.Cookie, trimmedCookie, StringComparison.Ordinal) ||
-                                  !string.Equals(current.ProxyUrl, normalizedProxy, StringComparison.Ordinal);
-        bool needsResync = providerChanged || urlChanged || authOrProxyChanged || !IsAvailable(current);
-
-        if (!needsResync)
+    internal LibraryRoot UpdateCloudRootQualityOnly(Guid rootId, string? streamQualityId, string? downloadQualityId)
+    {
+        LibraryRoot updatedNoSync;
+        lock (_libraryMutationLock)
         {
             int idx = _roots.FindIndex(r => r.Id == rootId);
             if (idx < 0) throw new InvalidOperationException("Cloud folder was not found.");
-            var updatedNoSync = _roots[idx] with
+            updatedNoSync = _roots[idx] with
             {
-                StreamQualityId = normalizedStreamQuality,
-                DownloadQualityId = normalizedDownloadQuality
+                StreamQualityId = streamQualityId,
+                DownloadQualityId = downloadQualityId
             };
             var nextRoots = new List<LibraryRoot>(_roots);
             nextRoots[idx] = updatedNoSync;
-            SetRoots(nextRoots);
-            OnPropertyChanged(nameof(Roots));
-            SaveLibrary();
-            return updatedNoSync;
+            SetRootsLocked(nextRoots);
         }
 
-        CancelCloudSync(rootId);
-        var existingTracks = _tracks.Where(t => t.RootId == rootId).ToList();
-
-        static string ResolveRootName(LibraryRoot oldRoot, string nextUrl, string? fetchedTitle)
-        {
-            bool sameUrl = string.Equals(oldRoot.SourceUrl, nextUrl, StringComparison.OrdinalIgnoreCase);
-            if (sameUrl && !string.IsNullOrWhiteSpace(oldRoot.Name))
-            {
-                return oldRoot.Name;
-            }
-            return string.IsNullOrWhiteSpace(fetchedTitle) ? oldRoot.Name : fetchedTitle;
-        }
-
-        if (!provider.UsesFlatCloudListing)
-        {
-            var session = await provider
-                .StartProgressiveFetchAsync(effectiveUrl, trimmedCookie, normalizedProxy, ct)
-                .ConfigureAwait(false);
-
-            if (session is not null)
-            {
-                var rootResult = session.RootResult;
-                string resolvedProviderId = rootResult.ResolvedProviderId ?? provider.ProviderId;
-                if (IsDuplicateCloudRoot(rootResult.Kind, resolvedProviderId, rootResult.RemoteId, excludeRootId: rootId))
-                {
-                    session.Dispose();
-                    throw new InvalidOperationException("That cloud playlist is already in your library.");
-                }
-
-                var updatedRoot = current with
-                {
-                    Name = ResolveRootName(current, rootResult.SourceUrl, rootResult.Title),
-                    Kind = rootResult.Kind,
-                    Path = rootResult.SourceUrl,
-                    SourceUrl = rootResult.SourceUrl,
-                    RemoteId = rootResult.RemoteId,
-                    Cookie = trimmedCookie,
-                    ProxyUrl = normalizedProxy,
-                    LastSyncedUtc = DateTimeOffset.UtcNow,
-                    ProviderId = resolvedProviderId,
-                    StreamQualityId = normalizedStreamQuality,
-                    DownloadQualityId = normalizedDownloadQuality
-                };
-
-                var idMigrations = new Dictionary<string, string>(StringComparer.Ordinal);
-                var initialTracks = await BuildCloudTracksAsync(updatedRoot, rootResult, existingTracks, ct, idMigrations, provider)
-                    .ConfigureAwait(false);
-
-                int rootIdx = _roots.FindIndex(r => r.Id == rootId);
-                if (rootIdx < 0)
-                {
-                    session.Dispose();
-                    throw new InvalidOperationException("Cloud folder was removed.");
-                }
-
-                var nextRoots = new List<LibraryRoot>(_roots);
-                nextRoots[rootIdx] = updatedRoot;
-                SetRoots(nextRoots);
-                OnPropertyChanged(nameof(Roots));
-
-                if (!session.HasMoreSubfolders)
-                {
-                    ApplyReboundCloudTracks(rootId, existingTracks, initialTracks, idMigrations, clearExistingCache: providerChanged || urlChanged);
-                    foreach (var old in existingTracks) MetadataProber.RemoveFromFailedCache(old.Id);
-                    EnqueueCloudMetadataProbing(initialTracks.Take(AutoProbeTrackThreshold));
-                    session.Dispose();
-                    return updatedRoot;
-                }
-
-                lock (_cloudSyncLock)
-                {
-                    if (session.DiscoveredSubfolderPaths.Count > 0)
-                    {
-                        var known = new HashSet<string>(StringComparer.Ordinal);
-                        foreach (string sub in session.DiscoveredSubfolderPaths)
-                        {
-                            string normSub = LibraryRoot.NormalizeFolderPath(sub);
-                            if (normSub.Length > 0) known.Add(normSub);
-                        }
-                        _knownCloudSubfolders[rootId] = known;
-                    }
-
-                    _cloudSyncProgress[rootId] = new CloudSyncProgress(
-                        RootId: rootId,
-                        FoldersDone: 1,
-                        FoldersTotal: 1 + session.DiscoveredSubfolderPaths.Count,
-                        TracksDiscovered: initialTracks.Count,
-                        IsCompleted: false);
-                }
-
-                ApplyReboundCloudTracks(rootId, existingTracks, initialTracks, idMigrations, clearExistingCache: providerChanged || urlChanged);
-                foreach (var old in existingTracks) MetadataProber.RemoveFromFailedCache(old.Id);
-                EnqueueCloudMetadataProbing(initialTracks.Take(AutoProbeTrackThreshold));
-
-                var active = new ActiveCloudSync { Handle = session.TraversalHandle };
-                lock (_cloudSyncLock)
-                {
-                    _activeCloudSyncs[rootId] = active;
-                }
-                active.Task = Task.Run(() => RunTreeBackgroundSyncAsync(updatedRoot, provider, session, active, initialTracks), CancellationToken.None);
-                return updatedRoot;
-            }
-        }
-
-        CloudPlaylistResult result = await provider
-            .FetchPlaylistAsync(effectiveUrl, trimmedCookie, normalizedProxy, ct)
-            .ConfigureAwait(false);
-
-        string flatProviderId = result.ResolvedProviderId ?? provider.ProviderId;
-        if (IsDuplicateCloudRoot(result.Kind, flatProviderId, result.RemoteId, excludeRootId: rootId))
-        {
-            throw new InvalidOperationException("That cloud playlist is already in your library.");
-        }
-
-        var updatedFlatRoot = current with
-        {
-            Name = ResolveRootName(current, result.SourceUrl, result.Title),
-            Kind = result.Kind,
-            Path = result.SourceUrl,
-            SourceUrl = result.SourceUrl,
-            RemoteId = result.RemoteId,
-            Cookie = trimmedCookie,
-            ProxyUrl = normalizedProxy,
-            LastSyncedUtc = DateTimeOffset.UtcNow,
-            ProviderId = flatProviderId,
-            StreamQualityId = normalizedStreamQuality,
-            DownloadQualityId = normalizedDownloadQuality
-        };
-
-        var flatMigrations = new Dictionary<string, string>(StringComparer.Ordinal);
-        var syncedTracks = await BuildCloudTracksAsync(updatedFlatRoot, result, existingTracks, ct, flatMigrations, provider)
-            .ConfigureAwait(false);
-
-        int idx2 = _roots.FindIndex(r => r.Id == rootId);
-        if (idx2 < 0)
-        {
-            throw new InvalidOperationException("Cloud folder was removed.");
-        }
-
-        var updatedList = new List<LibraryRoot>(_roots);
-        updatedList[idx2] = updatedFlatRoot;
-        SetRoots(updatedList);
         OnPropertyChanged(nameof(Roots));
-
-        ApplyReboundCloudTracks(rootId, existingTracks, syncedTracks, flatMigrations, clearExistingCache: providerChanged || urlChanged);
-        foreach (var old in existingTracks) MetadataProber.RemoveFromFailedCache(old.Id);
-        EnqueueCloudMetadataProbing(syncedTracks.Take(AutoProbeTrackThreshold));
-        return updatedFlatRoot;
+        _persistence.ScheduleLibrarySave();
+        return updatedNoSync;
     }
 
-    private void ApplyReboundCloudTracks(
+    internal bool TryReplaceRoot(Guid rootId, LibraryRoot replacement)
+    {
+        lock (_libraryMutationLock)
+        {
+            int idx = _roots.FindIndex(r => r.Id == rootId);
+            if (idx < 0) return false;
+            var nextRoots = new List<LibraryRoot>(_roots);
+            nextRoots[idx] = replacement;
+            SetRootsLocked(nextRoots);
+        }
+
+        OnPropertyChanged(nameof(Roots));
+        return true;
+    }
+
+    internal void ApplyReboundCloudTracks(
         Guid rootId,
         List<Track> existingTracks,
         List<Track> syncedTracks,
         Dictionary<string, string> idMigrations,
         bool clearExistingCache)
     {
-        if (idMigrations.Count > 0)
-        {
-            MigrateTrackReferences(idMigrations);
-        }
-
         var syncedIds = new HashSet<string>(syncedTracks.Select(t => t.Id), StringComparer.Ordinal);
         var removedIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var old in existingTracks)
@@ -1884,8 +1355,39 @@ public sealed class LibraryStore : ObservableStore, IDisposable
             }
         }
 
-        var otherTracks = _tracks.Where(t => t.RootId != rootId).ToList();
-        Publish([.. otherTracks, .. syncedTracks]);
+        bool playlistsChanged = false;
+        bool favsChanged = false;
+
+        lock (_libraryMutationLock)
+        {
+            if (idMigrations.Count > 0)
+            {
+                (playlistsChanged, favsChanged) = MigrateTrackReferencesLocked(idMigrations);
+            }
+
+            var activeRoots = _rootSnapshot.RootsById;
+            var merged = _tracks.Where(t => t.RootId != rootId).ToList();
+            foreach (var t in syncedTracks)
+            {
+                if (activeRoots.TryGetValue(t.RootId, out var r) && !r.IsExcluded(t.RelativePath))
+                {
+                    merged.Add(TrackMetadataEditor.ApplyMetadataOverride(t, _metadataOverrides));
+                }
+            }
+            merged.Sort((a, b) => StringComparer.CurrentCultureIgnoreCase.Compare(a.Title, b.Title));
+            _tracks = merged;
+            RebuildIndexLocked();
+        }
+
+        if (playlistsChanged) OnPropertyChanged(nameof(Playlists));
+        if (favsChanged) OnPropertyChanged(nameof(Favourites));
+        if (playlistsChanged || favsChanged) _persistence.SchedulePlaylistsSave();
+        if (idMigrations.Count > 0) OnTracksMigrated?.Invoke(idMigrations);
+
+        OnPropertyChanged(nameof(Albums));
+        OnPropertyChanged(nameof(Artists));
+        OnPropertyChanged(nameof(Tracks));
+        _persistence.ScheduleLibrarySave();
 
         if (removedIds.Count > 0)
         {
@@ -1902,240 +1404,101 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         }
     }
 
-    private async Task RunTreeBackgroundSyncAsync(
-        LibraryRoot root,
-        ICloudSourceProvider provider,
-        CloudTreeSession session,
-        ActiveCloudSync active,
-        List<Track> initialTracks)
+    internal void MergeCloudTracksAtomic(Guid rootId, IReadOnlyList<Track> batchTracks, bool forceNotify, bool saveNow)
     {
-        var ct = active.Cts.Token;
-        var pendingNewTracks = new List<Track>();
-        var syncTimer = Stopwatch.StartNew();
-        long lastUiNotifyMs = 0;
-        int discoveredCount = initialTracks.Count;
-
-        void FlushTracksBatch(List<Track> batchToFlush, bool forceNotify, bool saveToDisk)
+        bool changed = false;
+        lock (_libraryMutationLock)
         {
-            if (!_roots.Any(r => r.Id == root.Id))
+            if (!_rootSnapshot.RootsById.TryGetValue(rootId, out var root))
             {
                 return;
             }
 
-            if (batchToFlush.Count > 0)
+            if (batchTracks.Count > 0)
             {
-                List<Track>? merged = null;
-                lock (_libraryMutationLock)
+                var existingById = _index.ById;
+                List<Track>? toAdd = null;
+                var seenInBatch = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var track in batchTracks)
                 {
-                    if (!_roots.Any(r => r.Id == root.Id)) return;
-                    var existingById = new HashSet<string>(_tracks.Select(t => t.Id), StringComparer.Ordinal);
-                    var toAdd = new List<Track>(batchToFlush.Count);
-                    foreach (var track in batchToFlush)
+                    if (!existingById.ContainsKey(track.Id) &&
+                        seenInBatch.Add(track.Id) &&
+                        !root.IsExcluded(track.RelativePath))
                     {
-                        if (existingById.Add(track.Id))
-                        {
-                            toAdd.Add(track);
-                        }
-                    }
-                    if (toAdd.Count > 0)
-                    {
-                        merged = new List<Track>(_tracks.Count + toAdd.Count);
-                        merged.AddRange(_tracks);
-                        merged.AddRange(toAdd);
+                        toAdd ??= new List<Track>(batchTracks.Count);
+                        toAdd.Add(TrackMetadataEditor.ApplyMetadataOverride(track, _metadataOverrides));
                     }
                 }
 
-                if (merged is not null)
+                if (toAdd is { Count: > 0 })
                 {
-                    Publish(merged, saveToDisk: saveToDisk);
+                    var merged = new List<Track>(_tracks.Count + toAdd.Count);
+                    merged.AddRange(_tracks);
+                    merged.AddRange(toAdd);
+                    merged.Sort((a, b) => StringComparer.CurrentCultureIgnoreCase.Compare(a.Title, b.Title));
+                    _tracks = merged;
+                    RebuildIndexLocked();
+                    changed = true;
                 }
-                else if (forceNotify)
-                {
-                    OnPropertyChanged(nameof(Tracks));
-                    if (saveToDisk) SaveLibrary();
-                }
-            }
-            else if (forceNotify)
-            {
-                OnPropertyChanged(nameof(Tracks));
-                if (saveToDisk) SaveLibrary();
             }
         }
 
-        try
+        if (changed)
         {
-            var finalResult = await session.ContinueRemainingAsync(batch =>
-            {
-                if (ct.IsCancellationRequested) return;
-                if (!_roots.Any(r => r.Id == root.Id)) return;
-
-                var batchTracks = BuildCloudTracksSync(root, provider, batch.Items, root.Name);
-                List<Track>? toFlush = null;
-                bool shouldNotify = false;
-                lock (_cloudSyncLock)
-                {
-                    if (!_roots.Any(r => r.Id == root.Id)) return;
-
-                    if (batch.DiscoveredSubfolderPaths.Count > 0)
-                    {
-                        if (!_knownCloudSubfolders.TryGetValue(root.Id, out var known))
-                        {
-                            known = new HashSet<string>(StringComparer.Ordinal);
-                            _knownCloudSubfolders[root.Id] = known;
-                        }
-                        foreach (string sub in batch.DiscoveredSubfolderPaths)
-                        {
-                            string normSub = LibraryRoot.NormalizeFolderPath(sub);
-                            if (normSub.Length > 0) known.Add(normSub);
-                        }
-                    }
-
-                    pendingNewTracks.AddRange(batchTracks);
-                    discoveredCount += batchTracks.Count;
-
-                    _cloudSyncProgress[root.Id] = new CloudSyncProgress(
-                        RootId: root.Id,
-                        FoldersDone: batch.FoldersVisited,
-                        FoldersTotal: Math.Max(batch.KnownFoldersTotal, batch.FoldersVisited),
-                        TracksDiscovered: discoveredCount,
-                        IsCompleted: batch.IsComplete,
-                        CurrentFolderPath: batch.FolderRelativePath);
-
-                    long nowMs = syncTimer.ElapsedMilliseconds;
-                    if (batch.IsComplete || pendingNewTracks.Count >= 500 || (nowMs - lastUiNotifyMs) >= 1500)
-                    {
-                        lastUiNotifyMs = nowMs;
-                        shouldNotify = true;
-                        if (pendingNewTracks.Count > 0)
-                        {
-                            toFlush = new List<Track>(pendingNewTracks);
-                            pendingNewTracks.Clear();
-                        }
-                    }
-                }
-
-                if (shouldNotify)
-                {
-                    if (toFlush is not null)
-                    {
-                        FlushTracksBatch(toFlush, forceNotify: batch.IsComplete, saveToDisk: false);
-                    }
-                    else if (batch.IsComplete)
-                    {
-                        OnPropertyChanged(nameof(Tracks));
-                    }
-                    OnPropertyChanged(nameof(CloudSyncProgress));
-                }
-            }, ct).ConfigureAwait(false);
-
-            List<Track> remainingToFlush;
-            bool rootStillPresent;
-            lock (_cloudSyncLock)
-            {
-                rootStillPresent = _roots.Any(r => r.Id == root.Id);
-                remainingToFlush = new List<Track>(pendingNewTracks);
-                pendingNewTracks.Clear();
-            }
-
-            if (rootStillPresent)
-            {
-                FlushTracksBatch(remainingToFlush, forceNotify: true, saveToDisk: false);
-                int finalTrackCount;
-                List<Track> rootTracksSnapshot;
-                lock (_libraryMutationLock)
-                {
-                    rootTracksSnapshot = _tracks.Where(t => t.RootId == root.Id).ToList();
-                    finalTrackCount = rootTracksSnapshot.Count;
-                }
-
-                lock (_cloudSyncLock)
-                {
-                    if (_roots.Any(r => r.Id == root.Id))
-                    {
-                        _cloudSyncProgress[root.Id] = new CloudSyncProgress(
-                            RootId: root.Id,
-                            FoldersDone: finalResult.Items.Count > 0 ? Math.Max(1, _cloudSyncProgress.GetValueOrDefault(root.Id)?.FoldersDone ?? 1) : 1,
-                            FoldersTotal: Math.Max(1, _cloudSyncProgress.GetValueOrDefault(root.Id)?.FoldersTotal ?? 1),
-                            TracksDiscovered: finalTrackCount,
-                            IsCompleted: true);
-                    }
-                }
-
-                UpdateCloudRootSynced(root.Id, finalResult.Title);
-                SaveLibrary();
-                OnPropertyChanged(nameof(CloudSyncProgress));
-                EnqueueCloudMetadataProbingForRoots(rootTracksSnapshot);
-            }
-            else
-            {
-                OnPropertyChanged(nameof(CloudSyncProgress));
-            }
+            OnPropertyChanged(nameof(Albums));
+            OnPropertyChanged(nameof(Artists));
+            OnPropertyChanged(nameof(Tracks));
+            _persistence.ScheduleLibrarySave();
         }
-        catch (OperationCanceledException)
+        else if (forceNotify)
         {
-            // Cancelled via RemoveRoot or shutdown.
+            OnPropertyChanged(nameof(Tracks));
+            if (saveNow) _persistence.ScheduleLibrarySave();
         }
-        catch
+
+        if (saveNow)
         {
-            List<Track> remainingToFlush;
-            lock (_cloudSyncLock)
-            {
-                remainingToFlush = new List<Track>(pendingNewTracks);
-                pendingNewTracks.Clear();
-                if (_cloudSyncProgress.TryGetValue(root.Id, out var prev))
-                {
-                    _cloudSyncProgress[root.Id] = prev with { IsCompleted = true };
-                }
-            }
-            FlushTracksBatch(remainingToFlush, forceNotify: true, saveToDisk: true);
-            OnPropertyChanged(nameof(CloudSyncProgress));
-        }
-        finally
-        {
-            lock (_cloudSyncLock)
-            {
-                if (_activeCloudSyncs.TryGetValue(root.Id, out var current) && ReferenceEquals(current, active))
-                {
-                    _activeCloudSyncs.Remove(root.Id);
-                }
-            }
-            active.Cts.Dispose();
-            session.Dispose();
+            _persistence.FlushLibrary();
         }
     }
 
-    private List<Track> BuildCloudTracksSync(
-        LibraryRoot root,
-        ICloudSourceProvider provider,
-        IReadOnlyList<CloudPlaylistItem> items,
-        string fallbackAlbum)
+    internal void UpdateCloudRootSynced(Guid rootId, string title, bool scheduleSave = false)
     {
-        var now = DateTimeOffset.UtcNow;
-        var list = new List<Track>(items.Count);
-        foreach (var item in items)
+        bool changed = false;
+        lock (_libraryMutationLock)
         {
-            string relPath = MakeCloudRelativePath(item);
-            if (root.IsExcluded(relPath)) continue;
-            string trackId = Track.MakeId(root.Id, relPath);
-            list.Add(MakeCloudTrack(
-                root: root,
-                trackId: trackId,
-                relPath: relPath,
-                item: item,
-                fallbackAlbum: fallbackAlbum,
-                albumArtist: provider.DisplayName,
-                cloudSource: provider.CloudSourceKey,
-                artworkKey: null,
-                dateAddedUtc: now,
-                now: now));
+            int idx = _roots.FindIndex(r => r.Id == rootId);
+            if (idx >= 0)
+            {
+                var updated = new List<LibraryRoot>(_roots);
+                var current = updated[idx];
+                updated[idx] = current with
+                {
+                    Name = string.IsNullOrWhiteSpace(title) ? current.Name : title,
+                    LastSyncedUtc = DateTimeOffset.UtcNow
+                };
+                SetRootsLocked(updated);
+                changed = true;
+            }
         }
-        return list;
+
+        if (!changed) return;
+        OnPropertyChanged(nameof(Roots));
+        if (scheduleSave) _persistence.ScheduleLibrarySave();
     }
+
+    internal void NotifyFolderAdded(string folderName, IReadOnlyList<string> trackIds) =>
+        OnFolderAdded?.Invoke(folderName, trackIds);
+
+    internal void NotifyTracksChanged() => OnPropertyChanged(nameof(Tracks));
+
+    internal void NotifyCloudSyncProgressChanged() => OnPropertyChanged(nameof(CloudSyncProgress));
 
     public async Task<string> CreateSubfolderAsync(Guid rootId, string parentPath, string folderName)
     {
-        var root = GetRoot(rootId);
-        if (root is null || !root.IsLocal || !_rootPaths.TryGetValue(rootId, out string? rootPath))
+        var snapshot = _rootSnapshot;
+        var root = snapshot.GetRoot(rootId);
+        if (root is null || !root.IsLocal || !snapshot.RootPaths.TryGetValue(rootId, out string? rootPath))
         {
             throw new InvalidOperationException("Cannot create a subfolder here.");
         }
@@ -2163,10 +1526,11 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         if (string.IsNullOrWhiteSpace(folderPath)) return;
         string target = NormalizeDirPath(folderPath);
         string exactName = new DirectoryInfo(target).Name;
+        var snapshot = _rootSnapshot;
 
-        foreach (var root in _roots)
+        foreach (var root in snapshot.Roots)
         {
-            if (!root.IsLocal || !_rootPaths.TryGetValue(root.Id, out string? rootPath)) continue;
+            if (!root.IsLocal || !snapshot.RootPaths.TryGetValue(root.Id, out string? rootPath)) continue;
             string normRoot = NormalizeDirPath(rootPath);
             if (string.Equals(target, normRoot, StringComparison.OrdinalIgnoreCase))
             {
@@ -2190,9 +1554,6 @@ public sealed class LibraryStore : ObservableStore, IDisposable
 
     public async Task RelocateRootAsync(Guid id, string path)
     {
-        int index = _roots.FindIndex(r => r.Id == id && r.Kind == RootKind.Picked);
-        if (index < 0) return;
-
         if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
         {
             throw new DirectoryNotFoundException("That location could not be opened as a folder.");
@@ -2200,46 +1561,76 @@ public sealed class LibraryStore : ObservableStore, IDisposable
 
         string normalized = NormalizeDirPath(path);
         string name = new DirectoryInfo(normalized).Name;
-        var updated = new List<LibraryRoot>(_roots);
-        updated[index] = updated[index] with { Name = name, Path = normalized };
-        SetRoots(updated);
-        _rootPaths[id] = normalized;
+        bool updatedAny = false;
+
+        lock (_libraryMutationLock)
+        {
+            int index = _roots.FindIndex(r => r.Id == id && r.Kind == RootKind.Picked);
+            if (index >= 0)
+            {
+                var updated = new List<LibraryRoot>(_roots);
+                updated[index] = updated[index] with { Name = name, Path = normalized };
+                _rootPaths[id] = normalized;
+                SetRootsLocked(updated);
+                updatedAny = true;
+            }
+        }
+
+        if (!updatedAny) return;
         OnPropertyChanged(nameof(Roots));
-        SaveLibrary();
+        _persistence.ScheduleLibrarySave();
         await RescanAsync();
     }
 
     public void RemoveRoot(Guid id)
     {
-        int index = _roots.FindIndex(r => r.Id == id);
-        if (index < 0) return;
+        bool appFolderRemovedChanged = false;
+        HashSet<string> removedIds;
 
-        if (_roots[index].Kind == RootKind.AppFolder)
+        lock (_libraryMutationLock)
         {
-            if (!_appFolderRemovable) return;
-            AppFolderRemoved = true;
+            int index = _roots.FindIndex(r => r.Id == id);
+            if (index < 0) return;
+
+            if (_roots[index].Kind == RootKind.AppFolder)
+            {
+                if (!_appFolderRemovable) return;
+                if (!_appFolderRemoved)
+                {
+                    _appFolderRemoved = true;
+                    appFolderRemovedChanged = true;
+                }
+            }
+
+            _rootPaths.Remove(id);
+            var updatedRoots = new List<LibraryRoot>(_roots);
+            updatedRoots.RemoveAt(index);
+            SetRootsLocked(updatedRoots);
+
+            removedIds = new HashSet<string>(_tracks.Where(t => t.RootId == id).Select(t => t.Id), StringComparer.Ordinal);
+            RemoveFolderPrefsForRootLocked(id);
+            if (removedIds.Count > 0)
+            {
+                _tracks = _tracks.Where(t => t.RootId != id).ToList();
+                RebuildIndexLocked();
+            }
         }
 
-        CancelCloudSync(id);
+        _cloudSync.CancelCloudSync(id);
 
-        _rootPaths.Remove(id);
-        var updatedRoots = new List<LibraryRoot>(_roots);
-        updatedRoots.RemoveAt(index);
-        SetRoots(updatedRoots);
+        if (appFolderRemovedChanged) OnPropertyChanged(nameof(AppFolderRemoved));
         OnPropertyChanged(nameof(Roots));
 
-        var removedIds = new HashSet<string>(_tracks.Where(t => t.RootId == id).Select(t => t.Id));
-        RemoveFolderPrefsForRoot(id);
         if (removedIds.Count > 0)
         {
-            _tracks = _tracks.Where(t => t.RootId != id).ToList();
-            RebuildIndex();
+            OnPropertyChanged(nameof(Albums));
+            OnPropertyChanged(nameof(Artists));
             OnPropertyChanged(nameof(Tracks));
             Forget(removedIds);
             _cloudCache?.RemoveForTracks(removedIds);
         }
 
-        SaveLibrary();
+        _persistence.ScheduleLibrarySave();
     }
 
     public void RemoveSubfolder(Guid rootId, string path)
@@ -2247,49 +1638,63 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         string norm = LibraryRoot.NormalizeFolderPath(path);
         if (norm.Length == 0) return;
 
-        int index = _roots.FindIndex(r => r.Id == rootId);
-        if (index < 0) return;
+        HashSet<string> removedIds;
+        HashSet<string>? keepKeys = null;
 
-        var currentExcluded = (_roots[index].ExcludedPaths ?? Array.Empty<string>())
-            .Select(LibraryRoot.NormalizeFolderPath)
-            .Where(p => p.Length > 0)
-            .ToList();
-
-        bool alreadyCovered = currentExcluded.Any(ex =>
-            string.Equals(norm, ex, StringComparison.Ordinal) ||
-            norm.StartsWith(ex + "/", StringComparison.Ordinal));
-
-        var nextExcluded = currentExcluded;
-        if (!alreadyCovered)
+        lock (_libraryMutationLock)
         {
-            nextExcluded = currentExcluded
-                .Where(ex => !ex.StartsWith(norm + "/", StringComparison.Ordinal))
-                .Append(norm)
-                .OrderBy(p => p, StringComparer.Ordinal)
+            int index = _roots.FindIndex(r => r.Id == rootId);
+            if (index < 0) return;
+
+            var currentExcluded = (_roots[index].ExcludedPaths ?? Array.Empty<string>())
+                .Select(LibraryRoot.NormalizeFolderPath)
+                .Where(p => p.Length > 0)
                 .ToList();
+
+            bool alreadyCovered = currentExcluded.Any(ex =>
+                string.Equals(norm, ex, StringComparison.Ordinal) ||
+                norm.StartsWith(ex + "/", StringComparison.Ordinal));
+
+            var nextExcluded = currentExcluded;
+            if (!alreadyCovered)
+            {
+                nextExcluded = currentExcluded
+                    .Where(ex => !ex.StartsWith(norm + "/", StringComparison.Ordinal))
+                    .Append(norm)
+                    .OrderBy(p => p, StringComparer.Ordinal)
+                    .ToList();
+            }
+
+            var updatedRoots = new List<LibraryRoot>(_roots);
+            updatedRoots[index] = updatedRoots[index] with { ExcludedPaths = nextExcluded };
+            SetRootsLocked(updatedRoots);
+
+            removedIds = new HashSet<string>(_tracks
+                .Where(t => t.RootId == rootId && LibraryRoot.FolderContains(norm, t.RelativePath))
+                .Select(t => t.Id), StringComparer.Ordinal);
+
+            if (removedIds.Count > 0)
+            {
+                _tracks = _tracks.Where(t => !removedIds.Contains(t.Id)).ToList();
+                RebuildIndexLocked();
+                keepKeys = new HashSet<string>(_tracks.Select(t => t.ArtworkKey).Where(k => k is not null)!);
+            }
         }
 
-        var updatedRoots = new List<LibraryRoot>(_roots);
-        updatedRoots[index] = updatedRoots[index] with { ExcludedPaths = nextExcluded };
-        SetRoots(updatedRoots);
         OnPropertyChanged(nameof(Roots));
-
-        var removedIds = new HashSet<string>(_tracks
-            .Where(t => t.RootId == rootId && LibraryRoot.FolderContains(norm, t.RelativePath))
-            .Select(t => t.Id));
 
         if (removedIds.Count > 0)
         {
-            _tracks = _tracks.Where(t => !removedIds.Contains(t.Id)).ToList();
-            RebuildIndex();
+            OnPropertyChanged(nameof(Albums));
+            OnPropertyChanged(nameof(Artists));
             OnPropertyChanged(nameof(Tracks));
             Forget(removedIds);
             _cloudCache?.RemoveForTracks(removedIds);
-            var keepKeys = new HashSet<string>(_tracks.Select(t => t.ArtworkKey).Where(k => k is not null)!);
-            _ = Task.Run(() => Artwork.Prune(keepKeys));
+            var keysToKeep = keepKeys!;
+            _ = Task.Run(() => Artwork.Prune(keysToKeep));
         }
 
-        SaveLibrary();
+        _persistence.ScheduleLibrarySave();
     }
 
     public void RemoveTrackFromLibrary(string trackId)
@@ -2299,40 +1704,51 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         if (track is null || track.IsEphemeral || Track.HasEphemeralIdPrefix(track.Id)) return;
 
         string normRel = LibraryRoot.NormalizeFolderPath(track.RelativePath);
-        int rootIndex = _roots.FindIndex(r => r.Id == track.RootId);
-        if (rootIndex >= 0 && normRel.Length > 0)
+        bool rootsChanged = false;
+        HashSet<string> keepKeys;
+
+        lock (_libraryMutationLock)
         {
-            var currentExcluded = (_roots[rootIndex].ExcludedPaths ?? Array.Empty<string>())
-                .Select(LibraryRoot.NormalizeFolderPath)
-                .Where(p => p.Length > 0)
-                .ToList();
-
-            bool alreadyCovered = currentExcluded.Any(ex =>
-                string.Equals(normRel, ex, StringComparison.Ordinal) ||
-                normRel.StartsWith(ex + "/", StringComparison.Ordinal));
-
-            if (!alreadyCovered)
+            int rootIndex = _roots.FindIndex(r => r.Id == track.RootId);
+            if (rootIndex >= 0 && normRel.Length > 0)
             {
-                var nextExcluded = currentExcluded
-                    .Append(normRel)
-                    .OrderBy(p => p, StringComparer.Ordinal)
+                var currentExcluded = (_roots[rootIndex].ExcludedPaths ?? Array.Empty<string>())
+                    .Select(LibraryRoot.NormalizeFolderPath)
+                    .Where(p => p.Length > 0)
                     .ToList();
-                var updatedRoots = new List<LibraryRoot>(_roots);
-                updatedRoots[rootIndex] = updatedRoots[rootIndex] with { ExcludedPaths = nextExcluded };
-                SetRoots(updatedRoots);
-                OnPropertyChanged(nameof(Roots));
+
+                bool alreadyCovered = currentExcluded.Any(ex =>
+                    string.Equals(normRel, ex, StringComparison.Ordinal) ||
+                    normRel.StartsWith(ex + "/", StringComparison.Ordinal));
+
+                if (!alreadyCovered)
+                {
+                    var nextExcluded = currentExcluded
+                        .Append(normRel)
+                        .OrderBy(p => p, StringComparer.Ordinal)
+                        .ToList();
+                    var updatedRoots = new List<LibraryRoot>(_roots);
+                    updatedRoots[rootIndex] = updatedRoots[rootIndex] with { ExcludedPaths = nextExcluded };
+                    SetRootsLocked(updatedRoots);
+                    rootsChanged = true;
+                }
             }
+
+            _tracks = _tracks.Where(t => !string.Equals(t.Id, track.Id, StringComparison.Ordinal)).ToList();
+            RebuildIndexLocked();
+            keepKeys = new HashSet<string>(_tracks.Select(t => t.ArtworkKey).Where(k => k is not null)!);
         }
 
-        var removedIds = new HashSet<string>(StringComparer.Ordinal) { track.Id };
-        _tracks = _tracks.Where(t => !string.Equals(t.Id, track.Id, StringComparison.Ordinal)).ToList();
-        RebuildIndex();
+        if (rootsChanged) OnPropertyChanged(nameof(Roots));
+        OnPropertyChanged(nameof(Albums));
+        OnPropertyChanged(nameof(Artists));
         OnPropertyChanged(nameof(Tracks));
+
+        var removedIds = new HashSet<string>(StringComparer.Ordinal) { track.Id };
         Forget(removedIds);
         _cloudCache?.RemoveForTracks(removedIds);
-        var keepKeys = new HashSet<string>(_tracks.Select(t => t.ArtworkKey).Where(k => k is not null)!);
         _ = Task.Run(() => Artwork.Prune(keepKeys));
-        SaveLibrary();
+        _persistence.ScheduleLibrarySave();
     }
 
     public void DeleteTrackFile(string trackId)
@@ -2355,19 +1771,27 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         // Move to Recycle Bin first; if it fails, throw and leave library state intact.
         FileDeletionHelper.MoveToRecycleBin(filePath);
 
-        _tracks = _tracks.Where(t => !string.Equals(t.Id, track.Id, StringComparison.Ordinal)).ToList();
-        RebuildIndex();
+        HashSet<string> keepKeys;
+        lock (_libraryMutationLock)
+        {
+            _tracks = _tracks.Where(t => !string.Equals(t.Id, track.Id, StringComparison.Ordinal)).ToList();
+            RebuildIndexLocked();
+            keepKeys = new HashSet<string>(_tracks.Select(t => t.ArtworkKey).Where(k => k is not null)!);
+        }
+
+        OnPropertyChanged(nameof(Albums));
+        OnPropertyChanged(nameof(Artists));
         OnPropertyChanged(nameof(Tracks));
         Forget(ids);
-        var keepKeys = new HashSet<string>(_tracks.Select(t => t.ArtworkKey).Where(k => k is not null)!);
         _ = Task.Run(() => Artwork.Prune(keepKeys));
-        SaveLibrary();
+        _persistence.ScheduleLibrarySave();
     }
 
     public void DeleteFolderFiles(Guid rootId, string relativePath)
     {
-        var root = GetRoot(rootId);
-        if (root is null || !root.IsLocal || !_rootPaths.TryGetValue(rootId, out string? rootPath))
+        var snapshot = _rootSnapshot;
+        var root = snapshot.GetRoot(rootId);
+        if (root is null || !root.IsLocal || !snapshot.RootPaths.TryGetValue(rootId, out string? rootPath))
         {
             throw new InvalidOperationException("Only available local folders can be deleted from disk.");
         }
@@ -2382,9 +1806,10 @@ public sealed class LibraryStore : ObservableStore, IDisposable
             ? rootPath
             : FolderScanner.CombinePath(rootPath, norm);
 
+        var currentTracks = _index.Tracks;
         var affectedIds = string.IsNullOrEmpty(norm)
-            ? new HashSet<string>(_tracks.Where(t => t.RootId == rootId).Select(t => t.Id), StringComparer.Ordinal)
-            : new HashSet<string>(_tracks
+            ? new HashSet<string>(currentTracks.Where(t => t.RootId == rootId).Select(t => t.Id), StringComparer.Ordinal)
+            : new HashSet<string>(currentTracks
                 .Where(t => t.RootId == rootId && LibraryRoot.FolderContains(norm, t.RelativePath))
                 .Select(t => t.Id), StringComparer.Ordinal);
 
@@ -2399,89 +1824,123 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         if (string.IsNullOrEmpty(norm))
         {
             RemoveRoot(rootId);
-            var keepAll = new HashSet<string>(_tracks.Select(t => t.ArtworkKey).Where(k => k is not null)!);
+            var keepAll = new HashSet<string>(_index.Tracks.Select(t => t.ArtworkKey).Where(k => k is not null)!);
             _ = Task.Run(() => Artwork.Prune(keepAll));
             return;
         }
 
-        int index = _roots.FindIndex(r => r.Id == rootId);
-        if (index >= 0)
-        {
-            var currentRoot = _roots[index];
-            var nextExcluded = currentRoot.ExcludedPaths?
-                .Select(LibraryRoot.NormalizeFolderPath)
-                .Where(ex => ex.Length > 0 && !string.Equals(ex, norm, StringComparison.Ordinal) && !ex.StartsWith(norm + "/", StringComparison.Ordinal))
-                .ToList();
+        bool rootsChanged = false;
+        HashSet<string>? keepKeys = null;
 
-            Dictionary<string, CloudTrackingInfo>? nextTracked = null;
-            if (currentRoot.TrackedSubfolders is { Count: > 0 })
+        lock (_libraryMutationLock)
+        {
+            int index = _roots.FindIndex(r => r.Id == rootId);
+            if (index >= 0)
             {
-                nextTracked = new Dictionary<string, CloudTrackingInfo>(StringComparer.Ordinal);
-                foreach (var kvp in currentRoot.TrackedSubfolders)
+                var currentRoot = _roots[index];
+                var nextExcluded = currentRoot.ExcludedPaths?
+                    .Select(LibraryRoot.NormalizeFolderPath)
+                    .Where(ex => ex.Length > 0 && !string.Equals(ex, norm, StringComparison.Ordinal) && !ex.StartsWith(norm + "/", StringComparison.Ordinal))
+                    .ToList();
+
+                Dictionary<string, CloudTrackingInfo>? nextTracked = null;
+                if (currentRoot.TrackedSubfolders is { Count: > 0 })
                 {
-                    string keyNorm = LibraryRoot.NormalizeFolderPath(kvp.Key);
-                    if (!string.Equals(keyNorm, norm, StringComparison.Ordinal) &&
-                        !keyNorm.StartsWith(norm + "/", StringComparison.Ordinal))
+                    nextTracked = new Dictionary<string, CloudTrackingInfo>(StringComparer.Ordinal);
+                    foreach (var kvp in currentRoot.TrackedSubfolders)
                     {
-                        nextTracked[kvp.Key] = kvp.Value;
+                        string keyNorm = LibraryRoot.NormalizeFolderPath(kvp.Key);
+                        if (!string.Equals(keyNorm, norm, StringComparison.Ordinal) &&
+                            !keyNorm.StartsWith(norm + "/", StringComparison.Ordinal))
+                        {
+                            nextTracked[kvp.Key] = kvp.Value;
+                        }
                     }
+                    if (nextTracked.Count == 0) nextTracked = null;
                 }
-                if (nextTracked.Count == 0) nextTracked = null;
+
+                var updatedRoots = new List<LibraryRoot>(_roots);
+                updatedRoots[index] = currentRoot with
+                {
+                    ExcludedPaths = nextExcluded is { Count: > 0 } ? nextExcluded : null,
+                    TrackedSubfolders = nextTracked
+                };
+                SetRootsLocked(updatedRoots);
+                rootsChanged = true;
             }
 
-            var updatedRoots = new List<LibraryRoot>(_roots);
-            updatedRoots[index] = currentRoot with
+            string prefPrefix = $"{rootId:D}:{norm}";
+            bool prefsRemoved = false;
+            foreach (string key in _folderPrefs.Keys
+                .Where(k => string.Equals(k, prefPrefix, StringComparison.OrdinalIgnoreCase) ||
+                            k.StartsWith(prefPrefix + "/", StringComparison.OrdinalIgnoreCase))
+                .ToList())
             {
-                ExcludedPaths = nextExcluded is { Count: > 0 } ? nextExcluded : null,
-                TrackedSubfolders = nextTracked
-            };
-            SetRoots(updatedRoots);
-            OnPropertyChanged(nameof(Roots));
+                _folderPrefs.Remove(key);
+                prefsRemoved = true;
+            }
+            if (prefsRemoved) RefreshFolderPrefsSnapshotLocked();
+
+            if (affectedIds.Count > 0)
+            {
+                _tracks = _tracks.Where(t => !affectedIds.Contains(t.Id)).ToList();
+                RebuildIndexLocked();
+                keepKeys = new HashSet<string>(_tracks.Select(t => t.ArtworkKey).Where(k => k is not null)!);
+            }
         }
 
-        string prefPrefix = $"{rootId:D}:{norm}";
-        foreach (string key in _folderPrefs.Keys
-            .Where(k => string.Equals(k, prefPrefix, StringComparison.OrdinalIgnoreCase) ||
-                        k.StartsWith(prefPrefix + "/", StringComparison.OrdinalIgnoreCase))
-            .ToList())
-        {
-            _folderPrefs.Remove(key);
-        }
+        if (rootsChanged) OnPropertyChanged(nameof(Roots));
 
         if (affectedIds.Count > 0)
         {
-            _tracks = _tracks.Where(t => !affectedIds.Contains(t.Id)).ToList();
-            RebuildIndex();
+            OnPropertyChanged(nameof(Albums));
+            OnPropertyChanged(nameof(Artists));
             OnPropertyChanged(nameof(Tracks));
             Forget(affectedIds);
-            var keepKeys = new HashSet<string>(_tracks.Select(t => t.ArtworkKey).Where(k => k is not null)!);
-            _ = Task.Run(() => Artwork.Prune(keepKeys));
+            var keysToKeep = keepKeys!;
+            _ = Task.Run(() => Artwork.Prune(keysToKeep));
         }
 
-        SaveLibrary();
+        _persistence.ScheduleLibrarySave();
     }
 
     public async Task RestoreExcludedFoldersAsync(Guid rootId)
     {
-        int index = _roots.FindIndex(r => r.Id == rootId);
-        if (index < 0 || (_roots[index].ExcludedPaths?.Count ?? 0) == 0) return;
+        bool changed = false;
+        lock (_libraryMutationLock)
+        {
+            int index = _roots.FindIndex(r => r.Id == rootId);
+            if (index >= 0 && (_roots[index].ExcludedPaths?.Count ?? 0) > 0)
+            {
+                var updatedRoots = new List<LibraryRoot>(_roots);
+                updatedRoots[index] = updatedRoots[index] with { ExcludedPaths = null };
+                SetRootsLocked(updatedRoots);
+                changed = true;
+            }
+        }
 
-        var updatedRoots = new List<LibraryRoot>(_roots);
-        updatedRoots[index] = updatedRoots[index] with { ExcludedPaths = null };
-        SetRoots(updatedRoots);
+        if (!changed) return;
         OnPropertyChanged(nameof(Roots));
-        SaveLibrary();
+        _persistence.ScheduleLibrarySave();
         await RescanAsync();
     }
 
     public async Task RestoreAppFolderAsync()
     {
-        if (!AppFolderRemoved) return;
-        AppFolderRemoved = false;
-        SetRoots([CreateAppFolderRoot(), .. _roots]);
-        _rootPaths[LibraryRoot.AppFolderId] = _musicDirectory;
+        bool changed = false;
+        lock (_libraryMutationLock)
+        {
+            if (!_appFolderRemoved) return;
+            _appFolderRemoved = false;
+            _rootPaths[LibraryRoot.AppFolderId] = _musicDirectory;
+            SetRootsLocked([CreateAppFolderRoot(), .. _roots]);
+            changed = true;
+        }
+
+        if (!changed) return;
+        OnPropertyChanged(nameof(AppFolderRemoved));
         OnPropertyChanged(nameof(Roots));
-        SaveLibrary();
+        _persistence.ScheduleLibrarySave();
         await RescanAsync();
     }
 
@@ -2489,35 +1948,74 @@ public sealed class LibraryStore : ObservableStore, IDisposable
 
     public async Task RescanAsync()
     {
-        if (IsScanning && _activeScanTask is not null)
+        Task scanTask;
+        bool started = false;
+        TaskCompletionSource? startGate = null;
+
+        lock (_scanControlLock)
         {
-            _rescanRequested = true;
-            await _activeScanTask;
-            return;
+            if (_isScanning && _activeScanTask is not null)
+            {
+                _rescanRequested = true;
+                scanTask = _activeScanTask;
+            }
+            else
+            {
+                _isScanning = true;
+                _rescanRequested = false;
+                started = true;
+                startGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var gate = startGate;
+                _activeScanTask = Task.Run(async () =>
+                {
+                    await gate.Task.ConfigureAwait(false);
+                    await RunScanLoopAsync().ConfigureAwait(false);
+                });
+                scanTask = _activeScanTask;
+            }
         }
 
-        IsScanning = true;
-        MetadataProber.ClearFailedCache();
-        _activeScanTask = RunScanLoopAsync();
-        try
+        if (started)
         {
-            await _activeScanTask;
+            MetadataProber.ClearFailedCache();
+            OnPropertyChanged(nameof(IsScanning));
+            startGate!.TrySetResult();
         }
-        finally
-        {
-            _activeScanTask = null;
-            IsScanning = false;
-        }
+
+        await scanTask;
     }
 
     private async Task RunScanLoopAsync()
     {
-        do
+        try
         {
-            _rescanRequested = false;
-            await ScanOnceAsync();
+            while (true)
+            {
+                lock (_scanControlLock)
+                {
+                    _rescanRequested = false;
+                }
+
+                await ScanOnceAsync();
+
+                lock (_scanControlLock)
+                {
+                    if (!_rescanRequested)
+                    {
+                        break;
+                    }
+                }
+            }
         }
-        while (_rescanRequested);
+        finally
+        {
+            lock (_scanControlLock)
+            {
+                _activeScanTask = null;
+                _isScanning = false;
+            }
+            OnPropertyChanged(nameof(IsScanning));
+        }
     }
 
     private async Task ScanOnceAsync()
@@ -2525,267 +2023,328 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         ScanDone = 0;
         ScanTotal = 0;
 
-        // Refresh availability of picked roots (reconnected drives / unavailable folders).
-        bool rootsAvailabilityChanged = false;
-        foreach (var root in _roots.Where(r => r.Kind == RootKind.Picked))
+        // Refresh availability of picked roots (off-lock Directory.Exists, then commit under lock).
+        var pickedRoots = _rootSnapshot.Roots.Where(r => r.Kind == RootKind.Picked).ToList();
+        var existingRootPaths = _rootSnapshot.RootPaths;
+        var availabilityUpdates = await Task.Run(() =>
         {
-            if (_rootPaths.TryGetValue(root.Id, out string? existingPath))
+            var updates = new List<(Guid RootId, string? NewPath)>();
+            foreach (var root in pickedRoots)
             {
-                if (!Directory.Exists(existingPath))
+                if (existingRootPaths.TryGetValue(root.Id, out string? existingPath))
                 {
-                    _rootPaths.Remove(root.Id);
-                    rootsAvailabilityChanged = true;
-                }
-            }
-            else if (!string.IsNullOrWhiteSpace(root.Path) && Directory.Exists(root.Path))
-            {
-                _rootPaths[root.Id] = root.Path;
-                rootsAvailabilityChanged = true;
-            }
-        }
-        if (rootsAvailabilityChanged)
-        {
-            OnPropertyChanged(nameof(Roots));
-        }
-
-        var snapshotRoots = _roots.ToList();
-        var snapshotTracks = _tracks.ToList();
-        var kept = snapshotTracks.Where(t => !_rootPaths.ContainsKey(t.RootId) && !t.IsCloud).ToList();
-        var pending = new List<(LibraryRoot Root, string RootPath, ScannedFile File, Track? Old)>();
-        var removed = new HashSet<string>();
-        var allIdMigrations = new Dictionary<string, string>(StringComparer.Ordinal);
-        bool reread = _rereadAll;
-        bool cloudSynced = false;
-        bool trackedSubfoldersChanged = false;
-
-        foreach (var root in snapshotRoots)
-        {
-            if (!_rootPaths.TryGetValue(root.Id, out string? rootPath)) continue;
-
-            var existingTracks = snapshotTracks.Where(t => t.RootId == root.Id).ToList();
-            var (scanned, manifestFolders) = await Task.Run(() => FolderScanner.ScanWithManifests(rootPath));
-
-            // Treat unreadable folders or picked folders that suddenly list zero files (when they had tracks)
-            // as temporarily unreachable so we do not purge playlists.
-            if (scanned is null || (scanned.Count == 0 && existingTracks.Count > 0 && root.Kind == RootKind.Picked))
-            {
-                kept.AddRange(existingTracks);
-                continue;
-            }
-
-            if (SyncTrackedSubfoldersFromManifests(root.Id, rootPath, manifestFolders))
-            {
-                trackedSubfoldersChanged = true;
-            }
-
-            var existingByRel = new Dictionary<string, Track>(StringComparer.Ordinal);
-            foreach (var t in existingTracks)
-            {
-                existingByRel.TryAdd(t.RelativePath, t);
-            }
-
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var file in scanned)
-            {
-                if (root.IsExcluded(file.RelativePath)) continue;
-                if (!seen.Add(file.RelativePath)) continue;
-
-                if (!reread
-                    && existingByRel.TryGetValue(file.RelativePath, out var old)
-                    && old.FileSize == file.FileSize
-                    && (Math.Abs((old.ModifiedUtc - file.ModifiedUtc).TotalSeconds) < 0.001 ||
-                        (_metadataOverrides.TryGetValue(old.Id, out var ov) &&
-                         ov.EditedUtc is DateTimeOffset edited &&
-                         file.ModifiedUtc <= edited))
-                    && !(old.ArtworkKey is null &&
-                         ImageFormatHelper.FindSiblingCoverPath(FolderScanner.CombinePath(rootPath, file.RelativePath)) is not null))
-                {
-                    kept.Add(ApplyMetadataOverride(old));
-                }
-                else
-                {
-                    existingByRel.TryGetValue(file.RelativePath, out var oldTrack);
-                    pending.Add((root, rootPath, file, oldTrack));
-                }
-            }
-
-            foreach (var kvp in existingByRel)
-            {
-                if (!seen.Contains(kvp.Key))
-                {
-                    removed.Add(kvp.Value.Id);
-                }
-            }
-        }
-
-        if (trackedSubfoldersChanged)
-        {
-            OnPropertyChanged(nameof(Roots));
-        }
-
-        ScanTotal = pending.Count;
-        var now = DateTimeOffset.UtcNow;
-
-        for (int i = 0; i < pending.Count; i++)
-        {
-            var item = pending[i];
-            string fullPath = FolderScanner.CombinePath(item.RootPath, item.File.RelativePath);
-
-            var (metadata, artworkKey) = await Task.Run(async () =>
-            {
-                var meta = await _reader.ReadAsync(fullPath);
-                string? artKey = meta.ArtworkBytes is { Length: > 0 } ? Artwork.Store(meta.ArtworkBytes) : null;
-                return (meta, artKey);
-            });
-
-            kept.Add(MakeTrack(item.Root, item.File, metadata, artworkKey, item.Old?.DateAddedUtc ?? now));
-            ScanDone = i + 1;
-
-            if ((i + 1) % _scanBatchSize == 0 && (i + 1) < pending.Count)
-            {
-                var notReached = pending.Skip(i + 1).Select(p => p.Old).Where(o => o is not null).Cast<Track>();
-                Publish(kept.Concat(notReached));
-            }
-        }
-
-        // Sync cloud roots; preserve existing cloud tracks on transient network failure or disabled extensions.
-        foreach (var root in snapshotRoots.Where(r => r.IsCloud))
-        {
-            bool activeSyncRunning;
-            lock (_cloudSyncLock)
-            {
-                activeSyncRunning = _activeCloudSyncs.ContainsKey(root.Id);
-            }
-            if (activeSyncRunning)
-            {
-                kept.AddRange(_tracks.Where(t => t.RootId == root.Id));
-                continue;
-            }
-
-            var existingTracks = snapshotTracks.Where(t => t.RootId == root.Id).ToList();
-            var provider = _providerRegistry.GetProvider(root);
-            if (provider is null || !provider.IsAvailable)
-            {
-                var (enrichedList, anyChanged) = await EnrichCachedCloudTracksAsync(root, existingTracks, CancellationToken.None);
-                kept.AddRange(enrichedList);
-                if (anyChanged) cloudSynced = true;
-                continue;
-            }
-
-            try
-            {
-                string source = root.SourceUrl ?? root.Path ?? string.Empty;
-                CloudPlaylistResult result = await provider
-                    .FetchPlaylistAsync(source, root.Cookie, root.ProxyUrl)
-                    .ConfigureAwait(false);
-
-                if (result.DiscoveredSubfolderPaths is { Count: > 0 })
-                {
-                    lock (_cloudSyncLock)
+                    if (!Directory.Exists(existingPath))
                     {
-                        var known = new HashSet<string>(StringComparer.Ordinal);
-                        foreach (string sub in result.DiscoveredSubfolderPaths)
-                        {
-                            string normSub = LibraryRoot.NormalizeFolderPath(sub);
-                            if (normSub.Length > 0) known.Add(normSub);
-                        }
-                        _knownCloudSubfolders[root.Id] = known;
+                        updates.Add((root.Id, null));
                     }
                 }
+                else if (!string.IsNullOrWhiteSpace(root.Path) && Directory.Exists(root.Path))
+                {
+                    updates.Add((root.Id, root.Path));
+                }
+            }
+            return updates;
+        });
 
-                var idMigrations = new Dictionary<string, string>(StringComparer.Ordinal);
-                var synced = await BuildCloudTracksAsync(root, result, existingTracks, CancellationToken.None, idMigrations, provider)
-                    .ConfigureAwait(false);
-                kept.AddRange(synced);
+        bool rootsAvailabilityChanged = false;
+        if (availabilityUpdates.Count > 0)
+        {
+            lock (_libraryMutationLock)
+            {
+                foreach (var (rootId, newPath) in availabilityUpdates)
+                {
+                    if (newPath is null)
+                    {
+                        if (_rootPaths.Remove(rootId)) rootsAvailabilityChanged = true;
+                    }
+                    else if (_roots.Any(r => r.Id == rootId))
+                    {
+                        _rootPaths[rootId] = newPath;
+                        rootsAvailabilityChanged = true;
+                    }
+                }
+                if (rootsAvailabilityChanged)
+                {
+                    RefreshRootSnapshotLocked();
+                }
+            }
+            if (rootsAvailabilityChanged)
+            {
+                OnPropertyChanged(nameof(Roots));
+            }
+        }
 
-                foreach (var kvp in idMigrations)
+        // Capture immutable scan inputs under _libraryMutationLock.
+        List<LocalRootScanInput> localInputs;
+        List<LibraryRoot> cloudRoots;
+        List<Track> snapshotTracks;
+        Dictionary<string, TrackMetadataOverride> overridesSnapshot;
+        bool reread;
+
+        lock (_libraryMutationLock)
+        {
+            snapshotTracks = new List<Track>(_tracks);
+            overridesSnapshot = new Dictionary<string, TrackMetadataOverride>(_metadataOverrides, StringComparer.Ordinal);
+            reread = _rereadAll;
+
+            var tracksByRoot = new Dictionary<Guid, List<Track>>();
+            foreach (var t in snapshotTracks)
+            {
+                if (!tracksByRoot.TryGetValue(t.RootId, out var list))
+                {
+                    list = new List<Track>();
+                    tracksByRoot[t.RootId] = list;
+                }
+                list.Add(t);
+            }
+
+            localInputs = new List<LocalRootScanInput>();
+            cloudRoots = new List<LibraryRoot>();
+            foreach (var root in _roots)
+            {
+                if (root.IsCloud)
+                {
+                    cloudRoots.Add(root);
+                }
+                else if (_rootPaths.TryGetValue(root.Id, out string? rootPath))
+                {
+                    tracksByRoot.TryGetValue(root.Id, out var existing);
+                    localInputs.Add(new LocalRootScanInput(root, rootPath, existing ?? (IReadOnlyList<Track>)Array.Empty<Track>()));
+                }
+            }
+        }
+
+        // Phase 1: Local scan off UI thread (FolderScanner + FindSiblingCoverPath + parallel TagLib read).
+        var localResult = await _localScanner.ScanAsync(
+            localInputs,
+            overridesSnapshot,
+            reread,
+            onProgress: (done, total) =>
+            {
+                ScanTotal = total;
+                ScanDone = done;
+            },
+            onIntermediateBatch: MergeIntermediateLocalBatch);
+
+        // Phase 2: Cloud roots scan.
+        var cloudOutcomes = await _cloudSync.SyncCloudRootsForScanAsync(cloudRoots, snapshotTracks);
+
+        // Phase 3: Single atomic per-root merge under _libraryMutationLock (preserving concurrent edits!).
+        var allRemoved = new HashSet<string>(StringComparer.Ordinal);
+        var allIdMigrations = new Dictionary<string, string>(StringComparer.Ordinal);
+        bool trackedSubfoldersChanged = false;
+        bool cloudSynced = false;
+        bool playlistsChanged = false;
+        bool favsChanged = false;
+        bool publishChanged;
+        List<Track> finalTracksSnapshot;
+        HashSet<string> keepArtworkKeys;
+
+        lock (_libraryMutationLock)
+        {
+            var scannedLocalByRoot = new Dictionary<Guid, LocalRootScanOutcome>();
+            foreach (var outcome in localResult.Outcomes)
+            {
+                if (!outcome.WasUnreachable)
+                {
+                    scannedLocalByRoot[outcome.RootId] = outcome;
+                    if (SyncTrackedSubfoldersFromManifestsLocked(outcome.RootId, outcome.Manifests))
+                    {
+                        trackedSubfoldersChanged = true;
+                    }
+                    foreach (string removedId in outcome.RemovedTrackIds)
+                    {
+                        allRemoved.Add(removedId);
+                    }
+                }
+            }
+
+            var syncedCloudByRoot = new Dictionary<Guid, CloudRootScanOutcome>();
+            foreach (var outcome in cloudOutcomes)
+            {
+                syncedCloudByRoot[outcome.RootId] = outcome;
+                if (outcome.Synced)
+                {
+                    cloudSynced = true;
+                    if (!string.IsNullOrWhiteSpace(outcome.UpdatedTitle))
+                    {
+                        UpdateCloudRootSyncedLocked(outcome.RootId, outcome.UpdatedTitle);
+                    }
+                }
+                foreach (var kvp in outcome.IdMigrations)
                 {
                     allIdMigrations[kvp.Key] = kvp.Value;
                 }
-
-                var syncedIds = new HashSet<string>(synced.Select(t => t.Id), StringComparer.Ordinal);
-                foreach (var old in existingTracks)
+                foreach (string removedId in outcome.RemovedIds)
                 {
-                    if (!syncedIds.Contains(old.Id) && !idMigrations.ContainsKey(old.Id))
+                    allRemoved.Add(removedId);
+                }
+            }
+
+            if (allIdMigrations.Count > 0)
+            {
+                (playlistsChanged, favsChanged) = MigrateTrackReferencesLocked(allIdMigrations);
+            }
+
+            // Atomic merge: keep live tracks for any root NOT replaced by this scan (e.g., concurrent AddRootAsync,
+            // unreachable roots, or active progressive cloud syncs), and replace only scanned roots with fresh tracks
+            // re-applying CURRENT _metadataOverrides!
+            var activeRoots = _rootSnapshot.RootsById;
+            var merged = new List<Track>(_tracks.Count);
+
+            foreach (var existingTrack in _tracks)
+            {
+                if (scannedLocalByRoot.ContainsKey(existingTrack.RootId) ||
+                    syncedCloudByRoot.ContainsKey(existingTrack.RootId))
+                {
+                    continue;
+                }
+                if (activeRoots.TryGetValue(existingTrack.RootId, out var r) && !r.IsExcluded(existingTrack.RelativePath))
+                {
+                    merged.Add(existingTrack);
+                }
+            }
+
+            foreach (var kvp in scannedLocalByRoot)
+            {
+                if (!activeRoots.TryGetValue(kvp.Key, out var root)) continue;
+                foreach (var track in kvp.Value.ScannedTracks)
+                {
+                    if (!root.IsExcluded(track.RelativePath))
                     {
-                        removed.Add(old.Id);
+                        merged.Add(TrackMetadataEditor.ApplyMetadataOverride(track, _metadataOverrides));
                     }
                 }
-
-                UpdateCloudRootSynced(root.Id, result.Title);
-                cloudSynced = true;
             }
-            catch
+
+            foreach (var kvp in syncedCloudByRoot)
             {
-                var (enrichedList, anyChanged) = await EnrichCachedCloudTracksAsync(root, existingTracks, CancellationToken.None);
-                kept.AddRange(enrichedList);
-                if (anyChanged) cloudSynced = true;
+                if (!activeRoots.TryGetValue(kvp.Key, out var root)) continue;
+                foreach (var track in kvp.Value.Tracks)
+                {
+                    if (!root.IsExcluded(track.RelativePath))
+                    {
+                        merged.Add(TrackMetadataEditor.ApplyMetadataOverride(track, _metadataOverrides));
+                    }
+                }
             }
+
+            var finalTrackIds = new HashSet<string>(merged.Select(t => t.Id), StringComparer.Ordinal);
+            allRemoved.RemoveWhere(id => finalTrackIds.Contains(id));
+
+            if (reread) _rereadAll = false;
+
+            publishChanged = !(localResult.PendingCount == 0 &&
+                               allRemoved.Count == 0 &&
+                               !cloudSynced &&
+                               !trackedSubfoldersChanged &&
+                               allIdMigrations.Count == 0 &&
+                               merged.Count == _tracks.Count);
+
+            if (publishChanged)
+            {
+                merged.Sort((a, b) => StringComparer.CurrentCultureIgnoreCase.Compare(a.Title, b.Title));
+                _tracks = merged;
+                RebuildIndexLocked();
+            }
+
+            finalTracksSnapshot = new List<Track>(_tracks);
+            keepArtworkKeys = new HashSet<string>(
+                _tracks.Select(t => t.ArtworkKey)
+                    .Concat(_metadataOverrides.Values.Select(o => o.ArtworkKey))
+                    .Where(k => k is not null)!);
         }
 
-        if (allIdMigrations.Count > 0)
+        if (trackedSubfoldersChanged || cloudSynced)
         {
-            MigrateTrackReferences(allIdMigrations);
+            OnPropertyChanged(nameof(Roots));
         }
+        if (playlistsChanged) OnPropertyChanged(nameof(Playlists));
+        if (favsChanged) OnPropertyChanged(nameof(Favourites));
+        if (playlistsChanged || favsChanged) _persistence.SchedulePlaylistsSave();
+        if (allIdMigrations.Count > 0) OnTracksMigrated?.Invoke(allIdMigrations);
 
-        // A root or subfolder removed while scanning must not leave orphan tracks behind.
-        var activeRoots = _roots.ToDictionary(r => r.Id);
-        var finalTracks = kept
-            .Where(t => activeRoots.TryGetValue(t.RootId, out var r) && !r.IsExcluded(t.RelativePath))
-            .ToList();
-        var finalTrackIds = new HashSet<string>(finalTracks.Select(t => t.Id));
-        removed.RemoveWhere(id => finalTrackIds.Contains(id));
-
-        if (reread) _rereadAll = false;
-
-        if (pending.Count == 0 &&
-            removed.Count == 0 &&
-            !cloudSynced &&
-            !trackedSubfoldersChanged &&
-            allIdMigrations.Count == 0 &&
-            finalTracks.Count == _tracks.Count)
+        if (!publishChanged)
         {
-            if (reread) SaveLibrary();
-            EnqueueCloudMetadataProbingForRoots(finalTracks);
+            if (reread) _persistence.ScheduleLibrarySave();
+            _cloudSync.EnqueueCloudMetadataProbingForRoots(finalTracksSnapshot);
             return;
         }
 
-        Publish(finalTracks);
-        Forget(removed);
-        _cloudCache?.RemoveForTracks(removed);
+        OnPropertyChanged(nameof(Albums));
+        OnPropertyChanged(nameof(Artists));
+        OnPropertyChanged(nameof(Tracks));
+        _persistence.ScheduleLibrarySave();
 
-        var keepKeys = new HashSet<string>(
-            _tracks.Select(t => t.ArtworkKey)
-                .Concat(_metadataOverrides.Values.Select(o => o.ArtworkKey))
-                .Where(k => k is not null)!);
-        await Task.Run(() => Artwork.Prune(keepKeys));
-        EnqueueCloudMetadataProbingForRoots(finalTracks);
+        if (allRemoved.Count > 0)
+        {
+            Forget(allRemoved);
+            _cloudCache?.RemoveForTracks(allRemoved);
+        }
+
+        await Task.Run(() => Artwork.Prune(keepArtworkKeys));
+        _cloudSync.EnqueueCloudMetadataProbingForRoots(finalTracksSnapshot);
     }
 
-    private bool SyncTrackedSubfoldersFromManifests(
+    private void MergeIntermediateLocalBatch(IReadOnlyDictionary<Guid, List<Track>> batchByRoot)
+    {
+        if (batchByRoot.Count == 0) return;
+
+        lock (_libraryMutationLock)
+        {
+            var activeRoots = _rootSnapshot.RootsById;
+            var merged = new List<Track>(_tracks.Count);
+
+            foreach (var existingTrack in _tracks)
+            {
+                if (batchByRoot.ContainsKey(existingTrack.RootId)) continue;
+                if (activeRoots.TryGetValue(existingTrack.RootId, out var r) && !r.IsExcluded(existingTrack.RelativePath))
+                {
+                    merged.Add(existingTrack);
+                }
+            }
+
+            foreach (var kvp in batchByRoot)
+            {
+                if (!activeRoots.TryGetValue(kvp.Key, out var root)) continue;
+                foreach (var track in kvp.Value)
+                {
+                    if (!root.IsExcluded(track.RelativePath))
+                    {
+                        merged.Add(TrackMetadataEditor.ApplyMetadataOverride(track, _metadataOverrides));
+                    }
+                }
+            }
+
+            merged.Sort((a, b) => StringComparer.CurrentCultureIgnoreCase.Compare(a.Title, b.Title));
+            _tracks = merged;
+            RebuildIndexLocked();
+        }
+
+        // Intermediate batch publish: UI updates only, saveToDisk: false.
+        OnPropertyChanged(nameof(Albums));
+        OnPropertyChanged(nameof(Artists));
+        OnPropertyChanged(nameof(Tracks));
+    }
+
+    private bool SyncTrackedSubfoldersFromManifestsLocked(
         Guid rootId,
-        string rootPath,
-        IReadOnlyList<string> manifestFolders)
+        IReadOnlyList<(string RelativeFolder, CloudFolderManifest Manifest)> manifests)
     {
         int idx = _roots.FindIndex(r => r.Id == rootId);
         if (idx < 0) return false;
         var root = _roots[idx];
 
         var nextTracked = new Dictionary<string, CloudTrackingInfo>(StringComparer.Ordinal);
-        foreach (string relDir in manifestFolders)
+        foreach (var (normRel, manifest) in manifests)
         {
-            string normRel = LibraryRoot.NormalizeFolderPath(relDir);
             if (normRel.Length == 0 || root.IsExcluded(normRel)) continue;
 
-            string fullDir = FolderScanner.CombinePath(rootPath, normRel);
-            var manifest = CloudExporter.LoadManifest(fullDir);
-            if (manifest is null) continue;
-
             string sourceUrl = manifest.SourceUrl.Trim();
-            var (resolvedKind, resolvedProviderId) = ResolveCloudFromManifest(manifest, sourceUrl);
+            var (resolvedKind, resolvedProviderId) = _cloudSync.ResolveCloudFromManifest(manifest, sourceUrl);
             if (resolvedKind is not { } cloudKind) continue;
 
-            var existingEntry = FindTrackedSubfolderEntry(root.TrackedSubfolders, normRel)?.Value;
+            var existingEntry = CloudRootSyncManager.FindTrackedSubfolderEntry(root.TrackedSubfolders, normRel)?.Value;
             nextTracked[normRel] = new CloudTrackingInfo(
                 sourceUrl: sourceUrl,
                 remoteId: manifest.RemoteId ?? existingEntry?.RemoteId,
@@ -2799,102 +2358,37 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         }
 
         var normalizedNext = nextTracked.Count > 0 ? nextTracked : null;
-        if (AreTrackedSubfoldersEqual(root.TrackedSubfolders, normalizedNext))
+        if (CloudRootSyncManager.AreTrackedSubfoldersEqual(root.TrackedSubfolders, normalizedNext))
         {
             return false;
         }
 
         var updated = new List<LibraryRoot>(_roots);
         updated[idx] = root with { TrackedSubfolders = normalizedNext };
-        SetRoots(updated);
+        SetRootsLocked(updated);
         return true;
     }
 
-    private static bool AreTrackedSubfoldersEqual(
-        Dictionary<string, CloudTrackingInfo>? a,
-        Dictionary<string, CloudTrackingInfo>? b)
+    private void UpdateCloudRootSyncedLocked(Guid rootId, string title)
     {
-        int countA = a?.Count ?? 0;
-        int countB = b?.Count ?? 0;
-        if (countA != countB) return false;
-        if (countA == 0) return true;
-
-        foreach (var kvp in a!)
+        int idx = _roots.FindIndex(r => r.Id == rootId);
+        if (idx < 0) return;
+        var updated = new List<LibraryRoot>(_roots);
+        var current = updated[idx];
+        updated[idx] = current with
         {
-            if (!b!.TryGetValue(kvp.Key, out var other)) return false;
-            if (!string.Equals(kvp.Value.SourceUrl, other.SourceUrl, StringComparison.Ordinal) ||
-                !string.Equals(kvp.Value.RemoteId, other.RemoteId, StringComparison.Ordinal) ||
-                kvp.Value.CloudKind != other.CloudKind ||
-                !string.Equals(kvp.Value.ResolvedProviderId, other.ResolvedProviderId, StringComparison.OrdinalIgnoreCase) ||
-                kvp.Value.LastSynced != other.LastSynced ||
-                !string.Equals(kvp.Value.Cookie, other.Cookie, StringComparison.Ordinal) ||
-                !string.Equals(kvp.Value.ProxyUrl, other.ProxyUrl, StringComparison.Ordinal) ||
-                !string.Equals(kvp.Value.StreamQualityId, other.StreamQualityId, StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(kvp.Value.DownloadQualityId, other.DownloadQualityId, StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-        }
-        return true;
+            Name = string.IsNullOrWhiteSpace(title) ? current.Name : title,
+            LastSyncedUtc = DateTimeOffset.UtcNow
+        };
+        SetRootsLocked(updated);
     }
 
-    private void MigrateTrackReferences(IReadOnlyDictionary<string, string> idMigrations)
+    private (bool PlaylistsChanged, bool FavouritesChanged) MigrateTrackReferencesLocked(
+        IReadOnlyDictionary<string, string> idMigrations)
     {
-        if (idMigrations.Count == 0) return;
+        if (idMigrations.Count == 0) return (false, false);
 
-        bool playlistsChanged = false;
-        var updatedPlaylists = new List<Playlist>(_playlists.Count);
-        foreach (var pl in _playlists)
-        {
-            bool changed = false;
-            var nextIds = new List<string>(pl.TrackIds.Count);
-            foreach (string id in pl.TrackIds)
-            {
-                if (idMigrations.TryGetValue(id, out string? replacement))
-                {
-                    nextIds.Add(replacement);
-                    changed = true;
-                }
-                else
-                {
-                    nextIds.Add(id);
-                }
-            }
-            if (changed) playlistsChanged = true;
-            updatedPlaylists.Add(changed ? pl with { TrackIds = nextIds } : pl);
-        }
-        if (playlistsChanged)
-        {
-            _playlists = updatedPlaylists;
-            OnPropertyChanged(nameof(Playlists));
-        }
-
-        bool favsChanged = false;
-        foreach (var kvp in idMigrations)
-        {
-            if (_favourites.Remove(kvp.Key))
-            {
-                _favourites.Add(kvp.Value);
-                favsChanged = true;
-            }
-        }
-        for (int i = 0; i < _favouritesOrder.Count; i++)
-        {
-            if (idMigrations.TryGetValue(_favouritesOrder[i], out string? replacement))
-            {
-                _favouritesOrder[i] = replacement;
-                favsChanged = true;
-            }
-        }
-        if (favsChanged)
-        {
-            OnPropertyChanged(nameof(Favourites));
-        }
-
-        if (playlistsChanged || favsChanged)
-        {
-            SavePlaylists();
-        }
+        var (playlistsChanged, favsChanged) = _playlistsStore.MigrateTrackReferencesLocked(idMigrations);
 
         foreach (var kvp in idMigrations)
         {
@@ -2904,6 +2398,7 @@ public sealed class LibraryStore : ObservableStore, IDisposable
             }
         }
 
+        bool folderPrefsChanged = false;
         foreach (string key in _folderPrefs.Keys.ToList())
         {
             var prefs = _folderPrefs[key];
@@ -2925,345 +2420,27 @@ public sealed class LibraryStore : ObservableStore, IDisposable
             if (orderChanged)
             {
                 _folderPrefs[key] = prefs with { CustomTrackOrder = nextOrder };
+                folderPrefsChanged = true;
             }
         }
+        if (folderPrefsChanged) RefreshFolderPrefsSnapshotLocked();
 
-        OnTracksMigrated?.Invoke(idMigrations);
+        return (playlistsChanged, favsChanged);
     }
 
-    private void UpdateCloudRootSynced(Guid rootId, string title)
-    {
-        int idx = _roots.FindIndex(r => r.Id == rootId);
-        if (idx < 0) return;
-        var updated = new List<LibraryRoot>(_roots);
-        var current = updated[idx];
-        updated[idx] = current with
-        {
-            Name = string.IsNullOrWhiteSpace(title) ? current.Name : title,
-            LastSyncedUtc = DateTimeOffset.UtcNow
-        };
-        SetRoots(updated);
-        OnPropertyChanged(nameof(Roots));
-    }
+    // MARK: Cloud metadata enrichment & track metadata editing
 
-    private async Task<List<Track>> BuildCloudTracksAsync(
-        LibraryRoot root,
-        CloudPlaylistResult result,
-        IReadOnlyList<Track> existingTracks,
-        CancellationToken ct,
-        IDictionary<string, string>? idMigrations = null,
-        ICloudSourceProvider? provider = null)
-    {
-        provider ??= _providerRegistry.GetProvider(root);
-        var existingByRemoteId = new Dictionary<string, Track>(StringComparer.Ordinal);
-        foreach (var t in existingTracks)
-        {
-            if (!string.IsNullOrWhiteSpace(t.RemoteTrackId))
-            {
-                existingByRemoteId.TryAdd(t.RemoteTrackId, t);
-            }
-        }
+    internal static bool IsGoogleDriveTrack(Track track) => CloudRootSyncManager.IsGoogleDriveTrack(track);
 
-        var urlArtCache = new Dictionary<string, string?>(StringComparer.Ordinal);
-        using var artHttp = CreateArtworkHttpClient(root, provider);
-        var now = DateTimeOffset.UtcNow;
-        var built = new List<Track>(result.Items.Count);
-        var seenTrackIds = new HashSet<string>(StringComparer.Ordinal);
-        string cloudSource = provider?.CloudSourceKey ?? root.Kind switch
-        {
-            RootKind.CloudGoogleDrive => CloudSources.GoogleDrive,
-            _ => root.EffectiveProviderId ?? "extension"
-        };
-        string albumArtist = provider?.DisplayName ?? CloudProviderRegistry.ResolveDisplayLabel(
-            _providerRegistry,
-            root.EffectiveProviderId,
-            root.Kind);
+    internal bool IsFileEmbeddedTrack(Track track) => _cloudSync.IsFileEmbeddedTrack(track);
 
-        foreach (var item in result.Items)
-        {
-            string relPath = MakeCloudRelativePath(item);
-            if (root.IsExcluded(relPath)) continue;
-            string trackId = Track.MakeId(root.Id, relPath);
-            if (!seenTrackIds.Add(trackId)) continue;
+    internal bool NeedsCloudMetadataEnrichment(Track track) => _cloudSync.NeedsCloudMetadataEnrichment(track);
 
-            existingByRemoteId.TryGetValue(item.RemoteTrackId, out var old);
-            if (old is not null && !string.Equals(old.Id, trackId, StringComparison.Ordinal))
-            {
-                if (idMigrations is not null)
-                {
-                    idMigrations[old.Id] = trackId;
-                }
-            }
-
-            string? artKey = null;
-            if (!string.IsNullOrWhiteSpace(item.ArtworkUrl))
-            {
-                if (old is not null &&
-                    string.Equals(old.RemoteArtworkUrl, item.ArtworkUrl, StringComparison.Ordinal) &&
-                    Artwork.GetImagePath(old.ArtworkKey) is not null)
-                {
-                    artKey = old.ArtworkKey;
-                }
-                else if (urlArtCache.TryGetValue(item.ArtworkUrl, out string? cachedKey))
-                {
-                    artKey = cachedKey;
-                }
-                else
-                {
-                    artKey = await DownloadAndStoreArtworkAsync(artHttp, provider, item.ArtworkUrl, ct).ConfigureAwait(false);
-                    urlArtCache[item.ArtworkUrl] = artKey;
-                }
-            }
-
-            built.Add(await BuildAndEnrichCloudTrackAsync(
-                root: root,
-                trackId: trackId,
-                relPath: relPath,
-                item: item,
-                fallbackAlbum: result.Title,
-                albumArtist: albumArtist,
-                cloudSource: cloudSource,
-                artworkKey: artKey,
-                old: old,
-                dateAddedUtc: old?.DateAddedUtc ?? now,
-                now: now,
-                ct: ct).ConfigureAwait(false));
-        }
-
-        return built;
-    }
-
-    private async Task<Track> BuildAndEnrichCloudTrackAsync(
-        LibraryRoot root,
-        string trackId,
-        string relPath,
-        CloudPlaylistItem item,
-        string fallbackAlbum,
-        string albumArtist,
-        string cloudSource,
-        string? artworkKey,
-        Track? old,
-        DateTimeOffset dateAddedUtc,
-        DateTimeOffset now,
-        CancellationToken ct)
-    {
-        Track track = MakeCloudTrack(
-            root: root,
-            trackId: trackId,
-            relPath: relPath,
-            item: item,
-            fallbackAlbum: fallbackAlbum,
-            albumArtist: albumArtist,
-            cloudSource: cloudSource,
-            artworkKey: artworkKey,
-            dateAddedUtc: dateAddedUtc,
-            now: now);
-
-        if (IsFileEmbeddedRoot(root) && old is not null)
-        {
-            track = MergePreviousFileEmbeddedEnrichment(track, old);
-        }
-
-        if (IsFileEmbeddedRoot(root) &&
-            _cloudCache is not null &&
-            NeedsCloudMetadataEnrichment(track) &&
-            _cloudCache.TryGetCachedPath(track.Id) is string cachedPath)
-        {
-            var enrichment = await ReadCloudEnrichmentAsync(track, cachedPath, ct).ConfigureAwait(false);
-            if (enrichment is not null)
-            {
-                long? cachedSize = TryGetFileLength(cachedPath);
-                track = ApplyCloudEnrichmentToTrack(track, enrichment.Value.Meta, enrichment.Value.ArtworkKey, cachedSize);
-            }
-        }
-
-        return ApplyMetadataOverride(track);
-    }
-
-    private void EnqueueCloudMetadataProbing(IEnumerable<Track> tracks)
-    {
-        if (!_probeSettings.IsEnabled) return;
-        MetadataProber.Enqueue(tracks);
-    }
-
-    private async Task<(List<Track> Tracks, bool AnyChanged)> EnrichCachedCloudTracksAsync(
-        LibraryRoot root,
-        List<Track> existingTracks,
-        CancellationToken ct)
-    {
-        if (!IsFileEmbeddedRoot(root) || _cloudCache is null || existingTracks.Count == 0)
-        {
-            return (existingTracks, false);
-        }
-
-        bool anyChanged = false;
-        var result = new List<Track>(existingTracks.Count);
-        foreach (var t in existingTracks)
-        {
-            if (NeedsCloudMetadataEnrichment(t) && _cloudCache.TryGetCachedPath(t.Id) is string cachedPath)
-            {
-                var enrichment = await ReadCloudEnrichmentAsync(t, cachedPath, ct).ConfigureAwait(false);
-                if (enrichment is not null)
-                {
-                    long? cachedSize = TryGetFileLength(cachedPath);
-                    var enriched = ApplyCloudEnrichmentToTrack(t, enrichment.Value.Meta, enrichment.Value.ArtworkKey, cachedSize);
-                    if (!Equals(enriched, t)) anyChanged = true;
-                    result.Add(enriched);
-                    continue;
-                }
-            }
-            result.Add(t);
-        }
-        return (result, anyChanged);
-    }
-
-    private bool IsFileEmbeddedRoot(LibraryRoot root)
-    {
-        var provider = _providerRegistry.GetProvider(root);
-        if (provider is not null)
-        {
-            return provider.MetadataMode == CloudMetadataMode.FileEmbedded;
-        }
-        return IsGoogleDriveRoot(root);
-    }
-
-    private static bool IsGoogleDriveRoot(LibraryRoot root) =>
-        root.EffectiveCloudKind == RootKind.CloudGoogleDrive ||
-        string.Equals(root.EffectiveProviderId, CloudProviderRegistry.BuiltinGoogleDriveId, StringComparison.OrdinalIgnoreCase);
-
-    internal static bool IsGoogleDriveTrack(Track track) =>
-        string.Equals(track.CloudSource, CloudSources.GoogleDrive, StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(track.CloudSource, CloudProviderRegistry.BuiltinGoogleDriveId, StringComparison.OrdinalIgnoreCase);
-
-    internal bool IsFileEmbeddedTrack(Track track)
-    {
-        var root = GetRoot(track.RootId);
-        var provider = CloudStreamResolver.GetProvider(_providerRegistry, track, root);
-        if (provider is not null)
-        {
-            return provider.MetadataMode == CloudMetadataMode.FileEmbedded;
-        }
-        return IsGoogleDriveTrack(track) ||
-               track.MetadataOrigin is TrackMetadataOrigin.FilenameFallback or TrackMetadataOrigin.EmbeddedTags;
-    }
-
-    internal bool NeedsCloudMetadataEnrichment(Track track) =>
-        track.IsCloud &&
-        IsFileEmbeddedTrack(track) &&
-        track.EffectiveMetadataOrigin == TrackMetadataOrigin.FilenameFallback;
-
-    private Track MergePreviousFileEmbeddedEnrichment(Track fresh, Track old)
-    {
-        bool remoteSizeChanged = old.RemoteFileSize is > 0 &&
-                                 fresh.RemoteFileSize is > 0 &&
-                                 old.RemoteFileSize != fresh.RemoteFileSize;
-        if (remoteSizeChanged)
-        {
-            MetadataProber.RemoveFromFailedCache(fresh.Id);
-            return fresh;
-        }
-
-        TrackMetadataOrigin oldOrigin = old.EffectiveMetadataOrigin;
-        TrackMetadataOrigin freshOrigin = fresh.EffectiveMetadataOrigin;
-        long? mergedRemoteSize = fresh.RemoteFileSize ?? old.RemoteFileSize;
-
-        if (oldOrigin > freshOrigin)
-        {
-            return fresh with
-            {
-                Title = !string.IsNullOrWhiteSpace(old.Title) ? old.Title : fresh.Title,
-                Artist = !TagLibMetadataReader.IsPlaceholderArtist(old.Artist) ? old.Artist : fresh.Artist,
-                Album = !TagLibMetadataReader.IsPlaceholderAlbum(old.Album) ? old.Album : fresh.Album,
-                AlbumArtist = !TagLibMetadataReader.IsPlaceholderArtist(old.AlbumArtist) ? old.AlbumArtist : fresh.AlbumArtist,
-                ArtworkKey = string.IsNullOrWhiteSpace(fresh.ArtworkKey) ? old.ArtworkKey : fresh.ArtworkKey,
-                Genre = string.IsNullOrWhiteSpace(old.Genre) ? fresh.Genre : old.Genre,
-                DurationSeconds = old.DurationSeconds > 0 ? old.DurationSeconds : fresh.DurationSeconds,
-                TrackNumber = old.TrackNumber ?? fresh.TrackNumber,
-                DiscNumber = old.DiscNumber ?? fresh.DiscNumber,
-                HasEmbeddedLyrics = fresh.HasEmbeddedLyrics || old.HasEmbeddedLyrics,
-                MetadataOrigin = oldOrigin,
-                RemoteFileSize = mergedRemoteSize
-            };
-        }
-
-        string title = !string.IsNullOrWhiteSpace(old.Title) && !string.Equals(old.Title, fresh.Title, StringComparison.Ordinal)
-            ? old.Title
-            : fresh.Title;
-        string artist = TagLibMetadataReader.IsPlaceholderArtist(fresh.Artist) && !TagLibMetadataReader.IsPlaceholderArtist(old.Artist)
-            ? old.Artist
-            : fresh.Artist;
-        string album = !TagLibMetadataReader.IsPlaceholderAlbum(old.Album) &&
-                       !string.Equals(old.Album, fresh.Album, StringComparison.Ordinal)
-            ? old.Album
-            : fresh.Album;
-        string albumArtist = TagLibMetadataReader.IsPlaceholderArtist(fresh.AlbumArtist) && !TagLibMetadataReader.IsPlaceholderArtist(old.AlbumArtist)
-            ? old.AlbumArtist
-            : fresh.AlbumArtist;
-        string? artKey = string.IsNullOrWhiteSpace(fresh.ArtworkKey) ? old.ArtworkKey : fresh.ArtworkKey;
-        string? genre = string.IsNullOrWhiteSpace(fresh.Genre) ? old.Genre : fresh.Genre;
-        double duration = fresh.DurationSeconds <= 0 && old.DurationSeconds > 0 ? old.DurationSeconds : fresh.DurationSeconds;
-        int? trackNo = old.TrackNumber ?? fresh.TrackNumber;
-        int? discNo = old.DiscNumber ?? fresh.DiscNumber;
-
-        return fresh with
-        {
-            Title = title,
-            Artist = artist,
-            Album = album,
-            AlbumArtist = albumArtist,
-            ArtworkKey = artKey,
-            Genre = genre,
-            DurationSeconds = duration,
-            TrackNumber = trackNo,
-            DiscNumber = discNo,
-            HasEmbeddedLyrics = fresh.HasEmbeddedLyrics || old.HasEmbeddedLyrics,
-            MetadataOrigin = freshOrigin,
-            RemoteFileSize = mergedRemoteSize
-        };
-    }
-
-    private static long? TryGetFileLength(string filePath)
-    {
-        try
-        {
-            long len = new FileInfo(filePath).Length;
-            return len > 0 ? len : null;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    internal async Task<(TrackMetadata Meta, string? ArtworkKey)?> ReadCloudEnrichmentAsync(
+    internal Task<(TrackMetadata Meta, string? ArtworkKey)?> ReadCloudEnrichmentAsync(
         Track track,
         string filePath,
-        CancellationToken ct = default)
-    {
-        if (!track.IsCloud || string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
-        {
-            return null;
-        }
-
-        try
-        {
-            var meta = await _reader.ReadAsync(filePath, ct).ConfigureAwait(false);
-            string? artKey = null;
-            if (string.IsNullOrWhiteSpace(track.ArtworkKey) && meta.ArtworkBytes is { Length: > 0 })
-            {
-                artKey = Artwork.Store(meta.ArtworkBytes);
-            }
-            return (meta, artKey);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            return null;
-        }
-    }
+        CancellationToken ct = default) =>
+        _cloudSync.ReadCloudEnrichmentAsync(track, filePath, ct);
 
     public async Task<Track?> EnrichCloudTrackFromFileAsync(
         string trackId,
@@ -3276,13 +2453,13 @@ public sealed class LibraryStore : ObservableStore, IDisposable
             return null;
         }
 
-        var enrichment = await ReadCloudEnrichmentAsync(track, filePath, ct).ConfigureAwait(false);
+        var enrichment = await _cloudSync.ReadCloudEnrichmentAsync(track, filePath, ct).ConfigureAwait(false);
         if (enrichment is null)
         {
             return null;
         }
 
-        return ApplyCloudEnrichment(trackId, enrichment.Value.Meta, enrichment.Value.ArtworkKey, TryGetFileLength(filePath));
+        return ApplyCloudEnrichment(trackId, enrichment.Value.Meta, enrichment.Value.ArtworkKey, CloudRootSyncManager.TryGetFileLength(filePath));
     }
 
     internal Track? ApplyCloudEnrichment(
@@ -3293,32 +2470,43 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         bool deferIndexAndSave = false)
     {
         Track? enriched;
-        List<Track>? immediatePublishTracks = null;
+        bool updated = false;
+
         lock (_libraryMutationLock)
         {
-            var current = GetTrack(trackId);
-            if (current is null || !current.IsCloud) return null;
-
-            enriched = ApplyCloudEnrichmentToTrack(current, meta, artKey, remoteFileSize);
-            if (Equals(enriched, current)) return current;
-
             int idx = _tracks.FindIndex(t => t.Id == trackId);
             if (idx < 0) return null;
 
+            var current = _tracks[idx];
+            if (!current.IsCloud) return null;
+
+            enriched = _cloudSync.ApplyCloudEnrichmentToTrack(current, meta, artKey, remoteFileSize, _metadataOverrides);
+            if (Equals(enriched, current)) return current;
+
             var nextTracks = new List<Track>(_tracks);
             nextTracks[idx] = enriched;
-            _tracks = nextTracks;
-            _byId[trackId] = enriched;
-
             if (!deferIndexAndSave)
             {
-                immediatePublishTracks = nextTracks;
+                nextTracks.Sort((a, b) => StringComparer.CurrentCultureIgnoreCase.Compare(a.Title, b.Title));
+                _tracks = nextTracks;
+                RebuildIndexLocked();
             }
+            else
+            {
+                _tracks = nextTracks;
+                _pendingEnrichedById[trackId] = enriched;
+            }
+            updated = true;
         }
 
-        if (immediatePublishTracks is not null)
+        if (!updated) return null;
+
+        if (!deferIndexAndSave)
         {
-            Publish(immediatePublishTracks, saveToDisk: true);
+            OnPropertyChanged(nameof(Albums));
+            OnPropertyChanged(nameof(Artists));
+            OnPropertyChanged(nameof(Tracks));
+            _persistence.ScheduleLibrarySave();
         }
         else
         {
@@ -3329,349 +2517,68 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         return enriched;
     }
 
-    private Track ApplyCloudEnrichmentToTrack(Track track, TrackMetadata meta, string? artKey, long? remoteFileSize = null)
+    internal TrackMetadataOverride? GetMetadataOverride(string trackId)
     {
-        _metadataOverrides.TryGetValue(track.Id, out var ov);
-
-        if (track.EffectiveMetadataOrigin == TrackMetadataOrigin.UserOverride)
+        if (string.IsNullOrWhiteSpace(trackId)) return null;
+        lock (_libraryMutationLock)
         {
-            return track with
-            {
-                RemoteFileSize = remoteFileSize is > 0 ? remoteFileSize : track.RemoteFileSize
-            };
-        }
-
-        string title = (ov is null || string.IsNullOrWhiteSpace(ov.Title)) && !string.IsNullOrWhiteSpace(meta.Title)
-            ? meta.Title!
-            : track.Title;
-
-        string artist = (ov is null || TagLibMetadataReader.IsPlaceholderArtist(ov.Artist)) &&
-                        TagLibMetadataReader.IsPlaceholderArtist(track.Artist) &&
-                        !TagLibMetadataReader.IsPlaceholderArtist(meta.Artist)
-            ? meta.Artist!
-            : track.Artist;
-
-        bool isFileEmbedded = IsFileEmbeddedTrack(track);
-        string album = (ov is null || string.IsNullOrWhiteSpace(ov.Album)) &&
-                       !TagLibMetadataReader.IsPlaceholderAlbum(meta.Album) &&
-                       (TagLibMetadataReader.IsPlaceholderAlbum(track.Album) || isFileEmbedded)
-            ? meta.Album!
-            : track.Album;
-
-        string albumArtist = track.AlbumArtist;
-        if (TagLibMetadataReader.IsPlaceholderArtist(albumArtist))
-        {
-            if (!TagLibMetadataReader.IsPlaceholderArtist(meta.AlbumArtist))
-            {
-                albumArtist = meta.AlbumArtist!;
-            }
-            else if (!TagLibMetadataReader.IsPlaceholderArtist(artist))
-            {
-                albumArtist = artist;
-            }
-        }
-
-        string? genre = (ov is null || !ov.HasGenreOverride) &&
-                        string.IsNullOrWhiteSpace(track.Genre) &&
-                        !string.IsNullOrWhiteSpace(meta.Genre)
-            ? meta.Genre
-            : track.Genre;
-
-        string? finalArtKey = (ov is null || string.IsNullOrWhiteSpace(ov.ArtworkKey)) &&
-                              string.IsNullOrWhiteSpace(track.ArtworkKey) &&
-                              !string.IsNullOrWhiteSpace(artKey)
-            ? artKey
-            : track.ArtworkKey;
-
-        double duration = track.DurationSeconds <= 0 && meta.DurationSeconds > 0
-            ? meta.DurationSeconds
-            : track.DurationSeconds;
-
-        int? trackNo = meta.TrackNumber is > 0 ? meta.TrackNumber : track.TrackNumber;
-        int? discNo = meta.DiscNumber is > 0 ? meta.DiscNumber : track.DiscNumber;
-        bool hasEmbeddedLyrics = track.HasEmbeddedLyrics || meta.Lyrics is not null;
-        bool hasUsefulMetadata = !string.IsNullOrWhiteSpace(meta.Title) ||
-                                 !TagLibMetadataReader.IsPlaceholderArtist(meta.Artist) ||
-                                 !TagLibMetadataReader.IsPlaceholderArtist(meta.AlbumArtist) ||
-                                 !TagLibMetadataReader.IsPlaceholderAlbum(meta.Album) ||
-                                 !string.IsNullOrWhiteSpace(meta.Genre) ||
-                                 meta.DurationSeconds > 0 ||
-                                 !string.IsNullOrWhiteSpace(artKey) ||
-                                 meta.ArtworkBytes is { Length: > 0 } ||
-                                 meta.Lyrics is not null;
-        TrackMetadataOrigin nextOrigin = hasUsefulMetadata
-            ? TrackMetadataOrigin.EmbeddedTags
-            : track.EffectiveMetadataOrigin;
-
-        return ApplyMetadataOverride(track with
-        {
-            Title = title,
-            Artist = artist,
-            Album = album,
-            AlbumArtist = albumArtist,
-            Genre = genre,
-            ArtworkKey = finalArtKey,
-            DurationSeconds = duration,
-            TrackNumber = trackNo,
-            DiscNumber = discNo,
-            HasEmbeddedLyrics = hasEmbeddedLyrics,
-            MetadataOrigin = nextOrigin,
-            RemoteFileSize = remoteFileSize is > 0 ? remoteFileSize : track.RemoteFileSize
-        });
-    }
-
-    private Track MakeCloudTrack(
-        LibraryRoot root,
-        string trackId,
-        string relPath,
-        CloudPlaylistItem item,
-        string fallbackAlbum,
-        string albumArtist,
-        string cloudSource,
-        string? artworkKey,
-        DateTimeOffset dateAddedUtc,
-        DateTimeOffset now) =>
-        ApplyMetadataOverride(new Track(
-            Id: trackId,
-            RootId: root.Id,
-            RelativePath: relPath,
-            Title: item.Title,
-            Artist: item.Artist,
-            Album: string.IsNullOrWhiteSpace(item.Album) ? fallbackAlbum : item.Album,
-            AlbumArtist: albumArtist,
-            TrackNumber: item.TrackNumber,
-            DiscNumber: 1,
-            DurationSeconds: item.DurationSeconds,
-            FileSize: 0,
-            ModifiedUtc: now,
-            HasEmbeddedLyrics: false,
-            DateAddedUtc: dateAddedUtc,
-            ArtworkKey: artworkKey,
-            CloudSource: cloudSource,
-            RemoteTrackId: item.RemoteTrackId,
-            RemoteArtworkUrl: item.ArtworkUrl,
-            MetadataOrigin: IsFileEmbeddedRoot(root) ? TrackMetadataOrigin.FilenameFallback : TrackMetadataOrigin.ProviderListing,
-            RemoteFileSize: item.RemoteFileSize));
-
-    private HttpClient CreateArtworkHttpClient(LibraryRoot root, ICloudSourceProvider? provider)
-    {
-        string? proxy = provider is { SupportsProxy: true } ? root.ProxyUrl : null;
-        return CloudHttpHelper.CreateClient(proxy, _artworkHandler, TimeSpan.FromSeconds(15));
-    }
-
-    private async Task<string?> DownloadAndStoreArtworkAsync(
-        HttpClient http,
-        ICloudSourceProvider? provider,
-        string url,
-        CancellationToken ct)
-    {
-        try
-        {
-            using var req = new HttpRequestMessage(HttpMethod.Get, url);
-            provider?.ConfigureArtworkRequest(req);
-            using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode) return null;
-            byte[] bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
-            return Artwork.Store(bytes);
-        }
-        catch
-        {
-            return null;
+            return _metadataOverrides.TryGetValue(trackId, out var ov) ? ov : null;
         }
     }
 
-    private static string MakeCloudRelativePath(CloudPlaylistItem item)
-    {
-        string ext = string.IsNullOrWhiteSpace(item.FileExtension)
-            ? ".m4a"
-            : item.FileExtension.StartsWith('.') ? item.FileExtension : "." + item.FileExtension;
-
-        if (!string.IsNullOrWhiteSpace(item.RelativePath))
-        {
-            string[] rawSegments = item.RelativePath.Replace('\\', '/')
-                .Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            var cleanSegments = new List<string>(rawSegments.Length);
-            foreach (string seg in rawSegments)
-            {
-                string sanitized = GoogleDriveClient.SanitizePathSegment(seg, "Item");
-                if (sanitized.Length > 0)
-                {
-                    cleanSegments.Add(sanitized);
-                }
-            }
-
-            if (cleanSegments.Count > 0)
-            {
-                string last = cleanSegments[^1];
-                if (string.IsNullOrEmpty(Path.GetExtension(last)))
-                {
-                    cleanSegments[^1] = $"{last}{ext}";
-                }
-                return string.Join('/', cleanSegments);
-            }
-        }
-
-        string safe = item.RemoteTrackId
-            .Replace('/', '_')
-            .Replace('\\', '_')
-            .Replace(':', '_')
-            .Replace('?', '_')
-            .Replace('&', '_')
-            .Replace('=', '_')
-            .Replace('|', '_');
-        return $"{safe}{ext}";
-    }
-
-    private void Publish(IEnumerable<Track> list, bool saveToDisk = true)
+    internal Dictionary<string, TrackMetadataOverride> GetMetadataOverridesSnapshot()
     {
         lock (_libraryMutationLock)
         {
-            var activeRoots = _roots.ToDictionary(r => r.Id);
-            _tracks = list
-                .Where(t => activeRoots.TryGetValue(t.RootId, out var r) && !r.IsExcluded(t.RelativePath))
-                .OrderBy(t => t.Title, StringComparer.CurrentCultureIgnoreCase)
-                .ToList();
+            return new Dictionary<string, TrackMetadataOverride>(_metadataOverrides, StringComparer.Ordinal);
+        }
+    }
+
+    internal Track ApplyCurrentMetadataOverride(Track track)
+    {
+        lock (_libraryMutationLock)
+        {
+            return TrackMetadataEditor.ApplyMetadataOverride(track, _metadataOverrides);
+        }
+    }
+
+    private List<Track> CommitTrackMetadataEdits(
+        Dictionary<string, (TrackMetadataOverride Override, Func<Track, Track> ApplyToCurrent)> edits)
+    {
+        var committed = new List<Track>(edits.Count);
+        lock (_libraryMutationLock)
+        {
+            var nextTracks = new List<Track>(_tracks.Count);
+            foreach (var t in _tracks)
+            {
+                if (edits.TryGetValue(t.Id, out var edit))
+                {
+                    _metadataOverrides[t.Id] = edit.Override;
+                    var updated = edit.ApplyToCurrent(t);
+                    nextTracks.Add(updated);
+                    committed.Add(updated);
+                }
+                else
+                {
+                    nextTracks.Add(t);
+                }
+            }
+
+            if (committed.Count == 0)
+            {
+                return committed;
+            }
+
+            nextTracks.Sort((a, b) => StringComparer.CurrentCultureIgnoreCase.Compare(a.Title, b.Title));
+            _tracks = nextTracks;
             RebuildIndexLocked();
         }
+
         OnPropertyChanged(nameof(Albums));
         OnPropertyChanged(nameof(Artists));
         OnPropertyChanged(nameof(Tracks));
-        if (saveToDisk)
-        {
-            SaveLibrary();
-        }
-        else
-        {
-            ScheduleLibrarySave();
-        }
-    }
-
-    private Track MakeTrack(LibraryRoot root, ScannedFile file, TrackMetadata metadata, string? artworkKey, DateTimeOffset dateAdded)
-    {
-        string fileName = Path.GetFileName(file.RelativePath);
-        string titleFallback = Path.GetFileNameWithoutExtension(fileName);
-        int lastSlash = file.RelativePath.LastIndexOf('/');
-        string folderName = lastSlash > 0
-            ? Path.GetFileName(file.RelativePath[..lastSlash])
-            : string.Empty;
-
-        string artist = metadata.Artist ?? "Unknown Artist";
-        var track = new Track(
-            Id: Track.MakeId(root.Id, file.RelativePath),
-            RootId: root.Id,
-            RelativePath: file.RelativePath,
-            Title: metadata.Title ?? titleFallback,
-            Artist: artist,
-            Album: metadata.Album ?? (string.IsNullOrEmpty(folderName) ? "Unknown Album" : folderName),
-            AlbumArtist: metadata.AlbumArtist ?? artist,
-            TrackNumber: metadata.TrackNumber,
-            DiscNumber: metadata.DiscNumber,
-            DurationSeconds: metadata.DurationSeconds,
-            FileSize: file.FileSize,
-            ModifiedUtc: file.ModifiedUtc,
-            HasEmbeddedLyrics: metadata.Lyrics is not null,
-            DateAddedUtc: dateAdded,
-            ArtworkKey: artworkKey,
-            Genre: metadata.Genre);
-        return ApplyMetadataOverride(track);
-    }
-
-    internal TrackMetadataOverride? GetMetadataOverride(string trackId) =>
-        !string.IsNullOrWhiteSpace(trackId) && _metadataOverrides.TryGetValue(trackId, out var ov) ? ov : null;
-
-    private void SanitizeMergedLocalMetadataOverride(string localTrackId)
-    {
-        if (!_metadataOverrides.TryGetValue(localTrackId, out var ov)) return;
-
-        bool stripArtist = !string.IsNullOrWhiteSpace(ov.Artist) &&
-                           TagLibMetadataReader.IsPlaceholderArtist(ov.Artist);
-        bool stripAlbum = !string.IsNullOrWhiteSpace(ov.Album) &&
-                          TagLibMetadataReader.IsPlaceholderAlbum(ov.Album);
-        if (!stripArtist && !stripAlbum) return;
-
-        var cleaned = ov with
-        {
-            Artist = stripArtist ? null : ov.Artist,
-            Album = stripAlbum ? null : ov.Album
-        };
-        if (string.IsNullOrWhiteSpace(cleaned.Title) &&
-            string.IsNullOrWhiteSpace(cleaned.Artist) &&
-            string.IsNullOrWhiteSpace(cleaned.Album) &&
-            !cleaned.HasGenreOverride &&
-            string.IsNullOrWhiteSpace(cleaned.ArtworkKey))
-        {
-            _metadataOverrides.Remove(localTrackId);
-        }
-        else
-        {
-            _metadataOverrides[localTrackId] = cleaned;
-        }
-    }
-
-    private Track ApplyMetadataOverride(Track track)
-    {
-        if (!_metadataOverrides.TryGetValue(track.Id, out var ov)) return track;
-
-        string title = !string.IsNullOrWhiteSpace(ov.Title) ? ov.Title! : track.Title;
-        bool ignorePlaceholderArtist = !track.IsCloud &&
-            TagLibMetadataReader.IsPlaceholderArtist(ov.Artist) &&
-            !TagLibMetadataReader.IsPlaceholderArtist(track.Artist);
-        string artist = !string.IsNullOrWhiteSpace(ov.Artist) && !ignorePlaceholderArtist
-            ? ov.Artist!
-            : track.Artist;
-        bool ignorePlaceholderAlbum = !track.IsCloud &&
-            TagLibMetadataReader.IsPlaceholderAlbum(ov.Album) &&
-            !TagLibMetadataReader.IsPlaceholderAlbum(track.Album);
-        string album = !string.IsNullOrWhiteSpace(ov.Album) && !ignorePlaceholderAlbum
-            ? ov.Album!
-            : track.Album;
-        string albumArtist = string.Equals(track.AlbumArtist, track.Artist, StringComparison.Ordinal) ||
-                             string.IsNullOrWhiteSpace(track.AlbumArtist) ||
-                             TagLibMetadataReader.IsPlaceholderArtist(track.AlbumArtist)
-            ? artist
-            : track.AlbumArtist;
-        string? genre = ov.HasGenreOverride ? ov.Genre : track.Genre;
-        string? artKey = !string.IsNullOrWhiteSpace(ov.ArtworkKey) ? ov.ArtworkKey : track.ArtworkKey;
-        var modifiedUtc = ov.EditedUtc is DateTimeOffset edited && edited > track.ModifiedUtc
-            ? edited
-            : track.ModifiedUtc;
-
-        return track with
-        {
-            Title = title,
-            Artist = artist,
-            Album = album,
-            AlbumArtist = albumArtist,
-            Genre = genre,
-            ArtworkKey = artKey,
-            ModifiedUtc = modifiedUtc,
-            MetadataOrigin = TrackMetadataOrigin.UserOverride
-        };
-    }
-
-    public void Dispose()
-    {
-        _disposed = true;
-        _providerRegistry.Changed -= OnCloudProvidersChanged;
-        Timer? saveTimer;
-        lock (_saveScheduleLock)
-        {
-            saveTimer = _saveDebounceTimer;
-            _saveDebounceTimer = null;
-        }
-        saveTimer?.Dispose();
-
-        Timer? enrichTimer;
-        lock (_enrichmentFlushLock)
-        {
-            enrichTimer = _enrichmentFlushTimer;
-            _enrichmentFlushTimer = null;
-        }
-        enrichTimer?.Dispose();
-
-        MetadataProber.Dispose();
-        FlushPendingEnrichmentPublish(saveImmediately: true);
-        FlushPendingLibrarySave();
+        _persistence.ScheduleLibrarySave();
+        return committed;
     }
 
     public Task<int> BatchUpdateTrackMetadataAsync(
@@ -3680,354 +2587,75 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         string? album) =>
         BatchUpdateTrackMetadataAsync(trackIds, artist, album, CancellationToken.None);
 
-    public async Task<int> BatchUpdateTrackMetadataAsync(
+    public Task<int> BatchUpdateTrackMetadataAsync(
         IEnumerable<string> trackIds,
         string? artist,
         string? album,
-        CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(trackIds);
+        CancellationToken ct) =>
+        _metadataEditor.BatchUpdateTrackMetadataAsync(trackIds, artist, album, GetMetadataOverride, ct);
 
-        string? normalizedArtist = string.IsNullOrWhiteSpace(artist) ? null : artist.Trim();
-        string? normalizedAlbum = string.IsNullOrWhiteSpace(album) ? null : album.Trim();
-        if (normalizedArtist is null && normalizedAlbum is null)
-        {
-            return 0;
-        }
-
-        var targetIds = new List<string>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (string id in trackIds)
-        {
-            if (string.IsNullOrWhiteSpace(id) || !seen.Add(id)) continue;
-            var track = GetTrack(id);
-            if (track is null || track.IsEphemeral || Track.HasEphemeralIdPrefix(track.Id)) continue;
-            targetIds.Add(id);
-        }
-
-        if (targetIds.Count == 0)
-        {
-            return 0;
-        }
-
-        var updatesById = new Dictionary<string, Track>(targetIds.Count, StringComparer.Ordinal);
-        var nowUtc = DateTimeOffset.UtcNow;
-
-        foreach (string trackId in targetIds)
-        {
-            ct.ThrowIfCancellationRequested();
-            var track = GetTrack(trackId);
-            if (track is null || track.IsEphemeral || Track.HasEphemeralIdPrefix(track.Id)) continue;
-
-            string finalArtist = normalizedArtist ?? track.Artist;
-            string finalAlbum = normalizedAlbum ?? track.Album;
-
-            string finalAlbumArtist = track.AlbumArtist;
-            if (normalizedArtist is not null)
-            {
-                bool shouldAlignAlbumArtist =
-                    !string.Equals(finalArtist, track.Artist, StringComparison.Ordinal) ||
-                    string.Equals(track.AlbumArtist, track.Artist, StringComparison.Ordinal) ||
-                    TagLibMetadataReader.IsPlaceholderArtist(track.AlbumArtist);
-                if (shouldAlignAlbumArtist)
-                {
-                    finalAlbumArtist = finalArtist;
-                }
-            }
-
-            long fileSize = track.FileSize;
-            var modifiedUtc = nowUtc;
-            string? filePath = !track.IsCloud ? GetFilePath(track) : null;
-
-            if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath))
-            {
-                string? albumArtistForFile = normalizedArtist is not null ? finalAlbumArtist : null;
-                await Task.Run(() =>
-                {
-                    if (TagLibMetadataReader.TryWriteArtistAlbumTags(filePath, normalizedArtist, normalizedAlbum, albumArtistForFile))
-                    {
-                        try
-                        {
-                            var fi = new FileInfo(filePath);
-                            fileSize = fi.Length;
-                            modifiedUtc = new DateTimeOffset(DateTime.SpecifyKind(fi.LastWriteTimeUtc, DateTimeKind.Utc));
-                        }
-                        catch
-                        {
-                            // Keep fallback timestamp/size if FileInfo fails.
-                        }
-                    }
-                }, ct).ConfigureAwait(false);
-            }
-
-            _metadataOverrides.TryGetValue(trackId, out var existingOv);
-            _metadataOverrides[trackId] = new TrackMetadataOverride(
-                Title: existingOv?.Title,
-                Artist: normalizedArtist ?? existingOv?.Artist,
-                Album: normalizedAlbum ?? existingOv?.Album,
-                Genre: existingOv?.Genre,
-                HasGenreOverride: existingOv?.HasGenreOverride ?? false,
-                ArtworkKey: existingOv?.ArtworkKey,
-                EditedUtc: modifiedUtc);
-
-            updatesById[trackId] = track with
-            {
-                Artist = finalArtist,
-                Album = finalAlbum,
-                AlbumArtist = finalAlbumArtist,
-                FileSize = fileSize,
-                ModifiedUtc = modifiedUtc,
-                MetadataOrigin = TrackMetadataOrigin.UserOverride
-            };
-        }
-
-        if (updatesById.Count == 0)
-        {
-            return 0;
-        }
-
-        var nextTracks = _tracks.Select(t => updatesById.TryGetValue(t.Id, out var updated) ? updated : t).ToList();
-        Publish(nextTracks);
-
-        foreach (var updated in updatesById.Values)
-        {
-            TrackUpdated?.Invoke(updated);
-        }
-
-        return updatesById.Count;
-    }
-
-    public async Task<Track?> UpdateTrackMetadataAsync(
+    public Task<Track?> UpdateTrackMetadataAsync(
         string trackId,
         string title,
         string artist,
         string album,
         string? genre,
         byte[]? newArtworkBytes = null,
-        CancellationToken ct = default)
-    {
-        var track = GetTrack(trackId);
-        if (track is null || track.IsEphemeral || Track.HasEphemeralIdPrefix(track.Id)) return null;
-
-        string finalTitle = string.IsNullOrWhiteSpace(title) ? track.Title : title.Trim();
-        string finalArtist = string.IsNullOrWhiteSpace(artist) ? "Unknown Artist" : artist.Trim();
-        string finalAlbum = string.IsNullOrWhiteSpace(album) ? "Unknown Album" : album.Trim();
-        string? finalGenre = string.IsNullOrWhiteSpace(genre) ? null : genre.Trim();
-
-        string? finalArtKey = track.ArtworkKey;
-        byte[]? artBytesForFile = null;
-        if (newArtworkBytes is { Length: > 0 })
-        {
-            string? storedKey = Artwork.Store(newArtworkBytes);
-            if (!string.IsNullOrEmpty(storedKey))
-            {
-                finalArtKey = storedKey;
-                string? artPath = Artwork.GetImagePath(storedKey);
-                if (!string.IsNullOrEmpty(artPath) && File.Exists(artPath))
-                {
-                    try { artBytesForFile = File.ReadAllBytes(artPath); } catch { /* ignore */ }
-                }
-                artBytesForFile ??= newArtworkBytes;
-            }
-        }
-
-        long fileSize = track.FileSize;
-        var modifiedUtc = DateTimeOffset.UtcNow;
-        string? filePath = !track.IsCloud ? GetFilePath(track) : null;
-
-        if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath))
-        {
-            await Task.Run(() =>
-            {
-                if (TagLibMetadataReader.TryWriteTags(filePath, finalTitle, finalArtist, finalAlbum, finalGenre, artBytesForFile))
-                {
-                    try
-                    {
-                        var fi = new FileInfo(filePath);
-                        fileSize = fi.Length;
-                        modifiedUtc = new DateTimeOffset(DateTime.SpecifyKind(fi.LastWriteTimeUtc, DateTimeKind.Utc));
-                    }
-                    catch
-                    {
-                        // Keep fallback timestamp/size if FileInfo fails.
-                    }
-                }
-            }, ct).ConfigureAwait(false);
-        }
-
-        _metadataOverrides[trackId] = new TrackMetadataOverride(
-            Title: finalTitle,
-            Artist: finalArtist,
-            Album: finalAlbum,
-            Genre: finalGenre,
-            HasGenreOverride: true,
-            ArtworkKey: finalArtKey,
-            EditedUtc: modifiedUtc);
-
-        string albumArtist = string.Equals(track.AlbumArtist, track.Artist, StringComparison.Ordinal) ||
-                             string.IsNullOrWhiteSpace(track.AlbumArtist)
-            ? finalArtist
-            : track.AlbumArtist;
-
-        var updated = track with
-        {
-            Title = finalTitle,
-            Artist = finalArtist,
-            Album = finalAlbum,
-            AlbumArtist = albumArtist,
-            Genre = finalGenre,
-            ArtworkKey = finalArtKey,
-            FileSize = fileSize,
-            ModifiedUtc = modifiedUtc,
-            MetadataOrigin = TrackMetadataOrigin.UserOverride
-        };
-
-        var nextTracks = _tracks.Select(t => t.Id == trackId ? updated : t).ToList();
-        Publish(nextTracks);
-        TrackUpdated?.Invoke(updated);
-        return updated;
-    }
+        CancellationToken ct = default) =>
+        _metadataEditor.UpdateTrackMetadataAsync(trackId, title, artist, album, genre, newArtworkBytes, ct);
 
     private void Forget(ISet<string> ids)
     {
         if (ids.Count == 0) return;
 
-        var updatedPlaylists = new List<Playlist>(_playlists.Count);
-        foreach (var pl in _playlists)
-        {
-            var filtered = pl.TrackIds.Where(id => !ids.Contains(id)).ToList();
-            updatedPlaylists.Add(pl with { TrackIds = filtered });
-        }
-        _playlists = updatedPlaylists;
-        _favourites.ExceptWith(ids);
-        _favouritesOrder = _favouritesOrder.Where(id => !ids.Contains(id)).ToList();
-
         bool folderPrefsChanged = false;
-        foreach (var key in _folderPrefs.Keys.ToList())
+        lock (_libraryMutationLock)
         {
-            var prefs = _folderPrefs[key];
-            if (prefs.CustomTrackOrder is { Count: > 0 } order && order.Any(ids.Contains))
+            _playlistsStore.ForgetLocked(ids);
+
+            foreach (var key in _folderPrefs.Keys.ToList())
             {
-                _folderPrefs[key] = prefs with { CustomTrackOrder = order.Where(id => !ids.Contains(id)).ToList() };
-                folderPrefsChanged = true;
+                var prefs = _folderPrefs[key];
+                if (prefs.CustomTrackOrder is { Count: > 0 } order && order.Any(ids.Contains))
+                {
+                    _folderPrefs[key] = prefs with { CustomTrackOrder = order.Where(id => !ids.Contains(id)).ToList() };
+                    folderPrefsChanged = true;
+                }
             }
-        }
-        foreach (string id in ids)
-        {
-            _metadataOverrides.Remove(id);
+            if (folderPrefsChanged) RefreshFolderPrefsSnapshotLocked();
+
+            foreach (string id in ids)
+            {
+                _metadataOverrides.Remove(id);
+            }
         }
 
         OnPropertyChanged(nameof(Playlists));
         OnPropertyChanged(nameof(Favourites));
-        SavePlaylists();
-        if (folderPrefsChanged) SaveLibrary();
+        _persistence.SchedulePlaylistsSave();
+        if (folderPrefsChanged) _persistence.ScheduleLibrarySave();
         OnTracksRemoved?.Invoke(ids);
     }
 
-    private void RemoveFolderPrefsForRoot(Guid rootId)
+    private void RemoveFolderPrefsForRootLocked(Guid rootId)
     {
         string prefix = $"{rootId:D}:";
+        bool removed = false;
         foreach (string key in _folderPrefs.Keys.Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList())
         {
             _folderPrefs.Remove(key);
+            removed = true;
         }
+        if (removed) RefreshFolderPrefsSnapshotLocked();
     }
 
-    // MARK: Index & Lookup
-
-    private void RebuildIndex()
-    {
-        lock (_libraryMutationLock)
-        {
-            RebuildIndexLocked();
-        }
-        OnPropertyChanged(nameof(Albums));
-        OnPropertyChanged(nameof(Artists));
-    }
-
-    private void RebuildIndexLocked()
-    {
-        var byId = new ConcurrentDictionary<string, Track>(StringComparer.Ordinal);
-        var groups = new Dictionary<string, List<Track>>();
-        var tracksByArtist = new Dictionary<string, List<Track>>(StringComparer.Ordinal);
-
-        foreach (var track in _tracks)
-        {
-            byId.TryAdd(track.Id, track);
-            string key = $"{track.AlbumArtist}\u001F{track.Album}";
-            if (!groups.TryGetValue(key, out var list))
-            {
-                list = new List<Track>();
-                groups[key] = list;
-            }
-            list.Add(track);
-
-            if (!tracksByArtist.TryGetValue(track.Artist, out var artistTracks))
-            {
-                artistTracks = new List<Track>();
-                tracksByArtist[track.Artist] = artistTracks;
-            }
-            artistTracks.Add(track);
-        }
-
-        _byId = byId;
-
-        var albums = groups.Select(kvp =>
-        {
-            var sorted = kvp.Value
-                .OrderBy(t => t.DiscNumber ?? 1)
-                .ThenBy(t => t.TrackNumber ?? int.MaxValue)
-                .ThenBy(t => t.Title, StringComparer.CurrentCultureIgnoreCase)
-                .ToList();
-
-            string? art = sorted.Select(t => t.ArtworkKey).FirstOrDefault(k => k is not null);
-            return new AlbumInfo(
-                Id: kvp.Key,
-                Title: sorted[0].Album,
-                Artist: sorted[0].AlbumArtist,
-                TrackIds: sorted.Select(t => t.Id).ToList(),
-                ArtworkKey: art);
-        })
-        .OrderBy(a => a.Title, StringComparer.CurrentCultureIgnoreCase)
-        .ThenBy(a => a.Artist, StringComparer.Ordinal)
-        .ToList();
-
-        var albumsByArtist = new Dictionary<string, List<AlbumInfo>>(StringComparer.Ordinal);
-        var seenArtists = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var album in albums)
-        {
-            seenArtists.Clear();
-            seenArtists.Add(album.Artist);
-            foreach (string trackId in album.TrackIds)
-            {
-                if (byId.TryGetValue(trackId, out var t))
-                {
-                    seenArtists.Add(t.Artist);
-                }
-            }
-            foreach (string artist in seenArtists)
-            {
-                if (!albumsByArtist.TryGetValue(artist, out var artistAlbums))
-                {
-                    artistAlbums = new List<AlbumInfo>();
-                    albumsByArtist[artist] = artistAlbums;
-                }
-                artistAlbums.Add(album);
-            }
-        }
-
-        _albums = albums;
-        _tracksByArtist = tracksByArtist;
-        _albumsByArtist = albumsByArtist;
-        _artists = tracksByArtist.Keys
-            .OrderBy(a => a, StringComparer.CurrentCultureIgnoreCase)
-            .ToList();
-    }
+    // MARK: Lookup & Queries (lock-free via volatile LibraryIndex / RootSnapshot)
 
     public Track? GetTrack(string id)
     {
         if (string.IsNullOrEmpty(id)) return null;
-        if (_byId.TryGetValue(id, out var track)) return track;
+        if (!_pendingEnrichedById.IsEmpty && _pendingEnrichedById.TryGetValue(id, out var pending)) return pending;
+        if (_index.GetTrack(id) is { } track) return track;
         lock (_ephemeralLock)
         {
             return _ephemeralTracks.TryGetValue(id, out var eph) ? eph : null;
@@ -4089,7 +2717,7 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         }
         if (changed)
         {
-            SaveLibrary();
+            _persistence.ScheduleLibrarySave();
         }
     }
 
@@ -4118,13 +2746,13 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         }
         if (removed > 0)
         {
-            SaveLibrary();
+            _persistence.ScheduleLibrarySave();
         }
         return removed;
     }
 
     public string? GetFilePath(Track track) =>
-        _rootPaths.TryGetValue(track.RootId, out string? rootPath)
+        _rootSnapshot.RootPaths.TryGetValue(track.RootId, out string? rootPath)
             ? FolderScanner.CombinePath(rootPath, track.RelativePath)
             : null;
 
@@ -4138,28 +2766,30 @@ public sealed class LibraryStore : ObservableStore, IDisposable
 
     private async Task<string?> ReadLyricsAsync(string path) => (await _reader.ReadAsync(path)).Lyrics;
 
-    public IReadOnlyList<AlbumInfo> GetAlbumsByArtist(string artist) =>
-        _albumsByArtist.TryGetValue(artist, out var list) ? list : Array.Empty<AlbumInfo>();
+    public IReadOnlyList<AlbumInfo> GetAlbumsByArtist(string artist) => _index.GetAlbumsByArtist(artist);
 
-    public IReadOnlyList<Track> GetTracksByArtist(string artist) =>
-        _tracksByArtist.TryGetValue(artist, out var list) ? list : Array.Empty<Track>();
+    public IReadOnlyList<Track> GetTracksByArtist(string artist) => _index.GetTracksByArtist(artist);
 
     public static string MakeFolderOrderKey(Guid rootId, string path) =>
         $"{rootId:D}:{LibraryRoot.NormalizeFolderPath(path)}";
 
     public TrackSortMode GetFolderSortMode(Guid rootId, string path) =>
-        _folderPrefs.TryGetValue(MakeFolderOrderKey(rootId, path), out var prefs)
+        _folderPrefsSnapshot.TryGetValue(MakeFolderOrderKey(rootId, path), out var prefs)
             ? prefs.SortMode
             : TrackSortMode.NameAscending;
 
     public void SetFolderSortMode(Guid rootId, string path, TrackSortMode mode)
     {
         string key = MakeFolderOrderKey(rootId, path);
-        _folderPrefs.TryGetValue(key, out var existing);
-        _folderPrefs[key] = existing is not null
-            ? existing with { SortMode = mode }
-            : new FolderViewPrefs(SortMode: mode);
-        SaveLibrary();
+        lock (_libraryMutationLock)
+        {
+            _folderPrefs.TryGetValue(key, out var existing);
+            _folderPrefs[key] = existing is not null
+                ? existing with { SortMode = mode }
+                : new FolderViewPrefs(SortMode: mode);
+            RefreshFolderPrefsSnapshotLocked();
+        }
+        _persistence.ScheduleLibrarySave();
         OnPropertyChanged(nameof(Tracks));
     }
 
@@ -4176,12 +2806,15 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         current.Insert(to, moved);
 
         string key = MakeFolderOrderKey(rootId, path);
-        _folderPrefs[key] = new FolderViewPrefs(TrackSortMode.Custom, current);
-        SaveLibrary();
+        lock (_libraryMutationLock)
+        {
+            _folderPrefs[key] = new FolderViewPrefs(TrackSortMode.Custom, current);
+            RefreshFolderPrefsSnapshotLocked();
+        }
+        _persistence.ScheduleLibrarySave();
         OnPropertyChanged(nameof(Tracks));
     }
 
-    /// <summary>Direct children of a folder: sorted subfolder names, then direct tracks ordered by folder prefs.</summary>
     public (IReadOnlyList<string> Folders, IReadOnlyList<Track> Tracks) GetFolderContents(Guid rootId, string path) =>
         GetFolderContents(rootId, path, null);
 
@@ -4190,343 +2823,87 @@ public sealed class LibraryStore : ObservableStore, IDisposable
         string path,
         PlayHistoryStore? history)
     {
-        string normPath = LibraryRoot.NormalizeFolderPath(path);
-        string prefix = string.IsNullOrEmpty(normPath) ? string.Empty : normPath + "/";
-        var folders = new HashSet<string>(StringComparer.Ordinal);
-        var direct = new List<Track>();
-
-        foreach (var track in _tracks)
-        {
-            if (track.RootId != rootId || !track.RelativePath.StartsWith(prefix, StringComparison.Ordinal)) continue;
-            string rest = track.RelativePath[prefix.Length..];
-            int slash = rest.IndexOf('/');
-            if (slash >= 0)
-            {
-                folders.Add(rest[..slash]);
-            }
-            else
-            {
-                direct.Add(track);
-            }
-        }
-
-        List<string>? knownSnapshot = null;
-        lock (_cloudSyncLock)
-        {
-            if (_knownCloudSubfolders.TryGetValue(rootId, out var known) && known.Count > 0)
-            {
-                knownSnapshot = known.ToList();
-            }
-        }
-
-        if (knownSnapshot is not null)
-        {
-            var root = GetRoot(rootId);
-            foreach (string subRel in knownSnapshot)
-            {
-                if (root is not null && root.IsExcluded(subRel)) continue;
-                if (!subRel.StartsWith(prefix, StringComparison.Ordinal)) continue;
-                string rest = subRel[prefix.Length..];
-                if (rest.Length == 0) continue;
-                int slash = rest.IndexOf('/');
-                string directFolder = slash >= 0 ? rest[..slash] : rest;
-                if (directFolder.Length > 0)
-                {
-                    folders.Add(directFolder);
-                }
-            }
-        }
-
-        IReadOnlyList<Track> orderedDirect;
-        if (_folderPrefs.TryGetValue(MakeFolderOrderKey(rootId, normPath), out var prefs))
-        {
-            orderedDirect = prefs.SortMode == TrackSortMode.Custom
-                ? TrackSorter.ApplyCustomOrder(direct, prefs.CustomTrackOrder)
-                : TrackSorter.Sort(direct, prefs.SortMode, history);
-        }
-        else
-        {
-            orderedDirect = direct.OrderBy(t => t.FileName, StringComparer.CurrentCultureIgnoreCase).ToList();
-        }
-
-        return (
-            folders.OrderBy(f => f, StringComparer.CurrentCultureIgnoreCase).ToList(),
-            orderedDirect
-        );
+        var knownSnapshot = _cloudSync.GetKnownSubfoldersSnapshot(rootId);
+        var root = knownSnapshot is not null ? GetRoot(rootId) : null;
+        return _index.GetFolderContents(rootId, path, _folderPrefsSnapshot, history, knownSnapshot, root);
     }
 
-    /// <summary>Computes recursive track counts for each direct subfolder under (rootId, path) in a single pass.</summary>
-    public Dictionary<string, int> GetDirectSubfolderCounts(Guid rootId, string path)
-    {
-        string normPath = LibraryRoot.NormalizeFolderPath(path);
-        string prefix = string.IsNullOrEmpty(normPath) ? string.Empty : normPath + "/";
-        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
-        var snapshot = _tracks;
+    public Dictionary<string, int> GetDirectSubfolderCounts(Guid rootId, string path) =>
+        _index.GetDirectSubfolderCounts(rootId, path);
 
-        foreach (var track in snapshot)
-        {
-            if (track.RootId != rootId || !track.RelativePath.StartsWith(prefix, StringComparison.Ordinal)) continue;
-            string rest = track.RelativePath[prefix.Length..];
-            int slash = rest.IndexOf('/');
-            if (slash > 0)
-            {
-                string directFolder = rest[..slash];
-                counts.TryGetValue(directFolder, out int count);
-                counts[directFolder] = count + 1;
-            }
-        }
-
-        return counts;
-    }
-
-    /// <summary>Every song in a folder and its subfolders, respecting persisted folder sort/custom order when present.</summary>
     public IReadOnlyList<Track> GetTracksUnder(Guid rootId, string path) =>
         GetTracksUnder(rootId, path, null);
 
-    public IReadOnlyList<Track> GetTracksUnder(Guid rootId, string path, PlayHistoryStore? history)
-    {
-        string normPath = LibraryRoot.NormalizeFolderPath(path);
-        string prefix = string.IsNullOrEmpty(normPath) ? string.Empty : normPath + "/";
-        string rootPrefix = $"{rootId:D}:";
-        string selfKey = MakeFolderOrderKey(rootId, normPath);
-        string subKeyPrefix = string.IsNullOrEmpty(normPath)
-            ? rootPrefix
-            : $"{selfKey}/";
-
-        bool hasPrefsInTree = _folderPrefs.ContainsKey(selfKey) ||
-            _folderPrefs.Keys.Any(k => k.StartsWith(subKeyPrefix, StringComparison.Ordinal));
-
-        if (!hasPrefsInTree)
-        {
-            return _tracks
-                .Where(t => t.RootId == rootId && t.RelativePath.StartsWith(prefix, StringComparison.Ordinal))
-                .OrderBy(t => t.RelativePath, StringComparer.CurrentCultureIgnoreCase)
-                .ToList();
-        }
-
-        var result = new List<Track>();
-        CollectFolderTracksOrdered(rootId, normPath, history, result);
-        return result;
-    }
-
-    private void CollectFolderTracksOrdered(Guid rootId, string normPath, PlayHistoryStore? history, List<Track> output)
-    {
-        var (subfolders, directTracks) = GetFolderContents(rootId, normPath, history);
-        output.AddRange(directTracks);
-        foreach (string sub in subfolders)
-        {
-            string childPath = string.IsNullOrEmpty(normPath) ? sub : $"{normPath}/{sub}";
-            CollectFolderTracksOrdered(rootId, childPath, history, output);
-        }
-    }
+    public IReadOnlyList<Track> GetTracksUnder(Guid rootId, string path, PlayHistoryStore? history) =>
+        _index.GetTracksUnder(rootId, path, _folderPrefsSnapshot, history);
 
     public IReadOnlyList<Track> Search(string query) => Search(query, SearchField.Keyword);
 
-    public IReadOnlyList<Track> Search(string query, SearchField field)
-    {
-        string needle = query.Trim();
-        if (needle.Length == 0) return Array.Empty<Track>();
-
-        var compare = CultureInfo.CurrentCulture.CompareInfo;
-        const CompareOptions options = CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace;
-
-        return field switch
-        {
-            SearchField.Artist => _tracks.Where(t => compare.IndexOf(t.Artist, needle, options) >= 0).ToList(),
-            SearchField.Album => _tracks.Where(t => compare.IndexOf(t.Album, needle, options) >= 0).ToList(),
-            SearchField.Genre => _tracks.Where(t => t.Genre is not null && compare.IndexOf(t.Genre, needle, options) >= 0).ToList(),
-            _ => _tracks.Where(t =>
-                compare.IndexOf(t.Title, needle, options) >= 0 ||
-                compare.IndexOf(t.Artist, needle, options) >= 0 ||
-                compare.IndexOf(t.Album, needle, options) >= 0 ||
-                (t.Genre is not null && compare.IndexOf(t.Genre, needle, options) >= 0)).ToList()
-        };
-    }
+    public IReadOnlyList<Track> Search(string query, SearchField field) => _index.Search(query, field);
 
     // MARK: Favourites and Playlists
 
-    public bool IsFavourite(string id) => _favourites.Contains(id);
+    public bool IsFavourite(string id) => _playlistsStore.IsFavourite(id);
 
-    public TrackSortMode GetFavouritesSortMode() => _favouritesSortMode;
+    public TrackSortMode GetFavouritesSortMode() => _playlistsStore.GetFavouritesSortMode();
 
-    public IReadOnlyList<Track> GetFavouriteTracks(PlayHistoryStore? history = null)
-    {
-        var favTracks = _tracks.Where(t => _favourites.Contains(t.Id)).ToList();
-        if (_favouritesSortMode == TrackSortMode.Custom)
-        {
-            return _favouritesOrder.Count > 0
-                ? TrackSorter.ApplyCustomOrder(favTracks, _favouritesOrder)
-                : favTracks;
-        }
-        return TrackSorter.Sort(favTracks, _favouritesSortMode, history);
-    }
+    public IReadOnlyList<Track> GetFavouriteTracks(PlayHistoryStore? history = null) =>
+        _playlistsStore.GetFavouriteTracks(_index, history);
 
-    public void SetFavouritesSortMode(TrackSortMode mode, PlayHistoryStore? history = null)
-    {
-        _favouritesSortMode = mode;
-        if (mode != TrackSortMode.Custom)
-        {
-            _favouritesOrder = TrackSorter.Sort(_tracks.Where(t => _favourites.Contains(t.Id)), mode, history)
-                .Select(t => t.Id)
-                .ToList();
-        }
-        OnPropertyChanged(nameof(Favourites));
-        SavePlaylists();
-    }
+    public void SetFavouritesSortMode(TrackSortMode mode, PlayHistoryStore? history = null) =>
+        _playlistsStore.SetFavouritesSortMode(mode, _index, history);
 
-    public void MoveFavouriteTrack(int from, int to, PlayHistoryStore? history = null)
-    {
-        var current = GetFavouriteTracks(history).Select(t => t.Id).ToList();
-        if (from < 0 || from >= current.Count || to < 0 || to >= current.Count || from == to)
-        {
-            return;
-        }
-        string moved = current[from];
-        current.RemoveAt(from);
-        current.Insert(to, moved);
+    public void MoveFavouriteTrack(int from, int to, PlayHistoryStore? history = null) =>
+        _playlistsStore.MoveFavouriteTrack(from, to, _index, history);
 
-        _favouritesOrder = current;
-        _favouritesSortMode = TrackSortMode.Custom;
-        OnPropertyChanged(nameof(Favourites));
-        SavePlaylists();
-    }
+    public void ToggleFavourite(string id) => _playlistsStore.ToggleFavourite(id);
 
-    public void ToggleFavourite(string id)
-    {
-        if (!_favourites.Remove(id))
-        {
-            _favourites.Add(id);
-            if (!_favouritesOrder.Contains(id, StringComparer.Ordinal))
-            {
-                _favouritesOrder.Add(id);
-            }
-        }
-        else
-        {
-            _favouritesOrder.RemoveAll(x => x == id);
-        }
-        OnPropertyChanged(nameof(Favourites));
-        SavePlaylists();
-    }
+    public IReadOnlyList<Track> GetPlaylistTracks(Guid playlistId, PlayHistoryStore? history = null) =>
+        _playlistsStore.GetPlaylistTracks(playlistId, GetTracks, history);
 
-    public IReadOnlyList<Track> GetPlaylistTracks(Guid playlistId, PlayHistoryStore? history = null)
-    {
-        var pl = _playlists.FirstOrDefault(p => p.Id == playlistId);
-        if (pl is null) return Array.Empty<Track>();
-        var tracks = GetTracks(pl.TrackIds);
-        return pl.SortMode == TrackSortMode.Custom
-            ? tracks
-            : TrackSorter.Sort(tracks, pl.SortMode, history);
-    }
+    public void SetPlaylistSortMode(Guid playlistId, TrackSortMode mode, PlayHistoryStore? history = null) =>
+        _playlistsStore.SetPlaylistSortMode(playlistId, mode, GetTracks, id => _index.ById.ContainsKey(id), history);
 
-    public void SetPlaylistSortMode(Guid playlistId, TrackSortMode mode, PlayHistoryStore? history = null)
-    {
-        UpdatePlaylist(playlistId, pl =>
-        {
-            if (mode == TrackSortMode.Custom)
-            {
-                return pl with { SortMode = TrackSortMode.Custom };
-            }
+    public Guid CreatePlaylist(string name) => _playlistsStore.CreatePlaylist(name);
 
-            var resolved = TrackSorter.Sort(GetTracks(pl.TrackIds), mode, history).Select(t => t.Id).ToList();
-            var unresolved = pl.TrackIds.Where(id => !_byId.ContainsKey(id));
-            resolved.AddRange(unresolved);
-            return pl with { TrackIds = resolved, SortMode = mode };
-        });
-    }
+    public void RenamePlaylist(Guid id, string name) => _playlistsStore.RenamePlaylist(id, name);
 
-    public Guid CreatePlaylist(string name)
-    {
-        var playlist = new Playlist(Guid.NewGuid(), name.Trim(), new List<string>());
-        _playlists = [.. _playlists, playlist];
-        OnPropertyChanged(nameof(Playlists));
-        SavePlaylists();
-        return playlist.Id;
-    }
+    public void DeletePlaylist(Guid id) => _playlistsStore.DeletePlaylist(id);
 
-    public void RenamePlaylist(Guid id, string name)
-    {
-        string trimmed = name.Trim();
-        if (trimmed.Length == 0) return;
-        UpdatePlaylist(id, pl => pl with { Name = trimmed });
-    }
-
-    public void DeletePlaylist(Guid id)
-    {
-        _playlists = _playlists.Where(p => p.Id != id).ToList();
-        OnPropertyChanged(nameof(Playlists));
-        SavePlaylists();
-    }
-
-    public void AddToPlaylist(IEnumerable<string> ids, Guid playlistId)
-    {
-        var toAdd = ids.ToList();
-        if (toAdd.Count == 0) return;
-        UpdatePlaylist(playlistId, pl =>
-        {
-            var next = new List<string>(pl.TrackIds);
-            next.AddRange(toAdd);
-            return pl with { TrackIds = next };
-        });
-    }
+    public void AddToPlaylist(IEnumerable<string> ids, Guid playlistId) =>
+        _playlistsStore.AddToPlaylist(ids, playlistId);
 
     public void RemoveFromPlaylist(Guid playlistId, int index) =>
         RemoveFromPlaylist(playlistId, index, null);
 
-    public void RemoveFromPlaylist(Guid playlistId, int index, PlayHistoryStore? history)
-    {
-        UpdatePlaylist(playlistId, pl =>
-        {
-            List<string> next = pl.SortMode == TrackSortMode.Custom
-                ? new List<string>(pl.TrackIds)
-                : TrackSorter.Sort(GetTracks(pl.TrackIds), pl.SortMode, history)
-                    .Select(t => t.Id)
-                    .Concat(pl.TrackIds.Where(id => !_byId.ContainsKey(id)))
-                    .ToList();
-            if (index < 0 || index >= next.Count) return pl;
-            next.RemoveAt(index);
-            return pl with { TrackIds = next };
-        });
-    }
+    public void RemoveFromPlaylist(Guid playlistId, int index, PlayHistoryStore? history) =>
+        _playlistsStore.RemoveFromPlaylist(playlistId, index, GetTracks, id => _index.ById.ContainsKey(id), history);
 
-    public void RestorePlaylistTracks(Guid playlistId, IReadOnlyList<string> trackIds, TrackSortMode sortMode)
-    {
-        UpdatePlaylist(playlistId, pl => pl with
-        {
-            TrackIds = trackIds.ToList(),
-            SortMode = sortMode
-        });
-    }
+    public void RestorePlaylistTracks(Guid playlistId, IReadOnlyList<string> trackIds, TrackSortMode sortMode) =>
+        _playlistsStore.RestorePlaylistTracks(playlistId, trackIds, sortMode);
 
     public void MovePlaylistTrack(Guid playlistId, int from, int to) =>
         MovePlaylistTrack(playlistId, from, to, null);
 
-    public void MovePlaylistTrack(Guid playlistId, int from, int to, PlayHistoryStore? history)
+    public void MovePlaylistTrack(Guid playlistId, int from, int to, PlayHistoryStore? history) =>
+        _playlistsStore.MovePlaylistTrack(playlistId, from, to, GetTracks, history);
+
+    public void Dispose()
     {
-        UpdatePlaylist(playlistId, pl =>
+        _disposed = true;
+        _providerRegistry.Changed -= OnCloudProvidersChanged;
+        _cloudSync.CancelAll();
+
+        Timer? enrichTimer;
+        lock (_enrichmentFlushLock)
         {
-            List<string> next = pl.SortMode == TrackSortMode.Custom
-                ? new List<string>(pl.TrackIds)
-                : TrackSorter.Sort(GetTracks(pl.TrackIds), pl.SortMode, history).Select(t => t.Id).ToList();
+            enrichTimer = _enrichmentFlushTimer;
+            _enrichmentFlushTimer = null;
+        }
+        enrichTimer?.Dispose();
 
-            if (from < 0 || from >= next.Count || to < 0 || to >= next.Count || from == to)
-                return pl;
-
-            string item = next[from];
-            next.RemoveAt(from);
-            next.Insert(to, item);
-            return pl with { TrackIds = next, SortMode = TrackSortMode.Custom };
-        });
-    }
-
-    private void UpdatePlaylist(Guid id, Func<Playlist, Playlist> updater)
-    {
-        int index = _playlists.FindIndex(p => p.Id == id);
-        if (index < 0) return;
-        var updated = new List<Playlist>(_playlists);
-        updated[index] = updater(updated[index]);
-        _playlists = updated;
-        OnPropertyChanged(nameof(Playlists));
-        SavePlaylists();
+        MetadataProber.Dispose();
+        FlushPendingEnrichmentPublish(saveImmediately: false);
+        _persistence.Dispose();
     }
 }

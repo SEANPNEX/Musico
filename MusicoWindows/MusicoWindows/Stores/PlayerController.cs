@@ -28,10 +28,15 @@ public sealed class PlayerController : ObservableStore, IDisposable
     private readonly string _settingsPath;
     private readonly string _audioPrefsPath;
     private readonly CloudAudioCache _cloudCache;
-    private readonly GoogleDriveClient _googleDrive;
     private readonly CloudProviderRegistry _providerRegistry;
     private readonly ExtensionStore? _extensions;
+    private readonly bool _enableTicker;
+    private readonly object _tickerLock = new();
     private readonly Timer _ticker;
+    private bool _tickerRunning;
+    private readonly object _prefsLock = new();
+    private readonly DebouncedPersistence<EqSettings> _eqPersistence;
+    private readonly DebouncedPersistence<AudioPrefs> _audioPrefsPersistence;
 
     private Track? _currentTrack;
     private bool _isPlaying;
@@ -85,9 +90,10 @@ public sealed class PlayerController : ObservableStore, IDisposable
         string stateDir = Path.GetDirectoryName(settingsPath) ?? string.Empty;
         _audioPrefsPath = Path.Combine(stateDir, "audio_prefs.json");
         _cloudCache = cloudCache ?? new CloudAudioCache(Path.Combine(stateDir, "CloudCache"));
-        _googleDrive = googleDriveClient ?? new GoogleDriveClient();
+        _ = googleDriveClient;
         _providerRegistry = providerRegistry ?? library.CloudProviders;
         _extensions = extensions;
+        _enableTicker = enableTicker;
 
         _eq = Persistence.Load<EqSettings>(_settingsPath) ?? new EqSettings();
         _engine.ApplyEq(_eq);
@@ -99,6 +105,15 @@ public sealed class PlayerController : ObservableStore, IDisposable
             _isMuted = prefs.IsMuted;
         }
         ApplyEffectiveVolume();
+
+        _eqPersistence = new DebouncedPersistence<EqSettings>(
+            _settingsPath,
+            () => { lock (_prefsLock) return _eq.Clone(); },
+            TimeSpan.FromMilliseconds(300));
+        _audioPrefsPersistence = new DebouncedPersistence<AudioPrefs>(
+            _audioPrefsPath,
+            () => { lock (_prefsLock) return new AudioPrefs { Volume = _volume, IsMuted = _isMuted }; },
+            TimeSpan.FromMilliseconds(300));
 
         _engine.TrackEnded += OnEngineTrackEnded;
         _engine.PlaybackError += OnEnginePlaybackError;
@@ -117,8 +132,8 @@ public sealed class PlayerController : ObservableStore, IDisposable
             _smtc.PreviousRequested += OnSmtcPrevious;
         }
 
-        int periodMs = enableTicker ? (int)(TickIntervalSeconds * 1000) : Timeout.Infinite;
-        _ticker = new Timer(_ => InvokeOnUiContext(Tick), null, periodMs, periodMs);
+        // Start stopped; enable only while IsPlaying == true.
+        _ticker = new Timer(_ => InvokeOnUiContext(Tick), null, Timeout.Infinite, Timeout.Infinite);
     }
 
     public LibraryStore Library { get; }
@@ -126,7 +141,41 @@ public sealed class PlayerController : ObservableStore, IDisposable
     public PlayHistoryStore History { get; }
 
     public Track? CurrentTrack { get => _currentTrack; private set => SetProperty(ref _currentTrack, value); }
-    public bool IsPlaying { get => _isPlaying; private set => SetProperty(ref _isPlaying, value); }
+    public bool IsPlaying
+    {
+        get => _isPlaying;
+        private set
+        {
+            if (SetProperty(ref _isPlaying, value))
+            {
+                UpdateTickerState(value);
+            }
+        }
+    }
+
+    internal bool IsTickerRunning
+    {
+        get
+        {
+            lock (_tickerLock)
+            {
+                return _tickerRunning;
+            }
+        }
+    }
+
+    private void UpdateTickerState(bool playing)
+    {
+        if (!_enableTicker) return;
+        lock (_tickerLock)
+        {
+            if (_disposed) return;
+            if (playing == _tickerRunning) return;
+            _tickerRunning = playing;
+            int periodMs = playing ? (int)(TickIntervalSeconds * 1000) : Timeout.Infinite;
+            _ticker.Change(periodMs, periodMs);
+        }
+    }
     public bool IsLoadingCloud { get => _isLoadingCloud; private set => SetProperty(ref _isLoadingCloud, value); }
     public double DurationSeconds { get => _durationSeconds; private set => SetProperty(ref _durationSeconds, value); }
     public double CurrentTimeSeconds { get => _currentTimeSeconds; private set => SetProperty(ref _currentTimeSeconds, value); }
@@ -146,7 +195,14 @@ public sealed class PlayerController : ObservableStore, IDisposable
         set
         {
             float clamped = Math.Clamp(value, 0f, 1f);
-            if (!SetProperty(ref _volume, clamped)) return;
+            bool changed;
+            lock (_prefsLock)
+            {
+                changed = !EqualityComparer<float>.Default.Equals(_volume, clamped);
+                if (changed) _volume = clamped;
+            }
+            if (!changed) return;
+            OnPropertyChanged(nameof(Volume));
             ApplyEffectiveVolume();
             SaveAudioPrefs();
         }
@@ -157,7 +213,14 @@ public sealed class PlayerController : ObservableStore, IDisposable
         get => _isMuted;
         set
         {
-            if (!SetProperty(ref _isMuted, value)) return;
+            bool changed;
+            lock (_prefsLock)
+            {
+                changed = _isMuted != value;
+                if (changed) _isMuted = value;
+            }
+            if (!changed) return;
+            OnPropertyChanged(nameof(IsMuted));
             ApplyEffectiveVolume();
             SaveAudioPrefs();
         }
@@ -169,8 +232,12 @@ public sealed class PlayerController : ObservableStore, IDisposable
         set
         {
             ArgumentNullException.ThrowIfNull(value);
-            _eq = value.Clone();
-            _engine.ApplyEq(_eq);
+            EqSettings cloned = value.Clone();
+            lock (_prefsLock)
+            {
+                _eq = cloned;
+            }
+            _engine.ApplyEq(cloned);
             SaveEqSettings();
             OnPropertyChanged(nameof(Eq));
         }
@@ -182,14 +249,14 @@ public sealed class PlayerController : ObservableStore, IDisposable
 
     private void ApplyEffectiveVolume() => _engine.Volume = _isMuted ? 0f : _volume;
 
-    private void SaveEqSettings()
-    {
-        try { Persistence.Save(_eq, _settingsPath); } catch { /* ignore */ }
-    }
+    private void SaveEqSettings() => _eqPersistence.Schedule();
 
-    private void SaveAudioPrefs()
+    private void SaveAudioPrefs() => _audioPrefsPersistence.Schedule();
+
+    public void FlushSettings()
     {
-        try { Persistence.Save(new AudioPrefs { Volume = _volume, IsMuted = _isMuted }, _audioPrefsPath); } catch { /* ignore */ }
+        _eqPersistence.Flush();
+        _audioPrefsPersistence.Flush();
     }
 
     // MARK: Loading
@@ -1144,26 +1211,34 @@ public sealed class PlayerController : ObservableStore, IDisposable
 
     private void OnLibraryTracksRemoved(ISet<string> ids)
     {
-        bool currentRemoved = CurrentTrack is not null && ids.Contains(CurrentTrack.Id);
-        bool wasPlaying = IsPlaying || (IsLoadingCloud && _targetAutoplay);
-        Queues.RemoveTracks(ids);
-        History.RemoveTracks(ids);
-        if (currentRemoved) StartCurrent(autoplay: wasPlaying);
+        InvokeOnUiContext(() =>
+        {
+            if (_disposed) return;
+            bool currentRemoved = CurrentTrack is not null && ids.Contains(CurrentTrack.Id);
+            bool wasPlaying = IsPlaying || (IsLoadingCloud && _targetAutoplay);
+            Queues.RemoveTracks(ids);
+            History.RemoveTracks(ids);
+            if (currentRemoved) StartCurrent(autoplay: wasPlaying);
+        });
     }
 
     private void OnLibraryTracksMigrated(IReadOnlyDictionary<string, string> idMigrations)
     {
         if (idMigrations.Count == 0) return;
-        Queues.MigrateTracks(idMigrations);
-        History.MigrateTracks(idMigrations);
-        if (CurrentTrack is not null && idMigrations.TryGetValue(CurrentTrack.Id, out string? newId))
+        InvokeOnUiContext(() =>
         {
-            var migrated = Library.GetTrack(newId);
-            if (migrated is not null)
+            if (_disposed) return;
+            Queues.MigrateTracks(idMigrations);
+            History.MigrateTracks(idMigrations);
+            if (CurrentTrack is not null && idMigrations.TryGetValue(CurrentTrack.Id, out string? newId))
             {
-                CurrentTrack = migrated;
+                var migrated = Library.GetTrack(newId);
+                if (migrated is not null)
+                {
+                    CurrentTrack = migrated;
+                }
             }
-        }
+        });
     }
 
     private void OnLibraryTrackUpdated(Track updated)
@@ -1393,10 +1468,13 @@ public sealed class PlayerController : ObservableStore, IDisposable
 
     public void Shutdown()
     {
-        if (_disposed) return;
-        _disposed = true;
-
-        _ticker.Change(Timeout.Infinite, Timeout.Infinite);
+        lock (_tickerLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _tickerRunning = false;
+            _ticker.Change(Timeout.Infinite, Timeout.Infinite);
+        }
         _ticker.Dispose();
 
         CancelPendingCloudLoad();
@@ -1410,6 +1488,10 @@ public sealed class PlayerController : ObservableStore, IDisposable
 
         _engine.TrackEnded -= OnEngineTrackEnded;
         _engine.PlaybackError -= OnEnginePlaybackError;
+        if (Library.OnBeforeDeletingTracks == OnBeforeDeletingTracks) Library.OnBeforeDeletingTracks = null;
+        if (Library.OnTracksRemoved == OnLibraryTracksRemoved) Library.OnTracksRemoved = null;
+        if (Library.OnTracksMigrated == OnLibraryTracksMigrated) Library.OnTracksMigrated = null;
+        if (Library.OnFolderAdded == OnLibraryFolderAdded) Library.OnFolderAdded = null;
         Library.TrackUpdated -= OnLibraryTrackUpdated;
         Queues.QueuesChanged -= OnQueuesChanged;
         if (_smtc is not null)
@@ -1419,6 +1501,9 @@ public sealed class PlayerController : ObservableStore, IDisposable
             _smtc.NextRequested -= OnSmtcNext;
             _smtc.PreviousRequested -= OnSmtcPrevious;
         }
+
+        _eqPersistence.Dispose();
+        _audioPrefsPersistence.Dispose();
 
         _engine.Unload();
         IsPlaying = false;

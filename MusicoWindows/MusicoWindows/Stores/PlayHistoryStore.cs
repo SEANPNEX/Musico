@@ -10,7 +10,7 @@ public sealed record TopAlbumStat(string Album, string Artist, int PlayCount, in
 /// <summary>
 /// How often and how recently each song was played, for the Stats view.
 /// </summary>
-public sealed class PlayHistoryStore : ObservableStore
+public sealed class PlayHistoryStore : ObservableStore, IDisposable
 {
     private sealed class HistoryFile
     {
@@ -23,6 +23,8 @@ public sealed class PlayHistoryStore : ObservableStore
     public const int StaleAfterDays = 30;
 
     private readonly string _filePath;
+    private readonly object _stateLock = new();
+    private readonly DebouncedPersistence<HistoryFile> _persistence;
     private readonly Dictionary<string, PlayHistoryEntry> _entries;
     private int _totalPlays;
     private double _totalSeconds;
@@ -44,28 +46,36 @@ public sealed class PlayHistoryStore : ObservableStore
         }
         _totalPlays = file?.TotalPlays ?? 0;
         _totalSeconds = file?.TotalSeconds ?? 0;
+        _persistence = new DebouncedPersistence<HistoryFile>(
+            _filePath,
+            CreateSnapshot,
+            TimeSpan.FromMilliseconds(300));
+    }
+
+    private HistoryFile CreateSnapshot()
+    {
+        lock (_stateLock)
+        {
+            return new HistoryFile
+            {
+                Entries = new Dictionary<string, PlayHistoryEntry>(_entries),
+                TotalPlays = _totalPlays,
+                TotalSeconds = _totalSeconds
+            };
+        }
     }
 
     public IReadOnlyDictionary<string, PlayHistoryEntry> Entries => _entries;
-    public int TotalPlays { get => _totalPlays; private set => SetProperty(ref _totalPlays, value); }
-    public double TotalSeconds { get => _totalSeconds; private set => SetProperty(ref _totalSeconds, value); }
+    public int TotalPlays { get { lock (_stateLock) return _totalPlays; } }
+    public double TotalSeconds { get { lock (_stateLock) return _totalSeconds; } }
 
-    public void Save()
-    {
-        try
-        {
-            Persistence.Save(new HistoryFile
-            {
-                Entries = _entries,
-                TotalPlays = _totalPlays,
-                TotalSeconds = _totalSeconds
-            }, _filePath);
-        }
-        catch
-        {
-            // Best-effort persistence.
-        }
-    }
+    public void Save() => _persistence.SaveNow();
+
+    public void Flush() => _persistence.Flush();
+
+    public void Dispose() => _persistence.Dispose();
+
+    private void ScheduleSave() => _persistence.Schedule();
 
     private static bool IsExcludedId(string? id) =>
         string.IsNullOrWhiteSpace(id) || Track.HasEphemeralIdPrefix(id);
@@ -80,11 +90,15 @@ public sealed class PlayHistoryStore : ObservableStore
     {
         if (IsExcludedId(id)) return;
         var timestamp = now ?? DateTimeOffset.UtcNow;
-        int prevCount = _entries.TryGetValue(id, out var existing) ? existing.Count : 0;
-        _entries[id] = new PlayHistoryEntry(prevCount + 1, timestamp);
-        TotalPlays = _totalPlays + 1;
+        lock (_stateLock)
+        {
+            int prevCount = _entries.TryGetValue(id, out var existing) ? existing.Count : 0;
+            _entries[id] = new PlayHistoryEntry(prevCount + 1, timestamp);
+            _totalPlays++;
+        }
+        OnPropertyChanged(nameof(TotalPlays));
         OnPropertyChanged(nameof(Entries));
-        Save();
+        ScheduleSave();
     }
 
     public void MarkStarted(Track track, DateTimeOffset? now = null)
@@ -98,10 +112,13 @@ public sealed class PlayHistoryStore : ObservableStore
     {
         if (IsExcludedId(id)) return;
         var timestamp = now ?? DateTimeOffset.UtcNow;
-        int prevCount = _entries.TryGetValue(id, out var existing) ? existing.Count : 0;
-        _entries[id] = new PlayHistoryEntry(prevCount, timestamp);
+        lock (_stateLock)
+        {
+            int prevCount = _entries.TryGetValue(id, out var existing) ? existing.Count : 0;
+            _entries[id] = new PlayHistoryEntry(prevCount, timestamp);
+        }
         OnPropertyChanged(nameof(Entries));
-        Save();
+        ScheduleSave();
     }
 
     /// <summary>Adds listening time in memory; callers flush with Save().</summary>
@@ -109,57 +126,88 @@ public sealed class PlayHistoryStore : ObservableStore
     {
         if (seconds <= 0 || !double.IsFinite(seconds)) return;
         if (track is not null && (track.IsEphemeral || IsExcludedId(track.Id))) return;
-        TotalSeconds = _totalSeconds + seconds;
+        lock (_stateLock)
+        {
+            _totalSeconds += seconds;
+        }
+        OnPropertyChanged(nameof(TotalSeconds));
     }
 
     public void RemoveTracks(ISet<string> ids)
     {
         bool changed = false;
-        foreach (string id in ids)
+        lock (_stateLock)
         {
-            if (_entries.Remove(id)) changed = true;
+            foreach (string id in ids)
+            {
+                if (_entries.Remove(id)) changed = true;
+            }
         }
         if (!changed) return;
         OnPropertyChanged(nameof(Entries));
-        Save();
+        ScheduleSave();
     }
 
     public void MigrateTracks(IReadOnlyDictionary<string, string> idMigrations)
     {
         if (idMigrations.Count == 0) return;
         bool changed = false;
-        foreach (var kvp in idMigrations)
+        lock (_stateLock)
         {
-            if (_entries.Remove(kvp.Key, out var entry))
+            foreach (var kvp in idMigrations)
             {
-                if (_entries.TryGetValue(kvp.Value, out var existing))
+                if (_entries.Remove(kvp.Key, out var entry))
                 {
-                    _entries[kvp.Value] = new PlayHistoryEntry(
-                        existing.Count + entry.Count,
-                        existing.LastPlayedUtc >= entry.LastPlayedUtc ? existing.LastPlayedUtc : entry.LastPlayedUtc);
+                    if (_entries.TryGetValue(kvp.Value, out var existing))
+                    {
+                        _entries[kvp.Value] = new PlayHistoryEntry(
+                            existing.Count + entry.Count,
+                            existing.LastPlayedUtc >= entry.LastPlayedUtc ? existing.LastPlayedUtc : entry.LastPlayedUtc);
+                    }
+                    else
+                    {
+                        _entries[kvp.Value] = entry;
+                    }
+                    changed = true;
                 }
-                else
-                {
-                    _entries[kvp.Value] = entry;
-                }
-                changed = true;
             }
         }
         if (!changed) return;
         OnPropertyChanged(nameof(Entries));
-        Save();
+        ScheduleSave();
     }
 
-    public int GetCount(string id) => _entries.TryGetValue(id, out var entry) ? entry.Count : 0;
+    public int GetCount(string id)
+    {
+        lock (_stateLock)
+        {
+            return _entries.TryGetValue(id, out var entry) ? entry.Count : 0;
+        }
+    }
 
-    public DateTimeOffset? GetLastPlayed(string id) => _entries.TryGetValue(id, out var entry) ? entry.LastPlayedUtc : null;
+    public DateTimeOffset? GetLastPlayed(string id)
+    {
+        lock (_stateLock)
+        {
+            return _entries.TryGetValue(id, out var entry) ? entry.LastPlayedUtc : null;
+        }
+    }
+
+    private Dictionary<string, PlayHistoryEntry> SnapshotEntries()
+    {
+        lock (_stateLock)
+        {
+            return new Dictionary<string, PlayHistoryEntry>(_entries);
+        }
+    }
 
     private IEnumerable<(Track Track, PlayHistoryEntry Entry)> Started(IEnumerable<Track> tracks)
     {
+        var snapshot = SnapshotEntries();
         foreach (var track in tracks)
         {
             if (track.IsEphemeral || IsExcludedId(track.Id)) continue;
-            if (_entries.TryGetValue(track.Id, out var entry))
+            if (snapshot.TryGetValue(track.Id, out var entry))
             {
                 yield return (track, entry);
             }
@@ -189,8 +237,13 @@ public sealed class PlayHistoryStore : ObservableStore
             .Select(x => x.Track)
             .ToList();
 
-    public IReadOnlyList<Track> NeverPlayed(IEnumerable<Track> tracks) =>
-        tracks.Where(t => !t.IsEphemeral && !IsExcludedId(t.Id) && GetCount(t.Id) == 0).ToList();
+    public IReadOnlyList<Track> NeverPlayed(IEnumerable<Track> tracks)
+    {
+        var snapshot = SnapshotEntries();
+        return tracks
+            .Where(t => !t.IsEphemeral && !IsExcludedId(t.Id) && (!snapshot.TryGetValue(t.Id, out var e) || e.Count == 0))
+            .ToList();
+    }
 
     public IReadOnlyList<Track> NotPlayedLately(IEnumerable<Track> tracks, DateTimeOffset? now = null)
     {
@@ -206,13 +259,15 @@ public sealed class PlayHistoryStore : ObservableStore
     {
         if (limit <= 0) return Array.Empty<TopArtistStat>();
 
+        var snapshot = SnapshotEntries();
         var grouped = new Dictionary<string, (int PlayCount, int TrackCount, DateTimeOffset LastPlayed, string? ArtworkKey)>(StringComparer.Ordinal);
         foreach (var track in tracks)
         {
             if (track.IsEphemeral || IsExcludedId(track.Id)) continue;
             string artist = string.IsNullOrWhiteSpace(track.Artist) ? "Unknown Artist" : track.Artist;
-            int count = GetCount(track.Id);
-            DateTimeOffset last = count > 0 ? (GetLastPlayed(track.Id) ?? DateTimeOffset.MinValue) : DateTimeOffset.MinValue;
+            snapshot.TryGetValue(track.Id, out var entry);
+            int count = entry?.Count ?? 0;
+            DateTimeOffset last = count > 0 ? entry!.LastPlayedUtc : DateTimeOffset.MinValue;
 
             if (grouped.TryGetValue(artist, out var acc))
             {
@@ -242,6 +297,7 @@ public sealed class PlayHistoryStore : ObservableStore
     {
         if (limit <= 0) return Array.Empty<TopAlbumStat>();
 
+        var snapshot = SnapshotEntries();
         var grouped = new Dictionary<string, (string Album, string Artist, int PlayCount, int TrackCount, DateTimeOffset LastPlayed, string? ArtworkKey)>(StringComparer.Ordinal);
         foreach (var track in tracks)
         {
@@ -252,8 +308,9 @@ public sealed class PlayHistoryStore : ObservableStore
                 : track.AlbumArtist;
             string key = $"{albumArtist}\u001F{album}";
 
-            int count = GetCount(track.Id);
-            DateTimeOffset last = count > 0 ? (GetLastPlayed(track.Id) ?? DateTimeOffset.MinValue) : DateTimeOffset.MinValue;
+            snapshot.TryGetValue(track.Id, out var entry);
+            int count = entry?.Count ?? 0;
+            DateTimeOffset last = count > 0 ? entry!.LastPlayedUtc : DateTimeOffset.MinValue;
 
             if (grouped.TryGetValue(key, out var acc))
             {
@@ -283,13 +340,14 @@ public sealed class PlayHistoryStore : ObservableStore
 
     public double GetPlayedLibraryFraction(IEnumerable<Track> tracks)
     {
+        var snapshot = SnapshotEntries();
         int total = 0;
         int played = 0;
         foreach (var track in tracks)
         {
             if (track.IsEphemeral || IsExcludedId(track.Id)) continue;
             total++;
-            if (GetCount(track.Id) > 0) played++;
+            if (snapshot.TryGetValue(track.Id, out var entry) && entry.Count > 0) played++;
         }
         return total == 0 ? 0.0 : (double)played / total;
     }

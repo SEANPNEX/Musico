@@ -316,7 +316,7 @@ public sealed class V1112FeaturesTests
         Assert.Equal(RootKind.CloudGoogleDrive, driveTracking!.CloudKind);
 
         // Editing tracking URL updates both LibraryStore and .musico-cloud.json on disk.
-        store.UpdateCloudTrackingAddress(
+        await store.UpdateCloudTrackingAddressAsync(
             parentRoot.Id,
             "BetaMix",
             "https://drive.google.com/drive/folders/gdEditedDest1?usp=sharing",

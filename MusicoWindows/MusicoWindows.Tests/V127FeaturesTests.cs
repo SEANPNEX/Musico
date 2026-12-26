@@ -782,7 +782,7 @@ public sealed class V127FeaturesTests : IDisposable
         var trackedRoot = lib.GetRoot(LibraryRoot.AppFolderId)!;
         Assert.NotNull(lib.GetCloudTracking(trackedRoot.Id, "TrackedFolder"));
 
-        lib.UpdateCloudTrackingAddress(
+        await lib.UpdateCloudTrackingAddressAsync(
             trackedRoot.Id,
             "TrackedFolder",
             "https://shared.example.test/list/1",

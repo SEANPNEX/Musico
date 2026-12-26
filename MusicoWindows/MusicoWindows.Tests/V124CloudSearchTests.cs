@@ -616,6 +616,7 @@ public sealed class V124CloudSearchTests : IDisposable
         Assert.Null(lib.GetTrack(eph2.Id));
 
         // Reload LibraryStore from disk: eph1 persisted cleanly
+        lib.Flush();
         var reloadedLib = new LibraryStore(stateDir, musicDir, new StubMetadataReader(), artwork);
         Assert.Single(reloadedLib.Tracks);
         Assert.True(reloadedLib.GetTrack(eph1.Id)?.IsEphemeral == true);
@@ -624,6 +625,7 @@ public sealed class V124CloudSearchTests : IDisposable
         // Drop queue referencing eph1 -> auto-pruned from memory & disk
         queues.Delete(queues.ActiveId);
         Assert.Null(lib.GetTrack(eph1.Id));
+        lib.Flush();
         var reloadedAfterDrop = new LibraryStore(stateDir, musicDir, new StubMetadataReader(), artwork);
         Assert.Null(reloadedAfterDrop.GetTrack(eph1.Id));
 

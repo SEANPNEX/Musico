@@ -185,6 +185,7 @@ public sealed class LibraryStoreTests
         first.ToggleFavourite(id);
         var pl = first.CreatePlaylist("Mix");
         first.AddToPlaylist([id, id], pl);
+        first.Flush();
 
         var second = MakeStore();
         Assert.Equal(first.Tracks, second.Tracks);
@@ -220,6 +221,7 @@ public sealed class LibraryStoreTests
         Assert.Empty(store.Roots);
         Assert.Empty(store.Tracks);
         Assert.True(store.AppFolderRemoved);
+        store.Flush();
 
         var relaunched = MakeStore(appFolderRemovable: true);
         await relaunched.RescanAsync();
@@ -332,6 +334,7 @@ public sealed class LibraryStoreTests
         Assert.True(store.IsFavourite(track.Id));
 
         // Re-instantiate store to verify cloud root persists across restarts.
+        store.Flush();
         var reloaded = new LibraryStore(
             _stateDir,
             _musicDir,
@@ -388,6 +391,7 @@ public sealed class LibraryStoreTests
         // Rescan & fresh store reload keep "A" excluded.
         await store.RescanAsync();
         Assert.Equal(["AB/sibling.mp3", "root.mp3"], store.Tracks.Select(t => t.RelativePath).OrderBy(x => x));
+        store.Flush();
 
         var reloaded = MakeStore();
         await reloaded.RescanAsync();
@@ -760,6 +764,7 @@ public sealed class LibraryStoreTests
         // Batch edit Album only keeps previously updated Artist.
         int countAlbum = await store.BatchUpdateTrackMetadataAsync([t1.Id, t2.Id], artist: null, album: "Unified Album");
         Assert.Equal(2, countAlbum);
+        store.Flush();
 
         var reloaded = new LibraryStore(stateDir, musicDir, reader, artwork);
         var r1 = reloaded.GetTrack(t1.Id)!;

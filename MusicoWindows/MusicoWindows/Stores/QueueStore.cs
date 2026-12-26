@@ -6,7 +6,7 @@ namespace MusicoWindows.Stores;
 /// <summary>
 /// The set of play queues and which one is active. There is always at least one queue.
 /// </summary>
-public sealed class QueueStore : ObservableStore
+public sealed class QueueStore : ObservableStore, IDisposable
 {
     private sealed class QueueFile
     {
@@ -15,6 +15,8 @@ public sealed class QueueStore : ObservableStore
     }
 
     private readonly string _filePath;
+    private readonly object _stateLock = new();
+    private readonly DebouncedPersistence<QueueFile> _persistence;
     private List<PlayQueue> _queues;
     private Guid _activeId;
     private Guid _viewedId;
@@ -35,23 +37,71 @@ public sealed class QueueStore : ObservableStore
             _activeId = first.Id;
         }
         _viewedId = _activeId;
+        _persistence = new DebouncedPersistence<QueueFile>(
+            _filePath,
+            CreateSnapshot,
+            TimeSpan.FromMilliseconds(300));
+    }
+
+    private QueueFile CreateSnapshot()
+    {
+        lock (_stateLock)
+        {
+            return new QueueFile
+            {
+                Queues = _queues.Select(q => q.Clone()).ToList(),
+                ActiveId = _activeId
+            };
+        }
     }
 
     public event Action? QueuesChanged;
 
-    public IReadOnlyList<PlayQueue> Queues => _queues;
-    public Guid ActiveId => _activeId;
-    public PlayQueue Active => _queues.FirstOrDefault(q => q.Id == _activeId) ?? _queues[0];
-    public Guid ViewedQueueId => _viewedId;
-    public PlayQueue Viewed => _queues.FirstOrDefault(q => q.Id == _viewedId) ?? Active;
+    public IReadOnlyList<PlayQueue> Queues
+    {
+        get { lock (_stateLock) return _queues.ToArray(); }
+    }
 
-    public PlayQueue? GetById(Guid id) => _queues.FirstOrDefault(q => q.Id == id);
+    public Guid ActiveId
+    {
+        get { lock (_stateLock) return _activeId; }
+    }
+
+    public PlayQueue Active
+    {
+        get { lock (_stateLock) return _queues.FirstOrDefault(q => q.Id == _activeId) ?? _queues[0]; }
+    }
+
+    public Guid ViewedQueueId
+    {
+        get { lock (_stateLock) return _viewedId; }
+    }
+
+    public PlayQueue Viewed
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _queues.FirstOrDefault(q => q.Id == _viewedId)
+                       ?? (_queues.FirstOrDefault(q => q.Id == _activeId) ?? _queues[0]);
+            }
+        }
+    }
+
+    public PlayQueue? GetById(Guid id)
+    {
+        lock (_stateLock) return _queues.FirstOrDefault(q => q.Id == id);
+    }
 
     public void SelectViewedQueue(Guid id)
     {
-        if (_queues.All(q => q.Id != id)) return;
-        if (_viewedId == id) return;
-        _viewedId = id;
+        lock (_stateLock)
+        {
+            if (_queues.All(q => q.Id != id)) return;
+            if (_viewedId == id) return;
+            _viewedId = id;
+        }
         OnPropertyChanged(nameof(ViewedQueueId));
         OnPropertyChanged(nameof(Viewed));
     }
@@ -59,13 +109,16 @@ public sealed class QueueStore : ObservableStore
     public HashSet<string> GetAllReferencedTrackIds()
     {
         var ids = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var q in _queues)
+        lock (_stateLock)
         {
-            foreach (string id in q.TrackIds)
+            foreach (var q in _queues)
             {
-                if (!string.IsNullOrWhiteSpace(id))
+                foreach (string id in q.TrackIds)
                 {
-                    ids.Add(id);
+                    if (!string.IsNullOrWhiteSpace(id))
+                    {
+                        ids.Add(id);
+                    }
                 }
             }
         }
@@ -79,34 +132,33 @@ public sealed class QueueStore : ObservableStore
         return q.Length > 0 ? $"Search ({ext}): {q}" : $"Search ({ext})";
     }
 
-    public void Save()
-    {
-        try
-        {
-            Persistence.Save(new QueueFile
-            {
-                Queues = _queues,
-                ActiveId = _activeId
-            }, _filePath);
-        }
-        catch
-        {
-            // Best-effort persistence.
-        }
-    }
+    public void Save() => _persistence.SaveNow();
+
+    public void Flush() => _persistence.Flush();
+
+    public void Dispose() => _persistence.Dispose();
+
+    private void ScheduleSave() => _persistence.Schedule();
 
     public void Update(Guid id, Action<PlayQueue> action)
     {
-        var queue = _queues.FirstOrDefault(q => q.Id == id);
-        if (queue is null) return;
-        action(queue);
-        Save();
+        bool isActive;
+        bool isViewed;
+        lock (_stateLock)
+        {
+            var queue = _queues.FirstOrDefault(q => q.Id == id);
+            if (queue is null) return;
+            action(queue);
+            isActive = id == _activeId;
+            isViewed = id == _viewedId;
+        }
+        ScheduleSave();
         OnPropertyChanged(nameof(Queues));
-        if (id == _activeId)
+        if (isActive)
         {
             OnPropertyChanged(nameof(Active));
         }
-        if (id == _viewedId)
+        if (isViewed)
         {
             OnPropertyChanged(nameof(Viewed));
         }
@@ -118,7 +170,10 @@ public sealed class QueueStore : ObservableStore
     /// <summary>Records the playback position in memory without writing to disk; flush via Save().</summary>
     public void SetActivePosition(double seconds)
     {
-        Active.PositionSeconds = seconds;
+        lock (_stateLock)
+        {
+            Active.PositionSeconds = seconds;
+        }
     }
 
     public static string FormatSearchQueueName(SearchField field, string query)
@@ -147,55 +202,72 @@ public sealed class QueueStore : ObservableStore
             title = "Queue";
         }
 
-        var existing = _queues.FirstOrDefault(q => string.Equals(q.Name, title, StringComparison.Ordinal));
-        if (existing is not null)
+        bool existingMatched = false;
+        bool wasActive = false;
+        bool activeChanged = false;
+        bool isActive = false;
+        bool isViewed = false;
+        Guid resultId;
+
+        lock (_stateLock)
         {
-            bool wasActive = existing.Id == _activeId;
-            existing.Replace(trackIds, startAt);
-            if (shuffle is bool s)
+            var existing = _queues.FirstOrDefault(q => string.Equals(q.Name, title, StringComparison.Ordinal));
+            if (existing is not null)
             {
-                existing.SetShuffle(s);
-            }
+                existingMatched = true;
+                wasActive = existing.Id == _activeId;
+                existing.Replace(trackIds, startAt);
+                if (shuffle is bool s)
+                {
+                    existing.SetShuffle(s);
+                }
 
-            if (activate && _activeId != existing.Id)
-            {
-                _activeId = existing.Id;
-                OnPropertyChanged(nameof(ActiveId));
-            }
+                if (activate && _activeId != existing.Id)
+                {
+                    _activeId = existing.Id;
+                    activeChanged = true;
+                }
 
-            Save();
-            OnPropertyChanged(nameof(Queues));
-            if (_activeId == existing.Id)
-            {
-                OnPropertyChanged(nameof(Active));
+                isActive = _activeId == existing.Id;
+                isViewed = _viewedId == existing.Id;
+                resultId = existing.Id;
             }
-            if (_viewedId == existing.Id)
+            else
             {
-                OnPropertyChanged(nameof(Viewed));
+                var queue = new PlayQueue(title);
+                queue.Replace(trackIds, startAt);
+                if (shuffle is bool shuf)
+                {
+                    queue.SetShuffle(shuf);
+                }
+                _queues = [.. _queues, queue];
+
+                if (activate)
+                {
+                    _activeId = queue.Id;
+                    activeChanged = true;
+                    isActive = true;
+                }
+                resultId = queue.Id;
             }
-            QueuesChanged?.Invoke();
-            return (existing.Id, wasActive);
         }
 
-        var queue = new PlayQueue(title);
-        queue.Replace(trackIds, startAt);
-        if (shuffle is bool shuf)
+        ScheduleSave();
+        if (activeChanged)
         {
-            queue.SetShuffle(shuf);
-        }
-        _queues = [.. _queues, queue];
-
-        if (activate)
-        {
-            _activeId = queue.Id;
             OnPropertyChanged(nameof(ActiveId));
+        }
+        OnPropertyChanged(nameof(Queues));
+        if (isActive)
+        {
             OnPropertyChanged(nameof(Active));
         }
-
-        Save();
-        OnPropertyChanged(nameof(Queues));
+        if (existingMatched && isViewed)
+        {
+            OnPropertyChanged(nameof(Viewed));
+        }
         QueuesChanged?.Invoke();
-        return (queue.Id, false);
+        return (resultId, wasActive);
     }
 
     public void SortQueue(Guid id, TrackSortMode mode, LibraryStore library, PlayHistoryStore history)
@@ -211,34 +283,42 @@ public sealed class QueueStore : ObservableStore
 
     public Guid AddQueue(string? name, IReadOnlyList<string> trackIds, int startAt = 0, bool activate = false)
     {
-        string title = name?.Trim() ?? string.Empty;
-        if (title.Length == 0)
+        PlayQueue queue;
+        lock (_stateLock)
         {
-            var used = new HashSet<string>(_queues.Select(q => q.Name), StringComparer.Ordinal);
-            for (int n = 1; ; n++)
+            string title = name?.Trim() ?? string.Empty;
+            if (title.Length == 0)
             {
-                string candidate = $"Queue {n}";
-                if (!used.Contains(candidate))
+                var used = new HashSet<string>(_queues.Select(q => q.Name), StringComparer.Ordinal);
+                for (int n = 1; ; n++)
                 {
-                    title = candidate;
-                    break;
+                    string candidate = $"Queue {n}";
+                    if (!used.Contains(candidate))
+                    {
+                        title = candidate;
+                        break;
+                    }
                 }
+            }
+
+            queue = new PlayQueue(title);
+            if (trackIds.Count > 0)
+            {
+                queue.Replace(trackIds, startAt);
+            }
+            _queues = [.. _queues, queue];
+            if (activate)
+            {
+                _activeId = queue.Id;
             }
         }
 
-        var queue = new PlayQueue(title);
-        if (trackIds.Count > 0)
-        {
-            queue.Replace(trackIds, startAt);
-        }
-        _queues = [.. _queues, queue];
+        ScheduleSave();
         if (activate)
         {
-            _activeId = queue.Id;
             OnPropertyChanged(nameof(ActiveId));
             OnPropertyChanged(nameof(Active));
         }
-        Save();
         OnPropertyChanged(nameof(Queues));
         QueuesChanged?.Invoke();
         return queue.Id;
@@ -254,39 +334,55 @@ public sealed class QueueStore : ObservableStore
     /// <summary>Deletes a queue. The last remaining queue cannot be deleted.</summary>
     public void Delete(Guid id)
     {
-        if (_queues.Count <= 1) return;
-        int index = _queues.FindIndex(q => q.Id == id);
-        if (index < 0) return;
-
-        var updated = new List<PlayQueue>(_queues);
-        updated.RemoveAt(index);
-        _queues = updated;
-
-        if (_activeId == id)
+        bool activeChanged = false;
+        bool viewedChanged = false;
+        lock (_stateLock)
         {
-            _activeId = _queues[Math.Min(index, _queues.Count - 1)].Id;
+            if (_queues.Count <= 1) return;
+            int index = _queues.FindIndex(q => q.Id == id);
+            if (index < 0) return;
+
+            var updated = new List<PlayQueue>(_queues);
+            updated.RemoveAt(index);
+            _queues = updated;
+
+            if (_activeId == id)
+            {
+                _activeId = _queues[Math.Min(index, _queues.Count - 1)].Id;
+                activeChanged = true;
+            }
+
+            if (_viewedId == id)
+            {
+                _viewedId = _queues[Math.Min(index, _queues.Count - 1)].Id;
+                viewedChanged = true;
+            }
+        }
+
+        ScheduleSave();
+        if (activeChanged)
+        {
             OnPropertyChanged(nameof(ActiveId));
             OnPropertyChanged(nameof(Active));
         }
-
-        if (_viewedId == id)
+        if (viewedChanged)
         {
-            _viewedId = _queues[Math.Min(index, _queues.Count - 1)].Id;
             OnPropertyChanged(nameof(ViewedQueueId));
             OnPropertyChanged(nameof(Viewed));
         }
-
-        Save();
         OnPropertyChanged(nameof(Queues));
         QueuesChanged?.Invoke();
     }
 
     public void SetActive(Guid id)
     {
-        if (_queues.All(q => q.Id != id)) return;
-        if (_activeId == id) return;
-        _activeId = id;
-        Save();
+        lock (_stateLock)
+        {
+            if (_queues.All(q => q.Id != id)) return;
+            if (_activeId == id) return;
+            _activeId = id;
+        }
+        ScheduleSave();
         OnPropertyChanged(nameof(ActiveId));
         OnPropertyChanged(nameof(Active));
     }
@@ -295,13 +391,16 @@ public sealed class QueueStore : ObservableStore
     public void RemoveTracks(ISet<string> ids)
     {
         if (ids.Count == 0) return;
-        foreach (var q in _queues)
+        lock (_stateLock)
         {
-            var valid = new HashSet<string>(q.TrackIds);
-            valid.ExceptWith(ids);
-            q.RemoveTracksNotIn(valid);
+            foreach (var q in _queues)
+            {
+                var valid = new HashSet<string>(q.TrackIds);
+                valid.ExceptWith(ids);
+                q.RemoveTracksNotIn(valid);
+            }
         }
-        Save();
+        ScheduleSave();
         OnPropertyChanged(nameof(Queues));
         OnPropertyChanged(nameof(Active));
         OnPropertyChanged(nameof(Viewed));
@@ -313,15 +412,18 @@ public sealed class QueueStore : ObservableStore
     {
         if (idMigrations.Count == 0) return;
         bool changed = false;
-        foreach (var q in _queues)
+        lock (_stateLock)
         {
-            if (q.MigrateTrackIds(idMigrations))
+            foreach (var q in _queues)
             {
-                changed = true;
+                if (q.MigrateTrackIds(idMigrations))
+                {
+                    changed = true;
+                }
             }
         }
         if (!changed) return;
-        Save();
+        ScheduleSave();
         OnPropertyChanged(nameof(Queues));
         OnPropertyChanged(nameof(Active));
         OnPropertyChanged(nameof(Viewed));

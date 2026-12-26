@@ -443,11 +443,4 @@ public sealed class TagLibMetadataReader : IMetadataReader
             return false;
         }
     }
-
-    private static string? Clean(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value)) return null;
-        string trimmed = value.Trim();
-        return trimmed.Length == 0 ? null : trimmed;
-    }
 }

@@ -45,6 +45,7 @@ public sealed class PlayHistoryStoreTests
         Assert.Equal(1, store.TotalPlays);
 
         store.MarkStarted(all[0].Id, _now.AddMinutes(1));
+        store.Flush();
         Assert.Equal(1, store.GetCount(all[0].Id));
         Assert.Equal(_now.AddMinutes(1), new PlayHistoryStore(_dir).GetLastPlayed(all[0].Id));
     }
@@ -103,6 +104,7 @@ public sealed class PlayHistoryStoreTests
         store.RecordPlay("x", _now);
         store.RecordPlay("y", _now);
         store.RemoveTracks(new HashSet<string> { "x" });
+        store.Flush();
 
         Assert.Equal(0, store.GetCount("x"));
         Assert.Equal(1, store.GetCount("y"));

@@ -369,6 +369,7 @@ public sealed class AudioEngine : IAudioEngine
     public void Seek(double seconds)
     {
         bool fireEnded = false;
+        WaveOutEvent? waveOutToStop = null;
         lock (_lock)
         {
             if (_reader is null) return;
@@ -378,7 +379,7 @@ public sealed class AudioEngine : IAudioEngine
             if (duration > 0 && target >= duration && _waveOut?.PlaybackState == PlaybackState.Playing)
             {
                 _generation++;
-                _waveOut.Stop();
+                waveOutToStop = _waveOut;
                 _reader.CurrentTime = _reader.TotalTime;
                 fireEnded = true;
             }
@@ -386,6 +387,11 @@ public sealed class AudioEngine : IAudioEngine
             {
                 _reader.CurrentTime = TimeSpan.FromSeconds(target);
             }
+        }
+
+        if (waveOutToStop is not null)
+        {
+            try { waveOutToStop.Stop(); } catch { /* ignore */ }
         }
 
         if (fireEnded)

@@ -88,6 +88,8 @@ public static class FolderScanner
 
                 if (entry is DirectoryInfo subDir)
                 {
+                    if ((subDir.Attributes & FileAttributes.ReparsePoint) != 0 || subDir.LinkTarget is not null)
+                        continue;
                     stack.Push(subDir);
                 }
                 else if (entry is FileInfo file && IsAudio(file.Name))

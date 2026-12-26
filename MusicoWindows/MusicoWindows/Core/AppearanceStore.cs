@@ -10,7 +10,7 @@ namespace MusicoWindows.Core;
 /// migrates legacy theme.txt preferences on first load, and manages the
 /// copied background image inside the Appearance subfolder.
 /// </summary>
-public sealed class AppearanceStore
+public sealed class AppearanceStore : IDisposable
 {
     public const string SettingsFileName = "appearance.json";
     public const string LegacyThemeFileName = "theme.txt";
@@ -22,6 +22,9 @@ public sealed class AppearanceStore
     };
 
     private readonly string _legacyThemePath;
+    private readonly object _pendingLock = new();
+    private AppearanceSettings _latestSettings = new();
+    private readonly DebouncedPersistence<AppearanceSettings> _persistence;
 
     public AppearanceStore(string? stateDirectory = null, string? legacyThemeFilePath = null)
     {
@@ -31,6 +34,18 @@ public sealed class AppearanceStore
         _legacyThemePath = string.IsNullOrWhiteSpace(legacyThemeFilePath)
             ? Path.Combine(StateDirectory, LegacyThemeFileName)
             : legacyThemeFilePath;
+        _persistence = new DebouncedPersistence<AppearanceSettings>(
+            SettingsPath,
+            CreateSnapshot,
+            TimeSpan.FromMilliseconds(300));
+    }
+
+    private AppearanceSettings CreateSnapshot()
+    {
+        lock (_pendingLock)
+        {
+            return _latestSettings;
+        }
     }
 
     public string StateDirectory { get; }
@@ -79,9 +94,28 @@ public sealed class AppearanceStore
     public AppearanceSettings Save(AppearanceSettings settings)
     {
         AppearanceSettings normalized = settings.Normalize();
-        Persistence.Save(normalized, SettingsPath);
+        lock (_pendingLock)
+        {
+            _latestSettings = normalized;
+        }
+        _persistence.SaveNow(swallowExceptions: false);
         return normalized;
     }
+
+    public AppearanceSettings SaveDebounced(AppearanceSettings settings)
+    {
+        AppearanceSettings normalized = settings.Normalize();
+        lock (_pendingLock)
+        {
+            _latestSettings = normalized;
+        }
+        _persistence.Schedule();
+        return normalized;
+    }
+
+    public void Flush() => _persistence.Flush();
+
+    public void Dispose() => _persistence.Dispose();
 
     public string ImportBackgroundImage(string sourceFilePath)
     {

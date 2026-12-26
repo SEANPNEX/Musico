@@ -171,6 +171,7 @@ public sealed class V115FeaturesTests
         Assert.Equal("Night Album", afterRescan.Album);
         Assert.Equal("Synthwave", afterRescan.Genre);
         Assert.Equal(updated.ArtworkKey, afterRescan.ArtworkKey);
+        store.Flush();
 
         var reloaded = new LibraryStore(stateDir, musicDir, stubReader, artwork);
         await reloaded.RescanAsync();
@@ -301,6 +302,7 @@ public sealed class V115FeaturesTests
         Assert.Equal([idC, idA, idB], queues.Active.TrackIds);
         Assert.Equal(0, queues.Active.CurrentIndex);
         Assert.Equal(TrackSortMode.Custom, queues.Active.SortMode);
+        queues.Flush();
 
         var reloadedQueues = new QueueStore(stateDir);
         Assert.Equal([idC, idA, idB], reloadedQueues.Active.TrackIds);
@@ -355,6 +357,7 @@ public sealed class V115FeaturesTests
         Assert.Equal([idC, idA, idB], lib.GetTracksUnder(LibraryRoot.AppFolderId, "Rock", history).Select(t => t.Id));
 
         // Reload LibraryStore and verify both playlist and folder custom orders persist
+        lib.Flush();
         var reloaded = new LibraryStore(stateDir, musicDir, reader, artwork);
         Assert.Equal(TrackSortMode.Custom, reloaded.Playlists[0].SortMode);
         Assert.Equal([idA, idB, idC], reloaded.GetPlaylistTracks(pid, history).Select(t => t.Id));

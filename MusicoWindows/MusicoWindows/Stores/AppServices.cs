@@ -126,6 +126,9 @@ public sealed class AppServices : IDisposable
         Player.PersistPosition(flush: true);
         Player.Shutdown();
         Library.Dispose();
+        Queues.Dispose();
+        History.Dispose();
+        (Extensions as IDisposable)?.Dispose();
         Smtc?.Dispose();
         AudioEngine.Dispose();
         Update.Dispose();
