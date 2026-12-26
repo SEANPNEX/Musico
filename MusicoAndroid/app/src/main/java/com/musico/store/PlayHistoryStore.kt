@@ -1,5 +1,6 @@
 package com.musico.store
 
+import com.musico.core.CoalescingJsonWriter
 import com.musico.core.Persistence
 import com.musico.model.PlayHistoryEntry
 import com.musico.model.Track
@@ -8,6 +9,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import java.io.File
+import kotlin.math.floor
 
 data class PlayHistoryUiState(
     val entries: Map<String, PlayHistoryEntry> = emptyMap(),
@@ -33,6 +35,7 @@ data class AlbumPlayStat(
 
 class PlayHistoryStore(
     directory: File,
+    persistenceDebounceMs: Long = 0L,
 ) {
     @Serializable
     private data class HistoryFile(
@@ -41,9 +44,13 @@ class PlayHistoryStore(
         val totalSeconds: Double = 0.0,
     )
 
+    private val stateLock = Any()
     private val file = File(directory, "history.json")
     private val _state: MutableStateFlow<PlayHistoryUiState>
     val state: StateFlow<PlayHistoryUiState>
+
+    private var pendingListeningSec: Double = 0.0
+    private val writer: CoalescingJsonWriter<HistoryFile>
 
     init {
         val loaded = Persistence.load<HistoryFile>(file)
@@ -59,36 +66,81 @@ class PlayHistoryStore(
             }
         )
         state = _state.asStateFlow()
+        writer = CoalescingJsonWriter(
+            file = file,
+            debounceMs = persistenceDebounceMs,
+            snapshotProvider = {
+                synchronized(stateLock) {
+                    val current = _state.value
+                    HistoryFile(
+                        entries = current.entries.filterKeys { !Track.isEphemeralId(it) },
+                        totalPlays = current.totalPlays,
+                        totalSeconds = current.totalSeconds + pendingListeningSec,
+                    )
+                }
+            },
+            writeFn = { value, target -> Persistence.save(value, target) },
+        )
     }
 
-    fun save() {
-        val current = _state.value
-        runCatching {
-            Persistence.save(
-                HistoryFile(
-                    entries = current.entries.filterKeys { !Track.isEphemeralId(it) },
-                    totalPlays = current.totalPlays,
-                    totalSeconds = current.totalSeconds,
-                ),
-                file,
-            )
+    /**
+     * Publishes any accumulated sub-minute listening seconds into [state] without writing to disk.
+     */
+    fun flushListening() {
+        synchronized(stateLock) {
+            foldPendingListeningLocked()
         }
+    }
+
+    private fun foldPendingListeningLocked() {
+        if (pendingListeningSec > 0.0) {
+            val current = _state.value
+            _state.value = current.copy(totalSeconds = current.totalSeconds + pendingListeningSec)
+            pendingListeningSec = 0.0
+        }
+    }
+
+    /**
+     * Publishes any pending listening seconds and synchronously flushes history to disk.
+     */
+    fun save() {
+        flushListening()
+        writer.flush(force = true)
+    }
+
+    fun flushPersistence() {
+        flushListening()
+        writer.flush(force = false)
+    }
+
+    fun close() {
+        flushListening()
+        writer.close()
+    }
+
+    private fun scheduleSave() {
+        writer.scheduleSave()
     }
 
     fun recordPlay(id: String, nowMs: Long = System.currentTimeMillis()) {
         if (Track.isEphemeralId(id)) return
-        val current = _state.value
-        val existing = current.entries[id]
-        val nextEntries = current.entries.toMutableMap()
-        nextEntries[id] = PlayHistoryEntry(
-            count = (existing?.count ?: 0) + 1,
-            lastPlayedEpochMs = nowMs,
-        )
-        _state.value = current.copy(
-            entries = nextEntries,
-            totalPlays = current.totalPlays + 1,
-        )
-        save()
+        synchronized(stateLock) {
+            val current = _state.value
+            val existing = current.entries[id]
+            val nextEntries = current.entries.toMutableMap()
+            nextEntries[id] = PlayHistoryEntry(
+                count = (existing?.count ?: 0) + 1,
+                lastPlayedEpochMs = nowMs,
+            )
+            val totalSec = current.totalSeconds + pendingListeningSec
+            pendingListeningSec = 0.0
+            _state.value = current.copy(
+                entries = nextEntries,
+                totalPlays = current.totalPlays + 1,
+                totalSeconds = totalSec,
+            )
+        }
+        scheduleSave()
     }
 
     fun recordPlay(track: Track, nowMs: Long = System.currentTimeMillis()) {
@@ -99,15 +151,22 @@ class PlayHistoryStore(
     /** Notes that a song has started playing: makes it recent without adding a play count. */
     fun markStarted(id: String, nowMs: Long = System.currentTimeMillis()) {
         if (Track.isEphemeralId(id)) return
-        val current = _state.value
-        val existing = current.entries[id]
-        val nextEntries = current.entries.toMutableMap()
-        nextEntries[id] = PlayHistoryEntry(
-            count = existing?.count ?: 0,
-            lastPlayedEpochMs = nowMs,
-        )
-        _state.value = current.copy(entries = nextEntries)
-        save()
+        synchronized(stateLock) {
+            val current = _state.value
+            val existing = current.entries[id]
+            val nextEntries = current.entries.toMutableMap()
+            nextEntries[id] = PlayHistoryEntry(
+                count = existing?.count ?: 0,
+                lastPlayedEpochMs = nowMs,
+            )
+            val totalSec = current.totalSeconds + pendingListeningSec
+            pendingListeningSec = 0.0
+            _state.value = current.copy(
+                entries = nextEntries,
+                totalSeconds = totalSec,
+            )
+        }
+        scheduleSave()
     }
 
     fun markStarted(track: Track, nowMs: Long = System.currentTimeMillis()) {
@@ -115,11 +174,24 @@ class PlayHistoryStore(
         markStarted(track.id, nowMs)
     }
 
-    /** Adds listening time in memory; callers flush with [save]. */
+    /**
+     * Accumulates listening time in memory, suppressing sub-minute [state] emissions and only
+     * publishing on whole-minute boundary crossings. Callers flush exact totals with
+     * [flushListening] or [save].
+     */
     fun addListening(seconds: Double) {
         if (seconds <= 0.0 || !seconds.isFinite()) return
-        val current = _state.value
-        _state.value = current.copy(totalSeconds = current.totalSeconds + seconds)
+        synchronized(stateLock) {
+            val current = _state.value
+            val publishedSec = current.totalSeconds
+            val nextTotal = publishedSec + pendingListeningSec + seconds
+            if (floor(nextTotal / 60.0) > floor(publishedSec / 60.0)) {
+                pendingListeningSec = 0.0
+                _state.value = current.copy(totalSeconds = nextTotal)
+            } else {
+                pendingListeningSec += seconds
+            }
+        }
     }
 
     fun addListening(seconds: Double, track: Track) {
@@ -128,39 +200,49 @@ class PlayHistoryStore(
     }
 
     fun removeTracks(ids: Set<String>) {
-        val current = _state.value
-        if (ids.none { current.entries.containsKey(it) }) return
-        val nextEntries = current.entries.toMutableMap()
-        for (id in ids) {
-            nextEntries.remove(id)
+        var changed = false
+        synchronized(stateLock) {
+            val current = _state.value
+            if (ids.none { current.entries.containsKey(it) }) return
+            val nextEntries = current.entries.toMutableMap()
+            for (id in ids) {
+                nextEntries.remove(id)
+            }
+            _state.value = current.copy(entries = nextEntries)
+            changed = true
         }
-        _state.value = current.copy(entries = nextEntries)
-        save()
+        if (changed) {
+            scheduleSave()
+        }
     }
 
     fun remapTracks(idMap: Map<String, String>) {
         if (idMap.isEmpty()) return
-        val current = _state.value
-        val nextEntries = current.entries.toMutableMap()
         var changed = false
-        for ((oldId, newId) in idMap) {
-            if (oldId == newId) continue
-            if (Track.isEphemeralId(oldId) || Track.isEphemeralId(newId)) continue
-            val oldEntry = nextEntries.remove(oldId) ?: continue
-            changed = true
-            val existingNew = nextEntries[newId]
-            nextEntries[newId] = if (existingNew != null) {
-                PlayHistoryEntry(
-                    count = existingNew.count + oldEntry.count,
-                    lastPlayedEpochMs = maxOf(existingNew.lastPlayedEpochMs, oldEntry.lastPlayedEpochMs),
-                )
-            } else {
-                oldEntry
+        synchronized(stateLock) {
+            val current = _state.value
+            val nextEntries = current.entries.toMutableMap()
+            for ((oldId, newId) in idMap) {
+                if (oldId == newId) continue
+                if (Track.isEphemeralId(oldId) || Track.isEphemeralId(newId)) continue
+                val oldEntry = nextEntries.remove(oldId) ?: continue
+                changed = true
+                val existingNew = nextEntries[newId]
+                nextEntries[newId] = if (existingNew != null) {
+                    PlayHistoryEntry(
+                        count = existingNew.count + oldEntry.count,
+                        lastPlayedEpochMs = maxOf(existingNew.lastPlayedEpochMs, oldEntry.lastPlayedEpochMs),
+                    )
+                } else {
+                    oldEntry
+                }
+            }
+            if (changed) {
+                _state.value = current.copy(entries = nextEntries)
             }
         }
         if (changed) {
-            _state.value = current.copy(entries = nextEntries)
-            save()
+            scheduleSave()
         }
     }
 
@@ -200,8 +282,10 @@ class PlayHistoryStore(
             )
             .map { it.first }
 
-    fun neverPlayed(tracks: List<Track>): List<Track> =
-        tracks.filter { !it.isEphemeral && !Track.isEphemeralId(it.id) && count(it.id) == 0 }
+    fun neverPlayed(tracks: List<Track>): List<Track> {
+        val entries = _state.value.entries
+        return tracks.filter { !it.isEphemeral && !Track.isEphemeralId(it.id) && (entries[it.id]?.count ?: 0) == 0 }
+    }
 
     fun notPlayedLately(tracks: List<Track>, nowMs: Long = System.currentTimeMillis()): List<Track> {
         val cutoff = nowMs - STALE_AFTER_DAYS * 86_400_000L
@@ -291,9 +375,10 @@ class PlayHistoryStore(
     }
 
     fun playedLibraryFraction(tracks: List<Track>): Float {
+        val entries = _state.value.entries
         val eligible = tracks.filter { !it.isEphemeral && !Track.isEphemeralId(it.id) }
         if (eligible.isEmpty()) return 0f
-        val playedCount = eligible.count { count(it.id) > 0 }
+        val playedCount = eligible.count { (entries[it.id]?.count ?: 0) > 0 }
         return (playedCount.toFloat() / eligible.size.toFloat()).coerceIn(0f, 1f)
     }
 

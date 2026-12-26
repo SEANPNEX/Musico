@@ -4,7 +4,6 @@ import android.net.Uri
 import androidx.media3.common.MediaMetadata
 import com.musico.audio.AudioPlaybackEngine
 import com.musico.audio.PlayerController
-import com.musico.cloud.CloudAudioCache
 import com.musico.cloud.CloudPlaylistResult
 import com.musico.cloud.CloudQualityOption
 import com.musico.cloud.CloudSource
@@ -207,7 +206,7 @@ class PlaybackIdleRecoveryTest {
         library.addCloudRoot("https://idle.test/pl_idle")
         val track = library.state.value.tracks.first()
 
-        val resolver = CloudStreamResolver(registry, CloudAudioCache(File(stateDir, "cloud_cache")))
+        val resolver = CloudStreamResolver(registry)
         val queues = QueueStore(stateDir)
         val history = PlayHistoryStore(stateDir)
         val engine = FakeRecoveryEngine()
@@ -277,7 +276,7 @@ class PlaybackIdleRecoveryTest {
         library.addCloudRoot("https://idle.test/pl_idle")
         val track = library.state.value.tracks.first()
 
-        val resolver = CloudStreamResolver(registry, CloudAudioCache(File(stateDir, "cloud_cache")))
+        val resolver = CloudStreamResolver(registry)
         val queues = QueueStore(stateDir)
         val history = PlayHistoryStore(stateDir)
         val engine = FakeRecoveryEngine()
@@ -346,7 +345,7 @@ class PlaybackIdleRecoveryTest {
         library.addCloudRoot("https://idle.test/pl_idle")
         val track = library.state.value.tracks.first()
 
-        val resolver = CloudStreamResolver(registry, CloudAudioCache(File(stateDir, "cloud_cache")))
+        val resolver = CloudStreamResolver(registry)
         val controller = PlayerController(
             context = null,
             library = library,

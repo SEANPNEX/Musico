@@ -1,7 +1,6 @@
 package com.musico.store
 
 import android.net.Uri
-import com.musico.cloud.CloudAudioCache
 import com.musico.cloud.CloudErrorCode
 import com.musico.cloud.CloudExporter
 import com.musico.cloud.CloudFolderManifest
@@ -50,21 +49,23 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 private class StubMetadataReader : MetadataReading {
-    var calls = 0
+    private val callCounter = AtomicInteger(0)
+    val calls: Int get() = callCounter.get()
     val byName = mutableMapOf<String, TrackMetadata>()
     var delayMs = 0L
 
     override suspend fun read(uri: Uri, fileNameHint: String?): TrackMetadata {
-        calls += 1
+        callCounter.incrementAndGet()
         if (delayMs > 0) delay(delayMs)
         val name = fileNameHint ?: uri.lastPathSegment ?: ""
         return byName[name] ?: TrackMetadata(durationSec = 5.0)
     }
 
     override suspend fun read(file: File): TrackMetadata {
-        calls += 1
+        callCounter.incrementAndGet()
         if (delayMs > 0) delay(delayMs)
         return byName[file.name] ?: TrackMetadata(durationSec = 5.0)
     }
@@ -286,9 +287,12 @@ class LibraryStoreTest {
     fun scanPublishesTracksInBatchesBeforeFinishing() = runBlocking {
         for (i in 0 until 6) touch("s$i.mp3")
         val store = makeStore(batchSize = 2)
-        reader.delayMs = 40L
+        reader.delayMs = 80L
         val job = launch { store.rescan() }
-        delay(130L)
+        val deadline = System.currentTimeMillis() + 2_000L
+        while (store.state.value.tracks.size < 2 && System.currentTimeMillis() < deadline) {
+            delay(15L)
+        }
         assertTrue(store.state.value.isScanning)
         assertTrue(store.state.value.tracks.size >= 2)
         assertTrue(store.state.value.tracks.size < 6)
@@ -1680,7 +1684,6 @@ class LibraryStoreTest {
         val stateDir = tempFolder.newFolder("gd_enrich_state")
         val appDir = tempFolder.newFolder("gd_enrich_app")
         val artDir = tempFolder.newFolder("gd_enrich_art")
-        val audioCache = CloudAudioCache(tempFolder.newFolder("gd_audio_cache"))
         val artCache = ArtworkCache(artDir)
 
         val flacOut = java.io.ByteArrayOutputStream().apply {
@@ -1762,15 +1765,13 @@ class LibraryStoreTest {
             cloudHttpClient = googleHttp,
             googleDriveClient = gdClient,
             providerRegistry = gdRegistry,
-            cloudAudioCache = audioCache,
         )
         assertTrue(store.addCloudRoot("https://drive.google.com/drive/folders/drv_root").isSuccess)
         val initialTrack = store.state.value.tracks.single()
         assertEquals(GoogleDriveClient.FALLBACK_ARTIST, initialTrack.artist)
 
-        // Caching audio enriches the cloud track & survives subsequent cloud resyncs.
-        audioCache.storeBytes(initialTrack.id, qualityId = null, fileExtension = "flac", bytes = taggedFlac.readBytes())
-        val enriched = store.enrichCloudTrackFromFile(initialTrack.id, audioCache.latestCachedFile(initialTrack.id)!!)!!
+        // Enriching from a local audio file updates the cloud track & survives subsequent cloud resyncs.
+        val enriched = store.enrichCloudTrackFromFile(initialTrack.id, taggedFlac)!!
         assertEquals("Real Embedded Song", enriched.title)
         assertEquals("Real Drive Artist", enriched.artist)
         assertEquals("Real Drive Album", enriched.album)
@@ -1778,7 +1779,7 @@ class LibraryStoreTest {
         assertEquals(198.0, enriched.durationSec, 0.01)
         assertEquals(expectedArtKey, enriched.artworkKey)
 
-        // Cloud resync still retains enriched metadata & reads from audioCache if needed.
+        // Cloud resync retains enriched metadata.
         store.rescan()
         store.awaitCloudSync(initialTrack.rootId)
         val afterResync = store.state.value.tracks.single()

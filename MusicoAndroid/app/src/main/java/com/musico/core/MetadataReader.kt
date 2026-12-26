@@ -5,9 +5,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.BufferedInputStream
 import java.io.File
-import java.io.FileInputStream
 import java.io.InputStream
 
 data class TrackMetadata(
@@ -71,80 +69,73 @@ class AndroidMetadataReader(
 ) : MetadataReading {
 
     override suspend fun read(uri: Uri, fileNameHint: String?): TrackMetadata = withContext(Dispatchers.IO) {
-        var title: String? = null
-        var artist: String? = null
-        var album: String? = null
-        var albumArtist: String? = null
-        var genre: String? = null
-        var trackNumber: Int? = null
-        var discNumber: Int? = null
-        var durationSec = 0.0
-        var artwork: ByteArray? = null
-        var mimeType: String? = null
+        // 1. Parse container headers directly first (single SAF open for tags, duration, artwork, lyrics).
+        val headerResult = runCatching { AudioHeaderParser.parse(context, uri) }.getOrNull()
+        val headerParsed = headerResult?.metadata
 
-        val retriever = MediaMetadataRetriever()
-        try {
-            if (uri.scheme == "file" && uri.path != null) {
-                retriever.setDataSource(uri.path)
-            } else {
-                try {
-                    retriever.setDataSource(context, uri)
-                } catch (_: Exception) {
-                    context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                        retriever.setDataSource(pfd.fileDescriptor)
-                    }
-                }
-            }
-            title = clean(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE))
-            artist = clean(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST))
-            album = clean(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM))
-            albumArtist = clean(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST))
-            genre = clean(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE))
-            trackNumber = parseLeadingInt(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER))
-            discNumber = parseLeadingInt(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DISC_NUMBER))
-            mimeType = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE)
-            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-            if (durationMs != null && durationMs > 0) {
-                durationSec = durationMs / 1000.0
-            }
-            artwork = retriever.embeddedPicture?.let { EmbeddedArtworkExtractor.normalizeImageBytes(it) }
-        } catch (_: Exception) {
-            // Best-effort metadata reading; fall through to container-specific readers.
-        } finally {
-            runCatching { retriever.release() }
-        }
+        var title: String? = clean(headerParsed?.title)
+        var artist: String? = clean(headerParsed?.artist)
+        var album: String? = clean(headerParsed?.album)
+        var albumArtist: String? = clean(headerParsed?.albumArtist)
+        var genre: String? = clean(headerParsed?.genre)
+        var trackNumber: Int? = headerParsed?.trackNumber
+        var discNumber: Int? = headerParsed?.discNumber
+        var durationSec: Double = headerParsed?.durationSec?.takeIf { it > 0.0 } ?: 0.0
+        var artwork: ByteArray? = headerParsed?.artwork
+        var lyrics: String? = clean(headerParsed?.lyrics)
 
-        var lyrics: String? = null
-        val needsFallback = title == null ||
+        val formatRecognized = headerResult?.format != null
+
+        // 2. Fall back to MediaMetadataRetriever only when core fields are missing or container is unknown.
+        val needsRetriever = !formatRecognized ||
+            title == null ||
             artist == null ||
             album == null ||
-            albumArtist == null ||
-            genre == null ||
-            trackNumber == null ||
-            discNumber == null ||
-            durationSec <= 0.0 ||
-            artwork == null ||
-            lyrics == null
+            durationSec <= 0.0
 
-        if (needsFallback) {
-            val headerParsed = runCatching { AudioHeaderParser.parse(context, uri).metadata }.getOrNull()
-            if (headerParsed != null) {
-                title = title ?: clean(headerParsed.title)
-                artist = artist ?: clean(headerParsed.artist)
-                album = album ?: clean(headerParsed.album)
-                albumArtist = albumArtist ?: clean(headerParsed.albumArtist)
-                genre = genre ?: clean(headerParsed.genre)
-                trackNumber = trackNumber ?: headerParsed.trackNumber
-                discNumber = discNumber ?: headerParsed.discNumber
-                if (durationSec <= 0.0 && headerParsed.durationSec > 0.0) {
-                    durationSec = headerParsed.durationSec
+        if (needsRetriever) {
+            val retriever = MediaMetadataRetriever()
+            try {
+                if (uri.scheme == "file" && uri.path != null) {
+                    retriever.setDataSource(uri.path)
+                } else {
+                    try {
+                        retriever.setDataSource(context, uri)
+                    } catch (_: Exception) {
+                        context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                            retriever.setDataSource(pfd.fileDescriptor)
+                        }
+                    }
                 }
-                artwork = artwork ?: headerParsed.artwork
-                lyrics = lyrics ?: clean(headerParsed.lyrics)
+                title = title ?: clean(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE))
+                artist = artist ?: clean(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST))
+                album = album ?: clean(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM))
+                albumArtist = albumArtist ?: clean(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST))
+                genre = genre ?: clean(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE))
+                trackNumber = trackNumber ?: parseLeadingInt(
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER),
+                )
+                discNumber = discNumber ?: parseLeadingInt(
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DISC_NUMBER),
+                )
+                if (durationSec <= 0.0) {
+                    val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+                    if (durationMs != null && durationMs > 0) {
+                        durationSec = durationMs / 1000.0
+                    }
+                }
+                if (artwork == null) {
+                    artwork = retriever.embeddedPicture?.let { EmbeddedArtworkExtractor.normalizeImageBytes(it) }
+                }
+            } catch (_: Exception) {
+                // Best-effort metadata reading.
+            } finally {
+                runCatching { retriever.release() }
             }
         }
 
-        if (artwork == null || lyrics == null) {
+        // 3. Skip redundant EmbeddedArtworkExtractor pass whenever AudioHeaderParser already recognized the container.
+        if (!formatRecognized && (artwork == null || lyrics == null)) {
             val extracted = EmbeddedArtworkExtractor.extract(
                 context = context,
                 uri = uri,
@@ -171,16 +162,6 @@ class AndroidMetadataReader(
             artwork = artwork,
             lyrics = lyrics,
         )
-    }
-
-    private fun openStream(uri: Uri): InputStream? {
-        return runCatching {
-            if (uri.scheme == "file" && uri.path != null) {
-                FileInputStream(uri.path)
-            } else {
-                context.contentResolver.openInputStream(uri)
-            }
-        }.getOrNull()
     }
 
     companion object {

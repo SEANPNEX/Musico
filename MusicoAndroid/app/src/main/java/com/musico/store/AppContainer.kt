@@ -5,7 +5,6 @@ import android.os.Environment
 import com.musico.audio.AudioEngine
 import com.musico.audio.PlayerController
 import com.musico.cloud.AndroidCloudProbeNetworkMonitor
-import com.musico.cloud.CloudAudioCache
 import com.musico.cloud.CloudExporter
 import com.musico.cloud.CloudHttpClient
 import com.musico.cloud.CloudMetadataProbePrefs
@@ -23,6 +22,10 @@ import com.musico.extensions.ExtensionStore
 import com.musico.i18n.LanguageStore
 import com.musico.ui.theme.ThemeStore
 import com.musico.update.UpdateManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.io.File
 
 interface AppContainerProvider {
@@ -31,6 +34,7 @@ interface AppContainerProvider {
 
 class AppContainer(context: Context) {
     private val appContext: Context = context.applicationContext
+    private val mainScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     val stateDir: File = File(appContext.filesDir, "musico").apply { mkdirs() }
     val appMusicDir: File = (
@@ -55,8 +59,7 @@ class AppContainer(context: Context) {
         httpClient = cloudHttpClient,
         providerRegistry = cloudProviderRegistry,
     )
-    val cloudAudioCache: CloudAudioCache = CloudAudioCache(File(appContext.cacheDir, "cloud_audio"))
-    val cloudStreamResolver: CloudStreamResolver = CloudStreamResolver(cloudProviderRegistry, cloudAudioCache)
+    val cloudStreamResolver: CloudStreamResolver = CloudStreamResolver(cloudProviderRegistry)
     val cloudMetadataProbePrefs: CloudMetadataProbePrefs = CloudMetadataProbePrefs(appContext)
     val cloudProbeNetworkMonitor: AndroidCloudProbeNetworkMonitor = AndroidCloudProbeNetworkMonitor(appContext)
     lateinit var libraryStore: LibraryStore
@@ -79,23 +82,29 @@ class AppContainer(context: Context) {
             cloudHttpClient = cloudHttpClient,
             googleDriveClient = googleDriveClient,
             providerRegistry = cloudProviderRegistry,
-            cloudAudioCache = cloudAudioCache,
             cloudStreamResolver = cloudStreamResolver,
             cloudMetadataProbePrefs = cloudMetadataProbePrefs,
             cloudProbeNetworkMonitor = cloudProbeNetworkMonitor,
             enableCloudMetadataProbing = true,
+            persistenceDebounceMs = PERSISTENCE_DEBOUNCE_MS,
+            deferInitialLoad = true,
         ).also { store ->
             extensionStore.onAvailabilityChanged = {
                 store.refreshAvailability()
             }
         }
     }
-    val queueStore: QueueStore = QueueStore(stateDir).also { qStore ->
+    val queueStore: QueueStore = QueueStore(
+        directory = stateDir,
+        persistenceDebounceMs = PERSISTENCE_DEBOUNCE_MS,
+    ).also { qStore ->
         libraryStore.referencedQueueTrackIdsProvider = { qStore.allReferencedTrackIds() }
         qStore.onReferencedTrackIdsChanged = { ids -> libraryStore.pruneEphemeralTracks(ids) }
-        libraryStore.pruneEphemeralTracks(qStore.allReferencedTrackIds())
     }
-    val historyStore: PlayHistoryStore = PlayHistoryStore(stateDir)
+    val historyStore: PlayHistoryStore = PlayHistoryStore(
+        directory = stateDir,
+        persistenceDebounceMs = PERSISTENCE_DEBOUNCE_MS,
+    )
     val lyricsStore: LyricsStore = LyricsStore(File(stateDir, "lyrics"))
     val cloudLyricsService: com.musico.lyrics.CloudLyricsService = com.musico.lyrics.CloudLyricsService(
         httpClient = cloudHttpClient,
@@ -126,4 +135,25 @@ class AppContainer(context: Context) {
             playerController.onFolderAdded(folderName, emptyList())
         },
     )
+
+    init {
+        libraryStore.invokeOnLoaded {
+            libraryStore.pruneEphemeralTracks(queueStore.allReferencedTrackIds())
+            mainScope.launch {
+                if (playerController.state.value.currentTrack == null) {
+                    playerController.restore()
+                }
+            }
+        }
+    }
+
+    fun flushPersistence() {
+        libraryStore.flushPersistence()
+        queueStore.flushPersistence()
+        historyStore.save()
+    }
+
+    companion object {
+        private const val PERSISTENCE_DEBOUNCE_MS = 500L
+    }
 }

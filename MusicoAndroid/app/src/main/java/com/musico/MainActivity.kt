@@ -144,6 +144,7 @@ class MainActivity : ComponentActivity() {
         super.onStop()
         val appContainer = (application as AppContainerProvider).appContainer
         appContainer.playerController.persistPosition(flush = true)
+        appContainer.flushPersistence()
     }
 
     private fun requestNotificationPermissionIfNeeded() {

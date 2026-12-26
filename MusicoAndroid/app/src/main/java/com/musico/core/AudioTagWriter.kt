@@ -1,9 +1,13 @@
 package com.musico.core
 
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.FileChannel
 
 data class AudioTagPayload(
     val title: String = "",
@@ -88,10 +92,14 @@ data class DetectedImageInfo(
 /**
  * Pure-Kotlin best-effort metadata & cover art writer for FLAC, M4A/MP4, and MP3 files,
  * plus magic-byte image detection for embedded tags and sibling cover sidecars.
+ *
+ * Audio payloads are streamed directly via [FileChannel.transferTo] without loading whole files
+ * into heap memory.
  */
 object AudioTagWriter {
     private val EMBEDDABLE_EXTENSIONS = setOf("flac", "m4a", "mp4", "mp3")
     private val SIDE_CAR_EXTENSIONS = listOf("jpg", "jpeg", "png", "webp")
+    private const val MAX_HEADER_BUFFER_BYTES = 64 * 1024 * 1024
 
     fun isEmbeddableExtension(extension: String): Boolean =
         extension.trim().trimStart('.').lowercase() in EMBEDDABLE_EXTENSIONS
@@ -180,66 +188,86 @@ object AudioTagWriter {
     )
 
     private fun writeFlac(file: File, payload: AudioTagPayload): Boolean {
-        val data = runCatching { file.readBytes() }.getOrNull() ?: return false
-        if (data.size < 8) return false
+        val fileLen = file.length()
+        if (fileLen < 8L) return false
 
-        var offset = 0
-        if (data[0] == 'I'.code.toByte() && data[1] == 'D'.code.toByte() && data[2] == '3'.code.toByte()) {
-            if (data.size < 10) return false
-            val flags = data[5].toInt() and 0xFF
-            val hasFooter = (flags and 0x10) != 0
-            val size = synchsafeInt(data, 6)
-            offset = 10 + size + if (hasFooter) 10 else 0
-        }
-        if (offset + 4 > data.size) return false
-        if (data[offset] != 'f'.code.toByte() ||
-            data[offset + 1] != 'L'.code.toByte() ||
-            data[offset + 2] != 'a'.code.toByte() ||
-            data[offset + 3] != 'C'.code.toByte()
-        ) {
-            return false
-        }
-        val flacStart = offset
-        offset += 4
-
+        val flacStart: Long
+        val audioDataStart: Long
         val blocks = mutableListOf<FlacBlock>()
         var vendor = "Musico"
         var existingComments = emptyList<Pair<String, String>>()
-        var hasLast = false
         val artwork = detectImage(payload.artworkBytes)
 
-        while (offset + 4 <= data.size) {
-            val h0 = data[offset].toInt() and 0xFF
-            val isLast = (h0 and 0x80) != 0
-            val type = h0 and 0x7F
-            val length = ((data[offset + 1].toInt() and 0xFF) shl 16) or
-                ((data[offset + 2].toInt() and 0xFF) shl 8) or
-                (data[offset + 3].toInt() and 0xFF)
-            offset += 4
-            if (offset + length > data.size) return false
-            val body = data.copyOfRange(offset, offset + length)
-            offset += length
+        val parsedHeader = runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val lead = ByteArray(10.coerceAtMost(fileLen.toInt()))
+                raf.readFully(lead)
+                var offset = 0L
+                if (lead.size >= 10 &&
+                    lead[0] == 'I'.code.toByte() &&
+                    lead[1] == 'D'.code.toByte() &&
+                    lead[2] == '3'.code.toByte()
+                ) {
+                    val flags = lead[5].toInt() and 0xFF
+                    val hasFooter = (flags and 0x10) != 0
+                    val size = synchsafeInt(lead, 6)
+                    offset = 10L + size.toLong() + if (hasFooter) 10L else 0L
+                }
+                if (offset + 4L > fileLen) return@use null
+                raf.seek(offset)
+                val magic = ByteArray(4)
+                raf.readFully(magic)
+                if (magic[0] != 'f'.code.toByte() ||
+                    magic[1] != 'L'.code.toByte() ||
+                    magic[2] != 'a'.code.toByte() ||
+                    magic[3] != 'C'.code.toByte()
+                ) {
+                    return@use null
+                }
+                val startOffset = offset
+                var cursor = offset + 4L
+                var hasLast = false
+                val blockHeader = ByteArray(4)
+                while (cursor + 4L <= fileLen) {
+                    raf.readFully(blockHeader)
+                    val h0 = blockHeader[0].toInt() and 0xFF
+                    val isLast = (h0 and 0x80) != 0
+                    val type = h0 and 0x7F
+                    val length = ((blockHeader[1].toInt() and 0xFF) shl 16) or
+                        ((blockHeader[2].toInt() and 0xFF) shl 8) or
+                        (blockHeader[3].toInt() and 0xFF)
+                    cursor += 4L
+                    if (cursor + length.toLong() > fileLen) return@use null
+                    val body = ByteArray(length)
+                    if (length > 0) raf.readFully(body)
+                    cursor += length.toLong()
 
-            when {
-                type == 4 -> {
-                    val parsed = parseVorbisComments(body)
-                    if (!parsed.first.isNullOrBlank()) vendor = parsed.first!!
-                    existingComments = parsed.second
-                }
-                type == 6 && artwork != null -> {
-                    // Replaced below with updated front cover.
-                }
-                type != 1 -> {
-                    blocks.add(FlacBlock(type, body))
-                }
-            }
+                    when {
+                        type == 4 -> {
+                            val parsed = parseVorbisComments(body)
+                            if (!parsed.first.isNullOrBlank()) vendor = parsed.first!!
+                            existingComments = parsed.second
+                        }
+                        type == 6 && artwork != null -> {
+                            // Replaced below with updated front cover.
+                        }
+                        type != 1 -> {
+                            blocks.add(FlacBlock(type, body))
+                        }
+                    }
 
-            if (isLast) {
-                hasLast = true
-                break
+                    if (isLast) {
+                        hasLast = true
+                        break
+                    }
+                }
+                if (!hasLast) return@use null
+                startOffset to cursor
             }
-        }
-        if (!hasLast) return false
+        }.getOrNull() ?: return false
+
+        flacStart = parsedHeader.first
+        audioDataStart = parsedHeader.second
 
         val managedKeys = mutableSetOf<String>()
         if (payload.title.isNotBlank()) managedKeys.add("TITLE")
@@ -270,26 +298,41 @@ object AudioTagWriter {
             blocks.add(FlacBlock(6, encodeFlacPicture(artwork.bytes, mime)))
         }
 
-        val out = ByteArrayOutputStream(data.size + (artwork?.bytes?.size ?: 0) + 1024)
-        if (flacStart > 0) {
-            out.write(data, 0, flacStart)
-        }
-        out.write(byteArrayOf('f'.code.toByte(), 'L'.code.toByte(), 'a'.code.toByte(), 'C'.code.toByte()))
+        val metadataSection = ByteArrayOutputStream(1024 + (artwork?.bytes?.size ?: 0))
+        metadataSection.write(byteArrayOf('f'.code.toByte(), 'L'.code.toByte(), 'a'.code.toByte(), 'C'.code.toByte()))
         for ((idx, block) in blocks.withIndex()) {
             val len = block.body.size
             if (len > 0xFFFFFF) return false
             val headerByte = (if (idx == blocks.lastIndex) 0x80 else 0x00) or (block.type and 0x7F)
-            out.write(headerByte)
-            out.write((len ushr 16) and 0xFF)
-            out.write((len ushr 8) and 0xFF)
-            out.write(len and 0xFF)
-            out.write(block.body)
+            metadataSection.write(headerByte)
+            metadataSection.write((len ushr 16) and 0xFF)
+            metadataSection.write((len ushr 8) and 0xFF)
+            metadataSection.write(len and 0xFF)
+            metadataSection.write(block.body)
         }
-        out.write(data, offset, data.size - offset)
+        val metadataBytes = metadataSection.toByteArray()
 
-        return atomicReplace(file, out.toByteArray()) { tempFile ->
-            FlacTags.read(tempFile) != null
-        }
+        return atomicReplaceStreaming(
+            target = file,
+            writeToTemp = { tempFile ->
+                RandomAccessFile(file, "r").use { srcRaf ->
+                    val srcChannel = srcRaf.channel
+                    FileOutputStream(tempFile).use { fos ->
+                        val dstChannel = fos.channel
+                        if (flacStart > 0L) {
+                            transferAll(srcChannel, 0L, flacStart, dstChannel)
+                        }
+                        writeAllBytes(dstChannel, metadataBytes)
+                        transferAll(srcChannel, audioDataStart, fileLen - audioDataStart, dstChannel)
+                        fos.fd.sync()
+                    }
+                }
+                true
+            },
+            validator = { tempFile ->
+                FlacTags.read(tempFile) != null
+            },
+        )
     }
 
     private fun parseVorbisComments(body: ByteArray): Pair<String?, List<Pair<String, String>>> {
@@ -371,52 +414,156 @@ object AudioTagWriter {
 
     // region MP3 (ID3v2.3)
 
+    private data class PreparedId3TagBody(
+        val body: ByteArray,
+        val perFrameUnsync: Boolean,
+    )
+
+    private data class ReadId3HeaderResult(
+        val major: Int,
+        val flags: Int,
+        val audioOffset: Long,
+        val rawTagBody: ByteArray,
+    )
+
+    private fun readId3HeaderOnly(file: File): ReadId3HeaderResult? {
+        val fileLen = file.length()
+        if (fileLen < 10L) return null
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val header = ByteArray(10)
+                raf.readFully(header)
+                if (header[0] != 'I'.code.toByte() ||
+                    header[1] != 'D'.code.toByte() ||
+                    header[2] != '3'.code.toByte()
+                ) {
+                    return@use null
+                }
+                val major = header[3].toInt() and 0xFF
+                val flags = header[5].toInt() and 0xFF
+                val tagSize = synchsafeInt(header, 6)
+                val footerSize = if (major == 4 && (flags and 0x10) != 0) 10L else 0L
+                val audioOffset = (10L + tagSize.toLong() + footerSize).coerceAtMost(fileLen)
+                val tagBodyEnd = (10L + tagSize.toLong()).coerceAtMost(fileLen)
+                val bodyLen = (tagBodyEnd - 10L).coerceAtLeast(0L)
+                if (bodyLen > MAX_HEADER_BUFFER_BYTES.toLong()) return@use null
+                val rawBody = ByteArray(bodyLen.toInt())
+                if (rawBody.isNotEmpty()) {
+                    raf.readFully(rawBody)
+                }
+                ReadId3HeaderResult(
+                    major = major,
+                    flags = flags,
+                    audioOffset = audioOffset,
+                    rawTagBody = rawBody,
+                )
+            }
+        }.getOrNull()
+    }
+
+    private fun stripId3ExtendedHeader(major: Int, flags: Int, body: ByteArray): ByteArray {
+        if ((flags and 0x40) == 0 || body.size < 4) return body
+        val extHeaderSize = if (major == 4) {
+            synchsafeInt(body, 0).coerceAtLeast(4)
+        } else {
+            4 + bigEndianInt(body, 0).coerceAtLeast(0)
+        }
+        val start = extHeaderSize.coerceAtMost(body.size)
+        return if (start <= 0) body else body.copyOfRange(start, body.size)
+    }
+
+    private fun validateId3v24FrameWalk(body: ByteArray, knownIds: Set<String>): Pair<Int, Boolean> {
+        var cursor = 0
+        var count = 0
+        while (cursor + 10 <= body.size) {
+            if (body[cursor] == 0.toByte()) {
+                return count to true
+            }
+            val id = String(body, cursor, 4, Charsets.ISO_8859_1)
+            if (!id.all { it in 'A'..'Z' || it in '0'..'9' }) {
+                return count to false
+            }
+            val size = resolveId3v2FrameSize(4, body, cursor, knownIds) ?: return count to false
+            count++
+            cursor += 10 + size
+        }
+        val cleanEnd = cursor == body.size || (cursor < body.size && body[cursor] == 0.toByte())
+        return count to cleanEnd
+    }
+
+    private fun prepareId3v2TagBody(
+        major: Int,
+        flags: Int,
+        rawTagBody: ByteArray,
+        knownIds: Set<String>,
+    ): PreparedId3TagBody {
+        val hasUnsyncFlag = (flags and 0x80) != 0
+        if (!hasUnsyncFlag) {
+            return PreparedId3TagBody(
+                body = stripId3ExtendedHeader(major, flags, rawTagBody),
+                perFrameUnsync = false,
+            )
+        }
+        if (major == 2 || major == 3) {
+            val decoded = deUnsync(rawTagBody)
+            return PreparedId3TagBody(
+                body = if (major == 3) stripId3ExtendedHeader(3, flags, decoded) else decoded,
+                perFrameUnsync = false,
+            )
+        }
+        // ID3v2.4: detect per-frame unsync (spec) vs whole-body unsync (legacy encoders).
+        val rawStripped = stripId3ExtendedHeader(4, flags, rawTagBody)
+        val (countRaw, cleanRaw) = validateId3v24FrameWalk(rawStripped, knownIds)
+
+        val wholeDeUnsynced = stripId3ExtendedHeader(4, flags, deUnsync(rawTagBody))
+        val (countWhole, cleanWhole) = validateId3v24FrameWalk(wholeDeUnsynced, knownIds)
+
+        return when {
+            cleanRaw && countRaw > 0 -> PreparedId3TagBody(rawStripped, perFrameUnsync = true)
+            cleanWhole && countWhole > 0 -> PreparedId3TagBody(wholeDeUnsynced, perFrameUnsync = false)
+            countWhole > countRaw -> PreparedId3TagBody(wholeDeUnsynced, perFrameUnsync = false)
+            else -> PreparedId3TagBody(rawStripped, perFrameUnsync = true)
+        }
+    }
+
     private fun writeMp3(file: File, payload: AudioTagPayload): Boolean {
-        val data = runCatching { file.readBytes() }.getOrNull() ?: return false
-        if (data.size < 4) return false
+        val fileLen = file.length()
+        if (fileLen < 4L) return false
 
         val artwork = detectImage(payload.artworkBytes)
-        var audioOffset = 0
+        var audioOffset = 0L
         val preserved = ByteArrayOutputStream()
         var preservedV22Artwork = false
 
-        if (data.size >= 10 &&
-            data[0] == 'I'.code.toByte() &&
-            data[1] == 'D'.code.toByte() &&
-            data[2] == '3'.code.toByte()
-        ) {
-            val major = data[3].toInt() and 0xFF
-            val flags = data[5].toInt() and 0xFF
-            val tagSize = synchsafeInt(data, 6)
-            val footerSize = if (major == 4 && (flags and 0x10) != 0) 10 else 0
-            audioOffset = (10 + tagSize + footerSize).coerceAtMost(data.size)
-            val tagBodyEnd = (10 + tagSize).coerceAtMost(data.size)
-            if (tagBodyEnd > 10 && (major == 3 || major == 4) && (flags and 0x80) == 0) {
-                var bodyStart = 10
-                if ((flags and 0x40) != 0 && tagBodyEnd - bodyStart >= 4) {
-                    val extHeaderSize = if (major == 4) {
-                        synchsafeInt(data, bodyStart).coerceAtLeast(4)
-                    } else {
-                        4 + bigEndianInt(data, bodyStart).coerceAtLeast(0)
-                    }
-                    bodyStart = (bodyStart + extHeaderSize).coerceAtMost(tagBodyEnd)
-                }
-                if (bodyStart < tagBodyEnd) {
-                    val tagBody = data.copyOfRange(bodyStart, tagBodyEnd)
+        val id3 = readId3HeaderOnly(file)
+        if (id3 != null) {
+            audioOffset = id3.audioOffset
+            val excludedForHint = buildExcludedId3FrameIds(
+                droppingTitle = payload.title.isNotBlank(),
+                droppingArtist = payload.artist.isNotBlank(),
+                droppingAlbum = payload.album.isNotBlank(),
+                droppingAlbumArtist = payload.albumArtist.isNotBlank(),
+                droppingTrackNumber = payload.trackNumber != null && payload.trackNumber > 0,
+                droppingGenre = payload.genre.isNotBlank(),
+                droppingArtwork = artwork != null,
+            )
+            if (id3.rawTagBody.isNotEmpty() && (id3.major == 3 || id3.major == 4)) {
+                val prepared = prepareId3v2TagBody(
+                    major = id3.major,
+                    flags = id3.flags,
+                    rawTagBody = id3.rawTagBody,
+                    knownIds = excludedForHint,
+                )
+                if (prepared.body.isNotEmpty()) {
                     extractPreservedId3v2Frames(
-                        major = major,
-                        tagBody = tagBody,
-                        droppingTitle = payload.title.isNotBlank(),
-                        droppingArtist = payload.artist.isNotBlank(),
-                        droppingAlbum = payload.album.isNotBlank(),
-                        droppingAlbumArtist = payload.albumArtist.isNotBlank(),
-                        droppingTrackNumber = payload.trackNumber != null && payload.trackNumber > 0,
-                        droppingGenre = payload.genre.isNotBlank(),
-                        droppingArtwork = artwork != null,
+                        major = id3.major,
+                        tagBody = prepared.body,
+                        tagLevelPerFrameUnsync = prepared.perFrameUnsync,
+                        excluded = excludedForHint,
                         out = preserved,
                     )
                 }
-            } else if (major == 2 && tagBodyEnd > 10) {
+            } else if (id3.major == 2 && id3.rawTagBody.isNotEmpty()) {
                 val existingSummary = readMp3Summary(file, hasArtworkHint = false)
                 if (payload.title.isBlank() && !existingSummary.title.isNullOrBlank()) {
                     preserved.write(makeId3TextFrame("TIT2", existingSummary.title))
@@ -463,21 +610,38 @@ object AudioTagWriter {
         }
 
         val frameBytes = frames.toByteArray()
-        val out = ByteArrayOutputStream(10 + frameBytes.size + (data.size - audioOffset))
-        out.write(byteArrayOf('I'.code.toByte(), 'D'.code.toByte(), '3'.code.toByte(), 0x03, 0x00, 0x00))
-        out.write(encodeSynchsafe(frameBytes.size))
-        out.write(frameBytes)
-        out.write(data, audioOffset, data.size - audioOffset)
+        val headerBytes = ByteArrayOutputStream(10 + frameBytes.size).apply {
+            write(byteArrayOf('I'.code.toByte(), 'D'.code.toByte(), '3'.code.toByte(), 0x03, 0x00, 0x00))
+            write(encodeSynchsafe(frameBytes.size))
+            write(frameBytes)
+        }.toByteArray()
 
         val shouldValidateArtwork = artwork != null || preservedV22Artwork
-        return atomicReplace(file, out.toByteArray()) { tempFile ->
-            if (!shouldValidateArtwork) true else EmbeddedArtworkExtractor.extract(tempFile, needArtwork = true, needLyrics = false).artwork != null
-        }
+        return atomicReplaceStreaming(
+            target = file,
+            writeToTemp = { tempFile ->
+                RandomAccessFile(file, "r").use { srcRaf ->
+                    val srcChannel = srcRaf.channel
+                    FileOutputStream(tempFile).use { fos ->
+                        val dstChannel = fos.channel
+                        writeAllBytes(dstChannel, headerBytes)
+                        transferAll(srcChannel, audioOffset, fileLen - audioOffset, dstChannel)
+                        fos.fd.sync()
+                    }
+                }
+                true
+            },
+            validator = { tempFile ->
+                if (!shouldValidateArtwork) {
+                    true
+                } else {
+                    EmbeddedArtworkExtractor.extract(tempFile, needArtwork = true, needLyrics = false).artwork != null
+                }
+            },
+        )
     }
 
-    private fun extractPreservedId3v2Frames(
-        major: Int,
-        tagBody: ByteArray,
+    private fun buildExcludedId3FrameIds(
         droppingTitle: Boolean,
         droppingArtist: Boolean,
         droppingAlbum: Boolean,
@@ -485,8 +649,7 @@ object AudioTagWriter {
         droppingTrackNumber: Boolean,
         droppingGenre: Boolean,
         droppingArtwork: Boolean,
-        out: ByteArrayOutputStream,
-    ) {
+    ): HashSet<String> {
         val excluded = hashSetOf<String>()
         if (droppingTitle) excluded.add("TIT2")
         if (droppingArtist) excluded.add("TPE1")
@@ -495,7 +658,16 @@ object AudioTagWriter {
         if (droppingGenre) excluded.add("TCON")
         if (droppingTrackNumber) excluded.add("TRCK")
         if (droppingArtwork) excluded.add("APIC")
+        return excluded
+    }
 
+    private fun extractPreservedId3v2Frames(
+        major: Int,
+        tagBody: ByteArray,
+        tagLevelPerFrameUnsync: Boolean,
+        excluded: Set<String>,
+        out: ByteArrayOutputStream,
+    ) {
         var cursor = 0
         while (cursor + 10 <= tagBody.size) {
             if (tagBody[cursor] == 0.toByte()) break
@@ -513,14 +685,12 @@ object AudioTagWriter {
                         // Compressed/encrypted ID3v2.4 frames cannot be safely rewritten without v2.4 header flags
                         skipFrame = true
                     } else {
-                        var offset = 0
-                        if ((frameFlags and 0x01) != 0 && normalizedPayload.size >= 4) {
-                            offset = 4 // data-length indicator
+                        val hasDataLengthIndicator = (frameFlags and 0x01) != 0
+                        val needsFrameDeUnsync = tagLevelPerFrameUnsync || (frameFlags and 0x02) != 0
+                        if (hasDataLengthIndicator && normalizedPayload.size >= 4) {
+                            normalizedPayload = normalizedPayload.copyOfRange(4, normalizedPayload.size)
                         }
-                        if (offset > 0) {
-                            normalizedPayload = normalizedPayload.copyOfRange(offset, normalizedPayload.size)
-                        }
-                        if ((frameFlags and 0x02) != 0) {
+                        if (needsFrameDeUnsync) {
                             normalizedPayload = deUnsync(normalizedPayload)
                         }
                     }
@@ -604,19 +774,8 @@ object AudioTagWriter {
     }
 
     private fun readMp3Summary(file: File, hasArtworkHint: Boolean): EmbeddedTagSummary {
-        val data = runCatching { file.readBytes() }.getOrNull() ?: return EmbeddedTagSummary(hasArtwork = hasArtworkHint)
-        if (data.size < 10 ||
-            data[0] != 'I'.code.toByte() ||
-            data[1] != 'D'.code.toByte() ||
-            data[2] != '3'.code.toByte()
-        ) {
-            return EmbeddedTagSummary(hasArtwork = hasArtworkHint)
-        }
-        val major = data[3].toInt() and 0xFF
-        val flags = data[5].toInt() and 0xFF
-        val tagSize = synchsafeInt(data, 6)
-        val tagBodyEnd = (10 + tagSize).coerceAtMost(data.size)
-        if (tagBodyEnd <= 10 || (flags and 0x80) != 0) {
+        val id3 = readId3HeaderOnly(file) ?: return EmbeddedTagSummary(hasArtwork = hasArtworkHint)
+        if (id3.rawTagBody.isEmpty()) {
             return EmbeddedTagSummary(hasArtwork = hasArtworkHint)
         }
 
@@ -628,16 +787,17 @@ object AudioTagWriter {
         var trackNumber: Int? = null
         var hasArtwork = hasArtworkHint
 
-        if (major == 2) {
-            var cursor = 10
-            while (cursor + 6 <= tagBodyEnd) {
-                if (data[cursor] == 0.toByte()) break
-                val id = String(data, cursor, 3, Charsets.ISO_8859_1)
-                val size = ((data[cursor + 3].toInt() and 0xFF) shl 16) or
-                    ((data[cursor + 4].toInt() and 0xFF) shl 8) or
-                    (data[cursor + 5].toInt() and 0xFF)
-                if (size <= 0 || cursor + 6 + size > tagBodyEnd) break
-                val payload = data.copyOfRange(cursor + 6, cursor + 6 + size)
+        if (id3.major == 2) {
+            val tagBody = prepareId3v2TagBody(2, id3.flags, id3.rawTagBody, emptySet()).body
+            var cursor = 0
+            while (cursor + 6 <= tagBody.size) {
+                if (tagBody[cursor] == 0.toByte()) break
+                val id = String(tagBody, cursor, 3, Charsets.ISO_8859_1)
+                val size = ((tagBody[cursor + 3].toInt() and 0xFF) shl 16) or
+                    ((tagBody[cursor + 4].toInt() and 0xFF) shl 8) or
+                    (tagBody[cursor + 5].toInt() and 0xFF)
+                if (size <= 0 || cursor + 6 + size > tagBody.size) break
+                val payload = tagBody.copyOfRange(cursor + 6, cursor + 6 + size)
                 when (id) {
                     "TT2" -> if (title == null) title = decodeId3TextPayload(payload)
                     "TP1" -> if (artist == null) artist = decodeId3TextPayload(payload)
@@ -651,30 +811,22 @@ object AudioTagWriter {
                 }
                 cursor += 6 + size
             }
-        } else if (major == 3 || major == 4) {
-            var bodyStart = 10
-            if ((flags and 0x40) != 0 && tagBodyEnd - bodyStart >= 4) {
-                val extHeaderSize = if (major == 4) {
-                    synchsafeInt(data, bodyStart).coerceAtLeast(4)
-                } else {
-                    4 + bigEndianInt(data, bodyStart).coerceAtLeast(0)
-                }
-                bodyStart = (bodyStart + extHeaderSize).coerceAtMost(tagBodyEnd)
-            }
-            val tagBody = data.copyOfRange(bodyStart, tagBodyEnd)
+        } else if (id3.major == 3 || id3.major == 4) {
+            val prepared = prepareId3v2TagBody(id3.major, id3.flags, id3.rawTagBody, emptySet())
+            val tagBody = prepared.body
             var cursor = 0
             while (cursor + 10 <= tagBody.size) {
                 if (tagBody[cursor] == 0.toByte()) break
                 val id = String(tagBody, cursor, 4, Charsets.ISO_8859_1)
                 if (!id.all { it in 'A'..'Z' || it in '0'..'9' }) break
-                val size = resolveId3v2FrameSize(major, tagBody, cursor, emptySet()) ?: break
+                val size = resolveId3v2FrameSize(id3.major, tagBody, cursor, emptySet()) ?: break
                 var payload = tagBody.copyOfRange(cursor + 10, cursor + 10 + size)
                 val frameFlags = tagBody[cursor + 9].toInt() and 0xFF
-                if (major == 4 && (frameFlags and 0x0C) == 0) {
+                if (id3.major == 4 && (frameFlags and 0x0C) == 0) {
                     if ((frameFlags and 0x01) != 0 && payload.size >= 4) {
                         payload = payload.copyOfRange(4, payload.size)
                     }
-                    if ((frameFlags and 0x02) != 0) {
+                    if (prepared.perFrameUnsync || (frameFlags and 0x02) != 0) {
                         payload = deUnsync(payload)
                     }
                 }
@@ -740,34 +892,84 @@ object AudioTagWriter {
 
     private data class Mp4Box(
         val type: String,
-        val start: Int,
-        val end: Int,
+        val start: Long,
+        val end: Long,
         val headerSize: Int,
     ) {
-        val totalSize: Int get() = end - start
-        val payloadStart: Int get() = start + headerSize
+        val totalSize: Long get() = end - start
+        val payloadStart: Long get() = start + headerSize
+    }
+
+    private fun parseTopLevelMp4Boxes(raf: RandomAccessFile, fileLen: Long): List<Mp4Box>? {
+        val boxes = mutableListOf<Mp4Box>()
+        var cursor = 0L
+        val header8 = ByteArray(8)
+        val extSize8 = ByteArray(8)
+        while (cursor + 8L <= fileLen) {
+            raf.seek(cursor)
+            raf.readFully(header8)
+            val size32 = bigEndianUInt32(header8, 0)
+            val type = latin1(header8, 4, 4)
+            val headerSize: Int
+            val totalSize: Long
+            when (size32) {
+                1L -> {
+                    if (cursor + 16L > fileLen) return null
+                    raf.readFully(extSize8)
+                    totalSize = bigEndianLong(extSize8, 0)
+                    headerSize = 16
+                }
+                0L -> {
+                    totalSize = fileLen - cursor
+                    headerSize = 8
+                }
+                else -> {
+                    totalSize = size32
+                    headerSize = 8
+                }
+            }
+            if (totalSize < headerSize.toLong() || cursor + totalSize > fileLen) return null
+            val boxEnd = cursor + totalSize
+            boxes.add(Mp4Box(type = type, start = cursor, end = boxEnd, headerSize = headerSize))
+            cursor = boxEnd
+        }
+        return boxes
+    }
+
+    private fun readMp4MoovBytes(file: File): Pair<Mp4Box, ByteArray>? {
+        val fileLen = file.length()
+        if (fileLen < 16L) return null
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val topBoxes = parseTopLevelMp4Boxes(raf, fileLen) ?: return@use null
+                if (topBoxes.none { it.type == "ftyp" }) return@use null
+                val moovBox = topBoxes.firstOrNull { it.type == "moov" } ?: return@use null
+                if (moovBox.totalSize > MAX_HEADER_BUFFER_BYTES.toLong()) return@use null
+                val moovBytes = ByteArray(moovBox.totalSize.toInt())
+                raf.seek(moovBox.start)
+                raf.readFully(moovBytes)
+                moovBox to moovBytes
+            }
+        }.getOrNull()
     }
 
     private fun writeMp4(file: File, payload: AudioTagPayload): Boolean {
-        val data = runCatching { file.readBytes() }.getOrNull() ?: return false
-        if (data.size < 16) return false
+        val fileLen = file.length()
+        if (fileLen < 16L) return false
 
-        val topBoxes = parseMp4Boxes(data, 0, data.size) ?: return false
-        val moovBox = topBoxes.firstOrNull { it.type == "moov" } ?: return false
-        if (topBoxes.none { it.type == "ftyp" }) return false
-
-        val moovChildren = parseMp4Boxes(data, moovBox.payloadStart, moovBox.end) ?: return false
+        val (moovBox, moovBytes) = readMp4MoovBytes(file) ?: return false
+        val moovChildren = parseMp4Boxes(moovBytes, moovBox.headerSize, moovBytes.size) ?: return false
         val existingUdta = moovChildren.firstOrNull { it.type == "udta" }
         val existingDirectMeta = moovChildren.firstOrNull { it.type == "meta" }
 
         val udtaChildren = if (existingUdta != null) {
-            parseMp4Boxes(data, existingUdta.payloadStart, existingUdta.end) ?: return false
+            parseMp4Boxes(moovBytes, existingUdta.payloadStart.toInt(), existingUdta.end.toInt()) ?: return false
         } else {
             emptyList()
         }
         val existingUdtaMeta = udtaChildren.firstOrNull { it.type == "meta" }
         val sourceMeta = existingUdtaMeta ?: existingDirectMeta
-        val existingIlstItems = extractExistingMp4IlstItems(data, sourceMeta)
+        val existingIlstItems = extractExistingMp4IlstItems(moovBytes, sourceMeta)
 
         val artwork = detectImage(payload.artworkBytes)
         val replacedKeys = hashSetOf<String>()
@@ -831,7 +1033,7 @@ object AudioTagWriter {
         val udtaInner = ByteArrayOutputStream()
         for (child in udtaChildren) {
             if (child.type != "meta") {
-                udtaInner.write(data, child.start, child.totalSize)
+                udtaInner.write(moovBytes, child.start.toInt(), child.totalSize.toInt())
             }
         }
         udtaInner.write(newMetaBox)
@@ -840,49 +1042,69 @@ object AudioTagWriter {
         val moovInner = ByteArrayOutputStream()
         for (child in moovChildren) {
             if (child.type != "udta" && child.type != "meta") {
-                moovInner.write(data, child.start, child.totalSize)
+                moovInner.write(moovBytes, child.start.toInt(), child.totalSize.toInt())
             }
         }
         moovInner.write(newUdtaBox)
         val newMoovBox = makeMp4Box("moov", moovInner.toByteArray())
 
-        val delta = newMoovBox.size - moovBox.totalSize
-        if (delta != 0) {
-            adjustMp4ChunkOffsets(
+        val delta = newMoovBox.size.toLong() - moovBox.totalSize
+        if (delta != 0L) {
+            val shiftedOk = adjustMp4ChunkOffsets(
                 moovBytes = newMoovBox,
                 start = 8,
                 end = newMoovBox.size,
-                minOffsetToShift = moovBox.end.toLong(),
-                delta = delta.toLong(),
+                minOffsetToShift = moovBox.end,
+                delta = delta,
             )
+            if (!shiftedOk) return false
         }
 
-        val out = ByteArrayOutputStream(data.size + delta.coerceAtLeast(0))
-        out.write(data, 0, moovBox.start)
-        out.write(newMoovBox)
-        out.write(data, moovBox.end, data.size - moovBox.end)
-
-        return atomicReplace(file, out.toByteArray()) { tempFile ->
-            if (artwork == null) true else EmbeddedArtworkExtractor.extract(tempFile, needArtwork = true, needLyrics = false).artwork != null
-        }
+        return atomicReplaceStreaming(
+            target = file,
+            writeToTemp = { tempFile ->
+                RandomAccessFile(file, "r").use { srcRaf ->
+                    val srcChannel = srcRaf.channel
+                    FileOutputStream(tempFile).use { fos ->
+                        val dstChannel = fos.channel
+                        if (moovBox.start > 0L) {
+                            transferAll(srcChannel, 0L, moovBox.start, dstChannel)
+                        }
+                        writeAllBytes(dstChannel, newMoovBox)
+                        transferAll(srcChannel, moovBox.end, fileLen - moovBox.end, dstChannel)
+                        fos.fd.sync()
+                    }
+                }
+                true
+            },
+            validator = { tempFile ->
+                if (artwork == null) {
+                    true
+                } else {
+                    EmbeddedArtworkExtractor.extract(tempFile, needArtwork = true, needLyrics = false).artwork != null
+                }
+            },
+        )
     }
 
     private fun parseMp4Boxes(data: ByteArray, start: Int, end: Int): List<Mp4Box>? {
         val boxes = mutableListOf<Mp4Box>()
-        var cursor = start
-        while (cursor + 8 <= end) {
-            val size32 = bigEndianUInt32(data, cursor)
-            val type = latin1(data, cursor + 4, 4)
+        var cursor = start.toLong()
+        val endLong = end.toLong()
+        while (cursor + 8L <= endLong) {
+            val cInt = cursor.toInt()
+            val size32 = bigEndianUInt32(data, cInt)
+            val type = latin1(data, cInt + 4, 4)
             val headerSize: Int
             val totalSize: Long
             when (size32) {
                 1L -> {
-                    if (cursor + 16 > end) return null
-                    totalSize = bigEndianLong(data, cursor + 8)
+                    if (cursor + 16L > endLong) return null
+                    totalSize = bigEndianLong(data, cInt + 8)
                     headerSize = 16
                 }
                 0L -> {
-                    totalSize = (end - cursor).toLong()
+                    totalSize = endLong - cursor
                     headerSize = 8
                 }
                 else -> {
@@ -890,8 +1112,8 @@ object AudioTagWriter {
                     headerSize = 8
                 }
             }
-            if (totalSize < headerSize || cursor + totalSize > end) return null
-            val boxEnd = cursor + totalSize.toInt()
+            if (totalSize < headerSize.toLong() || cursor + totalSize > endLong) return null
+            val boxEnd = cursor + totalSize
             boxes.add(Mp4Box(type = type, start = cursor, end = boxEnd, headerSize = headerSize))
             cursor = boxEnd
         }
@@ -900,15 +1122,17 @@ object AudioTagWriter {
 
     private fun extractExistingMp4IlstItems(data: ByteArray, metaBox: Mp4Box?): List<Pair<String, ByteArray>> {
         if (metaBox == null) return emptyList()
-        val bodyStart = metaBox.payloadStart
-        val bodyEnd = metaBox.end
+        val bodyStart = metaBox.payloadStart.toInt()
+        val bodyEnd = metaBox.end.toInt()
         if (bodyEnd - bodyStart < 8) return emptyList()
 
         // Try FullBox (4-byte version/flags) then QuickTime direct meta.
         val childOffset = if (bodyEnd - bodyStart >= 12) {
             val fullSize = bigEndianUInt32(data, bodyStart + 4)
             val fullType = latin1(data, bodyStart + 8, 4)
-            if (fullType in setOf("hdlr", "ilst", "keys", "free", "udta") && fullSize in 8L..(bodyEnd - bodyStart - 4L)) {
+            if (fullType in setOf("hdlr", "ilst", "keys", "free", "udta") &&
+                (fullSize == 0L || fullSize == 1L || fullSize in 8L..(bodyEnd - bodyStart - 4L))
+            ) {
                 bodyStart + 4
             } else {
                 bodyStart
@@ -919,23 +1143,21 @@ object AudioTagWriter {
 
         val metaChildren = parseMp4Boxes(data, childOffset, bodyEnd) ?: return emptyList()
         val ilst = metaChildren.firstOrNull { it.type == "ilst" } ?: return emptyList()
-        val ilstItems = parseMp4Boxes(data, ilst.payloadStart, ilst.end) ?: return emptyList()
-        return ilstItems.map { box -> box.type to data.copyOfRange(box.start, box.end) }
+        val ilstItems = parseMp4Boxes(data, ilst.payloadStart.toInt(), ilst.end.toInt()) ?: return emptyList()
+        return ilstItems.map { box -> box.type to data.copyOfRange(box.start.toInt(), box.end.toInt()) }
     }
 
     private fun readMp4Summary(file: File, hasArtworkHint: Boolean): EmbeddedTagSummary {
-        val data = runCatching { file.readBytes() }.getOrNull() ?: return EmbeddedTagSummary(hasArtwork = hasArtworkHint)
-        if (data.size < 16) return EmbeddedTagSummary(hasArtwork = hasArtworkHint)
-        val topBoxes = parseMp4Boxes(data, 0, data.size) ?: return EmbeddedTagSummary(hasArtwork = hasArtworkHint)
-        val moovBox = topBoxes.firstOrNull { it.type == "moov" } ?: return EmbeddedTagSummary(hasArtwork = hasArtworkHint)
-        val moovChildren = parseMp4Boxes(data, moovBox.payloadStart, moovBox.end) ?: return EmbeddedTagSummary(hasArtwork = hasArtworkHint)
+        val (moovBox, moovBytes) = readMp4MoovBytes(file) ?: return EmbeddedTagSummary(hasArtwork = hasArtworkHint)
+        val moovChildren = parseMp4Boxes(moovBytes, moovBox.headerSize, moovBytes.size)
+            ?: return EmbeddedTagSummary(hasArtwork = hasArtworkHint)
         val existingUdta = moovChildren.firstOrNull { it.type == "udta" }
         val existingDirectMeta = moovChildren.firstOrNull { it.type == "meta" }
         val udtaMeta = existingUdta?.let { udta ->
-            parseMp4Boxes(data, udta.payloadStart, udta.end)?.firstOrNull { it.type == "meta" }
+            parseMp4Boxes(moovBytes, udta.payloadStart.toInt(), udta.end.toInt())?.firstOrNull { it.type == "meta" }
         }
         val sourceMeta = udtaMeta ?: existingDirectMeta ?: return EmbeddedTagSummary(hasArtwork = hasArtworkHint)
-        val items = extractExistingMp4IlstItems(data, sourceMeta)
+        val items = extractExistingMp4IlstItems(moovBytes, sourceMeta)
 
         var title: String? = null
         var artist: String? = null
@@ -951,17 +1173,19 @@ object AudioTagWriter {
         val keyGenre = mp4Key("\u00A9gen")
 
         for ((itemKey, rawBox) in items) {
-            val childBoxes = parseMp4Boxes(rawBox, 8, rawBox.size) ?: continue
+            val itemHeaderSize = if (rawBox.size >= 16 && bigEndianUInt32(rawBox, 0) == 1L) 16 else 8
+            val childBoxes = parseMp4Boxes(rawBox, itemHeaderSize, rawBox.size) ?: continue
             val dataBox = childBoxes.firstOrNull { it.type == "data" } ?: continue
-            val dataPayloadStart = dataBox.payloadStart + 8
-            if (dataPayloadStart > dataBox.end) continue
+            val dataPayloadStart = dataBox.payloadStart.toInt() + 8
+            val dataEnd = dataBox.end.toInt()
+            if (dataPayloadStart > dataEnd) continue
             when (itemKey) {
-                keyTitle -> if (title == null) title = String(rawBox, dataPayloadStart, dataBox.end - dataPayloadStart, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
-                keyArtist -> if (artist == null) artist = String(rawBox, dataPayloadStart, dataBox.end - dataPayloadStart, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
-                keyAlbum -> if (album == null) album = String(rawBox, dataPayloadStart, dataBox.end - dataPayloadStart, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
-                "aART" -> if (albumArtist == null) albumArtist = String(rawBox, dataPayloadStart, dataBox.end - dataPayloadStart, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
-                keyGenre -> if (genre == null) genre = String(rawBox, dataPayloadStart, dataBox.end - dataPayloadStart, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
-                "trkn" -> if (trackNumber == null && dataBox.end - dataPayloadStart >= 4) {
+                keyTitle -> if (title == null) title = String(rawBox, dataPayloadStart, dataEnd - dataPayloadStart, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
+                keyArtist -> if (artist == null) artist = String(rawBox, dataPayloadStart, dataEnd - dataPayloadStart, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
+                keyAlbum -> if (album == null) album = String(rawBox, dataPayloadStart, dataEnd - dataPayloadStart, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
+                "aART" -> if (albumArtist == null) albumArtist = String(rawBox, dataPayloadStart, dataEnd - dataPayloadStart, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
+                keyGenre -> if (genre == null) genre = String(rawBox, dataPayloadStart, dataEnd - dataPayloadStart, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
+                "trkn" -> if (trackNumber == null && dataEnd - dataPayloadStart >= 4) {
                     val num = ((rawBox[dataPayloadStart + 2].toInt() and 0xFF) shl 8) or
                         (rawBox[dataPayloadStart + 3].toInt() and 0xFF)
                     if (num > 0) trackNumber = num
@@ -987,26 +1211,52 @@ object AudioTagWriter {
         end: Int,
         minOffsetToShift: Long,
         delta: Long,
-    ) {
-        var cursor = start
-        while (cursor + 8 <= end) {
-            val size32 = bigEndianUInt32(moovBytes, cursor)
-            if (size32 < 8L || cursor + size32 > end) break
-            val boxEnd = cursor + size32.toInt()
-            val type = latin1(moovBytes, cursor + 4, 4)
+    ): Boolean {
+        var cursor = start.toLong()
+        val endLong = end.toLong()
+        while (cursor + 8L <= endLong) {
+            val cInt = cursor.toInt()
+            val size32 = bigEndianUInt32(moovBytes, cInt)
+            val headerSize: Int
+            val totalSize: Long
+            when (size32) {
+                1L -> {
+                    if (cursor + 16L > endLong) return false
+                    totalSize = bigEndianLong(moovBytes, cInt + 8)
+                    headerSize = 16
+                }
+                0L -> {
+                    totalSize = endLong - cursor
+                    headerSize = 8
+                }
+                else -> {
+                    totalSize = size32
+                    headerSize = 8
+                }
+            }
+            if (totalSize < headerSize.toLong() || cursor + totalSize > endLong) return false
+            val boxEnd = (cursor + totalSize).toInt()
+            val payloadStart = cInt + headerSize
+            val type = latin1(moovBytes, cInt + 4, 4)
             when (type) {
                 "trak", "mdia", "minf", "stbl" -> {
-                    adjustMp4ChunkOffsets(moovBytes, cursor + 8, boxEnd, minOffsetToShift, delta)
+                    if (!adjustMp4ChunkOffsets(moovBytes, payloadStart, boxEnd, minOffsetToShift, delta)) {
+                        return false
+                    }
                 }
                 "stco" -> {
-                    if (cursor + 16 <= boxEnd) {
-                        val count = bigEndianInt(moovBytes, cursor + 12)
-                        var p = cursor + 16
+                    if (payloadStart + 8 <= boxEnd) {
+                        val count = bigEndianInt(moovBytes, payloadStart + 4)
+                        if (count < 0) return false
+                        var p = payloadStart + 8
                         for (i in 0 until count) {
                             if (p + 4 > boxEnd) break
                             val oldOff = bigEndianUInt32(moovBytes, p)
                             if (oldOff >= minOffsetToShift) {
-                                val nextOff = (oldOff + delta).coerceAtLeast(0L)
+                                val nextOff = oldOff + delta
+                                if (nextOff < 0L || nextOff > 0xFFFF_FFFFL) {
+                                    return false
+                                }
                                 writeUInt32BE(moovBytes, p, nextOff)
                             }
                             p += 4
@@ -1014,14 +1264,18 @@ object AudioTagWriter {
                     }
                 }
                 "co64" -> {
-                    if (cursor + 16 <= boxEnd) {
-                        val count = bigEndianInt(moovBytes, cursor + 12)
-                        var p = cursor + 16
+                    if (payloadStart + 8 <= boxEnd) {
+                        val count = bigEndianInt(moovBytes, payloadStart + 4)
+                        if (count < 0) return false
+                        var p = payloadStart + 8
                         for (i in 0 until count) {
                             if (p + 8 > boxEnd) break
                             val oldOff = bigEndianLong(moovBytes, p)
                             if (oldOff >= minOffsetToShift) {
-                                val nextOff = (oldOff + delta).coerceAtLeast(0L)
+                                val nextOff = oldOff + delta
+                                if (nextOff < 0L) {
+                                    return false
+                                }
                                 writeInt64BE(moovBytes, p, nextOff)
                             }
                             p += 8
@@ -1029,8 +1283,9 @@ object AudioTagWriter {
                     }
                 }
             }
-            cursor = boxEnd
+            cursor += totalSize
         }
+        return true
     }
 
     private fun mp4Key(s: String): String =
@@ -1072,17 +1327,50 @@ object AudioTagWriter {
 
     // region Helpers
 
-    private fun atomicReplace(
+    private fun writeAllBytes(dst: FileChannel, bytes: ByteArray) {
+        val buf = ByteBuffer.wrap(bytes)
+        while (buf.hasRemaining()) {
+            dst.write(buf)
+        }
+    }
+
+    private fun transferAll(src: FileChannel, startOffset: Long, byteCount: Long, dst: FileChannel) {
+        var pos = startOffset
+        var remaining = byteCount
+        while (remaining > 0L) {
+            val chunk = remaining.coerceAtMost(8L * 1024L * 1024L)
+            val transferred = src.transferTo(pos, chunk, dst)
+            if (transferred <= 0L) {
+                val buf = ByteBuffer.allocate(minOf(remaining, 64L * 1024L).toInt())
+                val read = src.read(buf, pos)
+                if (read <= 0) throw EOFException("Unexpected EOF during FileChannel transfer")
+                buf.flip()
+                while (buf.hasRemaining()) {
+                    dst.write(buf)
+                }
+                pos += read.toLong()
+                remaining -= read.toLong()
+            } else {
+                pos += transferred
+                remaining -= transferred
+            }
+        }
+    }
+
+    private fun atomicReplaceStreaming(
         target: File,
-        bytes: ByteArray,
+        writeToTemp: (File) -> Boolean,
         validator: (File) -> Boolean,
     ): Boolean {
         val parent = target.parentFile ?: return false
         val temp = File(parent, ".${target.name}.tagtmp.${System.nanoTime()}")
         return try {
-            temp.writeBytes(bytes)
+            if (!writeToTemp(temp) || !temp.exists() || temp.length() <= 0L) {
+                runCatching { temp.delete() }
+                return false
+            }
             if (!validator(temp)) {
-                temp.delete()
+                runCatching { temp.delete() }
                 return false
             }
             if (!temp.renameTo(target)) {

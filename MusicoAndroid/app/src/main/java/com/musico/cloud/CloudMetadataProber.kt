@@ -153,7 +153,6 @@ class AndroidCloudProbeNetworkMonitor(context: Context) : CloudProbeNetworkMonit
 class CloudMetadataProber(
     private val httpClient: CloudHttpClient,
     private val providerRegistry: CloudProviderRegistry,
-    private val audioCache: CloudAudioCache?,
     private val prefs: CloudMetadataProbePrefs,
     private val networkMonitor: CloudProbeNetworkMonitor?,
     private val resolveStream: suspend (Track, LibraryRoot?) -> ResolvedStream,
@@ -281,7 +280,7 @@ class CloudMetadataProber(
         val (track, root) = lookupTrackAndRoot(trackId) ?: return false
         if (!isFileEmbeddedTrack(track, root)) return false
         if (!ignoreWifiGate && !canRunNetworkProbe()) {
-            return probeCachedOnly(track)
+            return false
         }
         val alreadyRunning = stateMutex.withLock {
             if (trackId in inFlightIds) return@withLock true
@@ -309,14 +308,6 @@ class CloudMetadataProber(
         } finally {
             stateMutex.withLock { inFlightIds.remove(track.id) }
         }
-    }
-
-    private suspend fun probeCachedOnly(track: Track): Boolean {
-        val cached = audioCache?.latestCachedFile(track.id) ?: return false
-        val parsed = runCatching { AudioHeaderParser.parse(cached) }.getOrNull() ?: return false
-        if (!hasUsefulMetadata(parsed.metadata)) return false
-        onProbeSucceeded(track.id, parsed)
-        return true
     }
 
     private fun canRunNetworkProbe(): Boolean {
@@ -361,15 +352,14 @@ class CloudMetadataProber(
                     continue
                 }
                 val allowHttp = canRunNetworkProbe()
-                val cachedFile = audioCache?.latestCachedFile(track.id)
-                if (cachedFile == null && !allowHttp) {
+                if (!allowHttp) {
                     // Put back in queue and wait for network change or preference toggle
                     stateMutex.withLock {
                         pendingOrder[next.trackId] = next
                     }
                     return
                 }
-                val result = executeProbe(track, root, allowHttp = allowHttp)
+                val result = executeProbe(track, root, allowHttp = true)
                 if (result != null && hasUsefulMetadata(result.metadata)) {
                     onProbeSucceeded(track.id, result)
                     stateMutex.withLock { failedSessionIds.remove(track.id) }
@@ -415,13 +405,6 @@ class CloudMetadataProber(
         root: LibraryRoot?,
         allowHttp: Boolean,
     ): ParsedAudioHeaderResult? {
-        audioCache?.latestCachedFile(track.id)?.let { cachedFile ->
-            val parsed = runCatching { AudioHeaderParser.parse(cachedFile) }.getOrNull()
-            if (parsed != null && hasUsefulMetadata(parsed.metadata)) {
-                return parsed.copy(discoveredSize = parsed.discoveredSize ?: cachedFile.length().takeIf { it > 0L })
-            }
-        }
-
         if (!allowHttp) return null
 
         val stream = resolveStream(track, root)

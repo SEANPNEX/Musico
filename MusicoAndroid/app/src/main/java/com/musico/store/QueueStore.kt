@@ -1,5 +1,6 @@
 package com.musico.store
 
+import com.musico.core.CoalescingJsonWriter
 import com.musico.core.Persistence
 import com.musico.model.PlayQueue
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,6 +24,7 @@ data class QueueUiState(
 
 class QueueStore(
     directory: File,
+    persistenceDebounceMs: Long = 0L,
 ) {
     @Serializable
     private data class QueueFile(
@@ -30,12 +32,15 @@ class QueueStore(
         val activeId: String,
     )
 
+    private val stateLock = Any()
     private val file = File(directory, "queues.json")
     private val _state: MutableStateFlow<QueueUiState>
     val state: StateFlow<QueueUiState>
 
     @Volatile
     var onReferencedTrackIdsChanged: ((Set<String>) -> Unit)? = null
+
+    private val writer: CoalescingJsonWriter<QueueFile>
 
     init {
         val loaded = Persistence.load<QueueFile>(file)
@@ -52,6 +57,17 @@ class QueueStore(
         }
         _state = MutableStateFlow(initialState)
         state = _state.asStateFlow()
+        writer = CoalescingJsonWriter(
+            file = file,
+            debounceMs = persistenceDebounceMs,
+            snapshotProvider = {
+                synchronized(stateLock) {
+                    val current = _state.value
+                    QueueFile(queues = current.queues, activeId = current.activeId)
+                }
+            },
+            writeFn = { value, target -> Persistence.save(value, target) },
+        )
     }
 
     val active: PlayQueue
@@ -60,26 +76,44 @@ class QueueStore(
     fun allReferencedTrackIds(): Set<String> =
         _state.value.queues.flatMapTo(HashSet()) { it.trackIds }
 
+    /**
+     * Synchronous flush to disk (used by lifecycle stop / explicit position flush / tests).
+     */
     fun save() {
-        val current = _state.value
-        runCatching {
-            Persistence.save(QueueFile(queues = current.queues, activeId = current.activeId), file)
-        }
+        writer.flush(force = true)
     }
 
-    private fun saveAndNotify() {
-        save()
+    fun flushPersistence() {
+        writer.flush(force = false)
+    }
+
+    fun close() {
+        writer.close()
+    }
+
+    private fun scheduleSave() {
+        writer.scheduleSave()
+    }
+
+    private fun scheduleSaveAndNotify() {
+        scheduleSave()
         onReferencedTrackIdsChanged?.invoke(allReferencedTrackIds())
     }
 
     fun update(id: String, block: (PlayQueue) -> PlayQueue) {
-        val current = _state.value
-        val index = current.queues.indexOfFirst { it.id == id }
-        if (index < 0) return
-        val updatedList = current.queues.toMutableList()
-        updatedList[index] = block(updatedList[index])
-        _state.value = current.copy(queues = updatedList)
-        saveAndNotify()
+        var changed = false
+        synchronized(stateLock) {
+            val current = _state.value
+            val index = current.queues.indexOfFirst { it.id == id }
+            if (index < 0) return
+            val updatedList = current.queues.toMutableList()
+            updatedList[index] = block(updatedList[index])
+            _state.value = current.copy(queues = updatedList)
+            changed = true
+        }
+        if (changed) {
+            scheduleSaveAndNotify()
+        }
     }
 
     fun updateActive(block: (PlayQueue) -> PlayQueue) {
@@ -90,12 +124,14 @@ class QueueStore(
      * Records playback position in memory without writing to disk; callers flush with [save].
      */
     fun setActivePosition(timeSec: Double) {
-        val current = _state.value
-        val index = current.queues.indexOfFirst { it.id == current.activeId }
-        if (index < 0) return
-        val updatedList = current.queues.toMutableList()
-        updatedList[index] = updatedList[index].copy(positionSec = timeSec)
-        _state.value = current.copy(queues = updatedList)
+        synchronized(stateLock) {
+            val current = _state.value
+            val index = current.queues.indexOfFirst { it.id == current.activeId }
+            if (index < 0) return
+            val updatedList = current.queues.toMutableList()
+            updatedList[index] = updatedList[index].copy(positionSec = timeSec)
+            _state.value = current.copy(queues = updatedList)
+        }
     }
 
     fun addQueue(
@@ -105,21 +141,24 @@ class QueueStore(
         startAt: Int = 0,
         activate: Boolean = false,
     ): String {
-        val current = _state.value
-        val title = resolveQueueTitle(name, current.queues)
-        val base = PlayQueue(name = title)
-        val queue = if (trackIds.isNotEmpty()) base.replace(trackIds, startAt = startAt) else base
-        _state.value = current.copy(
-            queues = current.queues + queue,
-            activeId = if (activate) queue.id else current.activeId,
-            viewedId = if (selectAsViewed || activate) queue.id else current.viewedId,
-        )
-        if (trackIds.isNotEmpty()) {
-            saveAndNotify()
-        } else {
-            save()
+        val queueId = synchronized(stateLock) {
+            val current = _state.value
+            val title = resolveQueueTitle(name, current.queues)
+            val base = PlayQueue(name = title)
+            val queue = if (trackIds.isNotEmpty()) base.replace(trackIds, startAt = startAt) else base
+            _state.value = current.copy(
+                queues = current.queues + queue,
+                activeId = if (activate) queue.id else current.activeId,
+                viewedId = if (selectAsViewed || activate) queue.id else current.viewedId,
+            )
+            queue.id
         }
-        return queue.id
+        if (trackIds.isNotEmpty()) {
+            scheduleSaveAndNotify()
+        } else {
+            scheduleSave()
+        }
+        return queueId
     }
 
     /**
@@ -132,28 +171,30 @@ class QueueStore(
         trackIds: List<String> = emptyList(),
         startAt: Int = 0,
     ): Pair<String, Boolean> {
-        val current = _state.value
-        val title = resolveQueueTitle(name, current.queues)
-        val existingIndex = current.queues.indexOfFirst { it.name == title }
-        val created = PlayQueue(name = title).replace(trackIds, startAt = startAt)
+        val result = synchronized(stateLock) {
+            val current = _state.value
+            val title = resolveQueueTitle(name, current.queues)
+            val existingIndex = current.queues.indexOfFirst { it.name == title }
+            val created = PlayQueue(name = title).replace(trackIds, startAt = startAt)
 
-        return if (existingIndex >= 0) {
-            val existing = current.queues[existingIndex]
-            val wasActive = existing.id == current.activeId
-            val wasViewed = existing.id == current.viewedId
-            val nextQueues = current.queues.toMutableList().apply {
-                this[existingIndex] = created
+            if (existingIndex >= 0) {
+                val existing = current.queues[existingIndex]
+                val wasActive = existing.id == current.activeId
+                val wasViewed = existing.id == current.viewedId
+                val nextQueues = current.queues.toMutableList().apply {
+                    this[existingIndex] = created
+                }
+                val nextActiveId = if (wasActive) created.id else current.activeId
+                val nextViewedId = if (wasViewed) created.id else current.viewedId
+                _state.value = QueueUiState(queues = nextQueues, activeId = nextActiveId, viewedId = nextViewedId)
+                created.id to wasActive
+            } else {
+                _state.value = current.copy(queues = current.queues + created)
+                created.id to false
             }
-            val nextActiveId = if (wasActive) created.id else current.activeId
-            val nextViewedId = if (wasViewed) created.id else current.viewedId
-            _state.value = QueueUiState(queues = nextQueues, activeId = nextActiveId, viewedId = nextViewedId)
-            saveAndNotify()
-            created.id to wasActive
-        } else {
-            _state.value = current.copy(queues = current.queues + created)
-            saveAndNotify()
-            created.id to false
         }
+        scheduleSaveAndNotify()
+        return result
     }
 
     private fun resolveQueueTitle(name: String?, queues: List<PlayQueue>): String {
@@ -173,71 +214,91 @@ class QueueStore(
 
     /** Deletes a queue. The last remaining queue cannot be deleted. */
     fun delete(id: String) {
-        val current = _state.value
-        if (current.queues.size <= 1) return
-        val index = current.queues.indexOfFirst { it.id == id }
-        if (index < 0) return
-        val nextQueues = current.queues.toMutableList().apply { removeAt(index) }
-        val fallbackId = nextQueues[min(index, nextQueues.lastIndex)].id
-        val nextActiveId = if (current.activeId == id) fallbackId else current.activeId
-        val nextViewedId = if (current.viewedId == id) fallbackId else current.viewedId
-        _state.value = QueueUiState(queues = nextQueues, activeId = nextActiveId, viewedId = nextViewedId)
-        saveAndNotify()
+        var deleted = false
+        synchronized(stateLock) {
+            val current = _state.value
+            if (current.queues.size <= 1) return
+            val index = current.queues.indexOfFirst { it.id == id }
+            if (index < 0) return
+            val nextQueues = current.queues.toMutableList().apply { removeAt(index) }
+            val fallbackId = nextQueues[min(index, nextQueues.lastIndex)].id
+            val nextActiveId = if (current.activeId == id) fallbackId else current.activeId
+            val nextViewedId = if (current.viewedId == id) fallbackId else current.viewedId
+            _state.value = QueueUiState(queues = nextQueues, activeId = nextActiveId, viewedId = nextViewedId)
+            deleted = true
+        }
+        if (deleted) {
+            scheduleSaveAndNotify()
+        }
     }
 
     fun selectViewedQueue(id: String) {
-        val current = _state.value
-        if (current.viewedId == id) return
-        if (current.queues.none { it.id == id }) return
-        _state.value = current.copy(viewedId = id)
+        synchronized(stateLock) {
+            val current = _state.value
+            if (current.viewedId == id) return
+            if (current.queues.none { it.id == id }) return
+            _state.value = current.copy(viewedId = id)
+        }
     }
 
     fun setActive(id: String, syncViewed: Boolean = true) {
-        val current = _state.value
-        if (current.queues.none { it.id == id }) return
-        _state.value = current.copy(
-            activeId = id,
-            viewedId = if (syncViewed) id else current.viewedId,
-        )
-        save()
+        var changed = false
+        synchronized(stateLock) {
+            val current = _state.value
+            if (current.queues.none { it.id == id }) return
+            _state.value = current.copy(
+                activeId = id,
+                viewedId = if (syncViewed) id else current.viewedId,
+            )
+            changed = true
+        }
+        if (changed) {
+            scheduleSave()
+        }
     }
 
     fun removeTracks(ids: Set<String>) {
         if (ids.isEmpty()) return
-        val current = _state.value
-        val nextQueues = current.queues.map { queue ->
-            val valid = queue.trackIds.toSet() - ids
-            queue.removeTracksNotIn(valid)
+        synchronized(stateLock) {
+            val current = _state.value
+            val nextQueues = current.queues.map { queue ->
+                val valid = queue.trackIds.toSet() - ids
+                queue.removeTracksNotIn(valid)
+            }
+            _state.value = current.copy(queues = nextQueues)
         }
-        _state.value = current.copy(queues = nextQueues)
-        saveAndNotify()
+        scheduleSaveAndNotify()
     }
 
     fun remapTracks(idMap: Map<String, String>) {
         if (idMap.isEmpty()) return
-        val current = _state.value
         var changed = false
-        val nextQueues = current.queues.map { queue ->
-            var qChanged = false
-            val mappedIds = queue.trackIds.map { tid ->
-                val next = idMap[tid]
-                if (next != null && next != tid) {
-                    qChanged = true
-                    next
+        synchronized(stateLock) {
+            val current = _state.value
+            val nextQueues = current.queues.map { queue ->
+                var qChanged = false
+                val mappedIds = queue.trackIds.map { tid ->
+                    val next = idMap[tid]
+                    if (next != null && next != tid) {
+                        qChanged = true
+                        next
+                    } else {
+                        tid
+                    }
+                }
+                if (qChanged) {
+                    changed = true
+                    queue.copy(trackIds = mappedIds)
                 } else {
-                    tid
+                    queue
                 }
             }
-            if (qChanged) {
-                changed = true
-                queue.copy(trackIds = mappedIds)
-            } else {
-                queue
+            if (changed) {
+                _state.value = current.copy(queues = nextQueues)
             }
         }
         if (changed) {
-            _state.value = current.copy(queues = nextQueues)
-            saveAndNotify()
+            scheduleSaveAndNotify()
         }
     }
 }

@@ -5,8 +5,6 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
-import com.musico.cloud.AndroidCloudProbeNetworkMonitor
-import com.musico.cloud.CloudAudioCache
 import com.musico.cloud.CloudErrorCode
 import com.musico.cloud.CloudExporter
 import com.musico.cloud.CloudFolderManifest
@@ -29,14 +27,8 @@ import com.musico.core.AudioTagWriter
 import com.musico.core.CloudThumbnailCache
 import com.musico.core.EmbeddedArtworkExtractor
 import com.musico.core.FolderScanner
-import com.musico.core.LocalCloudDiscovery
-import com.musico.core.LrcParser
-import com.musico.core.LyricsNameMatcher
 import com.musico.core.MetadataReading
 import com.musico.core.ParsedAudioHeaderResult
-import com.musico.core.Persistence
-import com.musico.core.ScannedFile
-import com.musico.core.TrackMetadata
 import com.musico.extensions.CloudMetadataMode
 import com.musico.extensions.CloudProviderAvailability
 import com.musico.extensions.CloudProviderIds
@@ -58,20 +50,21 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.Serializable
 import java.io.File
-import java.text.Normalizer
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
 sealed class LibraryException(message: String) : Exception(message) {
@@ -107,6 +100,7 @@ data class LibraryUiState(
     val folderSortOrders: Map<String, TrackSortOrder> = emptyMap(),
     val folderTrackOrders: Map<String, List<String>> = emptyMap(),
     val isScanning: Boolean = false,
+    // Retained as default-zero until Wave 2A migrates FoldersScreen to LibraryStore.scanProgress.
     val scanDone: Int = 0,
     val scanTotal: Int = 0,
     val cloudSyncProgress: Map<String, CloudSyncProgress> = emptyMap(),
@@ -124,31 +118,14 @@ class LibraryStore(
     val providerRegistry: CloudProviderRegistry = CloudProviderRegistry(
         googleDriveClient = googleDriveClient,
     ),
-    private val cloudAudioCache: CloudAudioCache? = null,
     private val cloudStreamResolver: CloudStreamResolver? = null,
     private val cloudMetadataProbePrefs: CloudMetadataProbePrefs = CloudMetadataProbePrefs(context),
     private val cloudProbeNetworkMonitor: CloudProbeNetworkMonitor? = null,
     private val enableCloudMetadataProbing: Boolean = context != null,
-) {
-    @Serializable
-    private data class LibraryFile(
-        val roots: List<LibraryRoot> = emptyList(),
-        val tracks: List<Track> = emptyList(),
-        val readerVersion: Int? = null,
-        val trackUris: Map<String, String> = emptyMap(),
-        val metadataOverrides: Map<String, TrackMetadataOverride> = emptyMap(),
-        val folderSortOrders: Map<String, TrackSortOrder> = emptyMap(),
-        val folderTrackOrders: Map<String, List<String>> = emptyMap(),
-        val ephemeralTracks: Map<String, Track> = emptyMap(),
-    )
-
-    @Serializable
-    private data class PlaylistFile(
-        val playlists: List<Playlist> = emptyList(),
-        val favourites: Set<String> = emptySet(),
-        val favouritesSortOrder: TrackSortOrder = TrackSortOrder.NAME_ASC,
-    )
-
+    private val persistenceDebounceMs: Long = 0L,
+    private val deferInitialLoad: Boolean = false,
+    onInitialLoadComplete: (() -> Unit)? = null,
+) : AutoCloseable {
     var onBeforeDeletingTracks: ((Set<String>) -> Unit)? = null
     var onTracksRemoved: ((Set<String>) -> Unit)? = null
     var onTracksRemapped: ((Map<String, String>) -> Unit)? = null
@@ -156,12 +133,18 @@ class LibraryStore(
     var onTrackUpdated: ((Track) -> Unit)? = null
     var referencedQueueTrackIdsProvider: (() -> Set<String>)? = null
 
-    private val libraryFile = File(directory, "library.json")
-    private val playlistsFile = File(directory, "playlists.json")
     private val batchSize = scanBatchSize.coerceAtLeast(1)
+    private val stateLock = Any()
+    private val loadCallbackLock = Any()
+    private val onLoadedCallbacks = ArrayList<() -> Unit>()
+    private val initScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    @Volatile
+    private var initialLoadCompleted: Boolean = !deferInitialLoad
+    private var initialLoadJob: Job? = null
+
+    // All mutable library structures below are strictly guarded by [stateLock].
     private var rereadAll = false
-    private var byId: Map<String, Track> = emptyMap()
     private val ephemeralTracks = LinkedHashMap<String, Track>()
     private val persistedEphemeralIds = HashSet<String>()
     private val trackUris = mutableMapOf<String, String>()
@@ -169,51 +152,173 @@ class LibraryStore(
     private val folderSortOrders = mutableMapOf<String, TrackSortOrder>()
     private val folderTrackOrders = mutableMapOf<String, List<String>>()
 
+    @Volatile
+    var index: LibraryIndex = LibraryIndex.EMPTY
+        private set
+
     private var rescanRequested = false
     private var scanningJob: Job? = null
-    private val stateLock = Any()
-    private val cloudSyncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val activeCloudSyncJobs = ConcurrentHashMap<String, Job>()
-    private val cloudPriorityPaths = ConcurrentHashMap<String, String>()
-    private val knownCloudSubfolders = ConcurrentHashMap<String, Set<String>>()
-    private val mergingCloudRootIds = ConcurrentHashMap.newKeySet<String>()
 
     private val _state = MutableStateFlow(LibraryUiState())
     val state: StateFlow<LibraryUiState> = _state.asStateFlow()
 
+    private val _scanProgress = MutableStateFlow(ScanProgress())
+    val scanProgress: StateFlow<ScanProgress> = _scanProgress.asStateFlow()
+
+    private val _lastCloudMerge = MutableStateFlow<CloudRootMergeEvent?>(null)
+    val lastCloudMerge: StateFlow<CloudRootMergeEvent?> = _lastCloudMerge.asStateFlow()
+
     val cloudMetadataProbeSettings: StateFlow<CloudMetadataProbeSettings> = cloudMetadataProbePrefs.settings
+
+    private val persistence: LibraryPersistence = LibraryPersistence(
+        directory = directory,
+        debounceMs = persistenceDebounceMs,
+        snapshotLibrary = { snapshotLibraryForPersistence() },
+        snapshotPlaylists = { synchronized(stateLock) { playlistRepository.snapshotLocked() } },
+    )
+
+    private val playlistRepository: PlaylistRepository = PlaylistRepository(
+        stateLock = stateLock,
+        stateFlow = _state,
+        trackLookup = { id -> track(id) },
+        tracksLookup = { ids -> tracks(ids) },
+        scheduleSave = { schedulePlaylistsSave() },
+    )
+
+    private val lyricsRepository: LibraryLyricsRepository = LibraryLyricsRepository(
+        appFolderDir = appFolderDir,
+        reader = reader,
+        context = context,
+        stateProvider = { _state.value },
+        uriForTrack = { track -> uriFor(track) },
+    )
+
+    private val localScanner: LocalLibraryScanner = LocalLibraryScanner(
+        appFolderDir = appFolderDir,
+        reader = reader,
+        artwork = artwork,
+        context = context,
+        fileFromUriString = ::fileFromUriString,
+        applyMetadataOverride = { track -> synchronized(stateLock) { applyMetadataOverrideLocked(track) } },
+    )
+
+    private val cloudSyncCoordinator: CloudLibrarySyncCoordinator = CloudLibrarySyncCoordinator(
+        stateLock = stateLock,
+        providerRegistry = providerRegistry,
+        artwork = artwork,
+        readState = { _state.value },
+        updateStateLocked = { next -> _state.value = next },
+        buildAndInstallIndexLocked = { tracks -> buildAndInstallIndexLocked(tracks) },
+        buildCloudTracks = { root, provider, items, existingByRel, nowMs, existingByRemoteId ->
+            buildCloudTracks(root, provider, items, existingByRel, nowMs, existingByRemoteId)
+        },
+        applySingleProbeLocked = { existing, root, update ->
+            applySingleProbeLocked(existing, root, update)
+        },
+        scheduleLibrarySave = { scheduleLibrarySave() },
+        enqueueCloudProbeCandidates = { tracks -> enqueueCloudProbeCandidates(tracks) },
+        onTracksRemovedOnComplete = { removedIds ->
+            synchronized(stateLock) {
+                for (id in removedIds) {
+                    trackUris.remove(id)
+                    metadataOverrides.remove(id)
+                }
+            }
+            forget(removedIds)
+        },
+        onFolderAdded = { folderName, trackIds -> onFolderAdded?.invoke(folderName, trackIds) },
+        onTrackUpdated = { track -> onTrackUpdated?.invoke(track) },
+    )
+
     private val effectiveStreamResolver: CloudStreamResolver by lazy {
-        cloudStreamResolver ?: CloudStreamResolver(providerRegistry, cloudAudioCache)
+        cloudStreamResolver ?: CloudStreamResolver(providerRegistry)
     }
+
     internal val cloudMetadataProber: CloudMetadataProber? = if (enableCloudMetadataProbing) {
         CloudMetadataProber(
             httpClient = cloudHttpClient,
             providerRegistry = providerRegistry,
-            audioCache = cloudAudioCache,
             prefs = cloudMetadataProbePrefs,
             networkMonitor = cloudProbeNetworkMonitor,
             resolveStream = { track, root -> effectiveStreamResolver.resolve(track, root) },
             lookupTrackAndRoot = { trackId -> lookupTrackAndRootForProber(trackId) },
             listCandidateTrackIds = { listCloudProbeCandidates() },
-            onProbeSucceeded = { trackId, parsed -> applyProbedMetadata(trackId, parsed) },
+            onProbeSucceeded = { trackId, parsed ->
+                cloudSyncCoordinator.submitProbedMetadata(trackId, parsed, immediate = false)
+            },
         )
     } else {
         null
     }
 
-    private val _lastCloudMerge = MutableStateFlow<CloudRootMergeEvent?>(null)
-    val lastCloudMerge: StateFlow<CloudRootMergeEvent?> = _lastCloudMerge.asStateFlow()
-
     init {
-        val loadedLib = Persistence.load<LibraryFile>(libraryFile)
-        rereadAll = loadedLib != null && loadedLib.readerVersion != READER_VERSION
+        if (onInitialLoadComplete != null) {
+            synchronized(loadCallbackLock) {
+                onLoadedCallbacks.add(onInitialLoadComplete)
+            }
+        }
+        if (deferInitialLoad) {
+            initialLoadJob = initScope.launch {
+                loadInitialFromDisk(runAvailabilityOnCaller = true)
+            }
+        } else {
+            loadInitialFromDisk(runAvailabilityOnCaller = true)
+        }
+    }
 
+    /**
+     * Registers [callback] to be invoked once the initial library load completes (or immediately
+     * if already loaded).
+     */
+    fun invokeOnLoaded(callback: () -> Unit) {
+        val invokeNow = synchronized(loadCallbackLock) {
+            if (initialLoadCompleted) {
+                true
+            } else {
+                onLoadedCallbacks.add(callback)
+                false
+            }
+        }
+        if (invokeNow) {
+            callback()
+        }
+    }
+
+    /**
+     * Suspends until deferred initial library loading finishes. No-op when already loaded.
+     */
+    suspend fun ensureLoaded() {
+        initialLoadJob?.join()
+    }
+
+    /**
+     * Flushes any coalesced metadata probe updates and pending debounced JSON writes to disk.
+     */
+    fun flushPersistence() {
+        cloudSyncCoordinator.flushPendingProbes()
+        if (initialLoadCompleted) {
+            persistence.flushAll(force = false)
+        }
+    }
+
+    override fun close() {
+        cloudSyncCoordinator.close()
+        cloudMetadataProber?.close()
+        if (initialLoadCompleted) {
+            persistence.close()
+        }
+        initScope.cancel()
+    }
+
+    private fun loadInitialFromDisk(runAvailabilityOnCaller: Boolean) {
+        val loadedLib = persistence.loadLibrary()
+        val loadedPlaylists = persistence.loadPlaylists()
         val savedAppRoot = loadedLib?.roots?.firstOrNull { it.kind == RootKind.APP_FOLDER }
         val userRoots = loadedLib?.roots
             ?.filter { it.kind != RootKind.APP_FOLDER }
             .orEmpty()
-            .map { migrateLegacySubfolderTracking(it) }
-        val appRoot = migrateLegacySubfolderTracking(
+            .map { localScanner.migrateLegacySubfolderTracking(it) }
+        val appRoot = localScanner.migrateLegacySubfolderTracking(
             LibraryRoot(
                 id = LibraryRoot.APP_FOLDER_ID,
                 name = APP_FOLDER_NAME,
@@ -235,38 +340,82 @@ class LibraryStore(
         val initialRoots = listOf(appRoot) + userRoots
         makeAppFolderVisible(appFolderDir)
 
+        val initialSortOrders = LinkedHashMap<String, TrackSortOrder>()
+        val initialTrackOrders = LinkedHashMap<String, List<String>>()
+        val initialOverrides = LinkedHashMap<String, TrackMetadataOverride>()
+        val initialUris = LinkedHashMap<String, String>()
+        val initialEphemerals = LinkedHashMap<String, Track>()
+
         if (loadedLib != null) {
-            trackUris.putAll(loadedLib.trackUris)
-            metadataOverrides.putAll(loadedLib.metadataOverrides)
-            folderSortOrders.putAll(loadedLib.folderSortOrders)
-            folderTrackOrders.putAll(loadedLib.folderTrackOrders)
+            initialUris.putAll(loadedLib.trackUris)
+            initialOverrides.putAll(loadedLib.metadataOverrides)
+            initialSortOrders.putAll(loadedLib.folderSortOrders)
+            initialTrackOrders.putAll(loadedLib.folderTrackOrders)
             for ((eid, etrack) in loadedLib.ephemeralTracks) {
-                ephemeralTracks[eid] = etrack.copy(isEphemeral = true)
-                persistedEphemeralIds.add(eid)
+                initialEphemerals[eid] = etrack.copy(isEphemeral = true)
             }
-            migrateCloudFolderKeys(initialRoots)
+            migrateCloudFolderKeysMap(initialRoots, initialSortOrders, initialTrackOrders)
         }
 
-        val initialAvailable = computeAvailableRootIds(initialRoots)
-        val initialTracks = loadedLib?.tracks.orEmpty().map { applyMetadataOverride(it) }
-        val loadedPlaylists = Persistence.load<PlaylistFile>(playlistsFile)
+        val initialTracks = loadedLib?.tracks.orEmpty().map { track ->
+            applyMetadataOverrideWithMap(track, initialOverrides)
+        }
+        val initialIndex = LibraryIndex.build(initialTracks)
 
-        val (albums, artists, idMap) = buildIndices(initialTracks)
-        byId = idMap
+        synchronized(stateLock) {
+            rereadAll = loadedLib != null && loadedLib.readerVersion != READER_VERSION
+            trackUris.putAll(initialUris)
+            metadataOverrides.putAll(initialOverrides)
+            folderSortOrders.putAll(initialSortOrders)
+            folderTrackOrders.putAll(initialTrackOrders)
+            for ((eid, etrack) in initialEphemerals) {
+                ephemeralTracks.putIfAbsent(eid, etrack)
+                persistedEphemeralIds.add(eid)
+            }
+            index = initialIndex
+            _state.value = LibraryUiState(
+                roots = initialRoots,
+                availableRootIds = if (runAvailabilityOnCaller && !deferInitialLoad) {
+                    computeAvailableRootIds(initialRoots)
+                } else {
+                    emptySet()
+                },
+                tracks = initialTracks,
+                albums = initialIndex.albums,
+                artists = initialIndex.artists,
+                playlists = loadedPlaylists?.playlists.orEmpty(),
+                favourites = loadedPlaylists?.favourites.orEmpty(),
+                favouritesSortOrder = loadedPlaylists?.favouritesSortOrder ?: TrackSortOrder.NAME_ASC,
+                folderSortOrders = folderSortOrders.toMap(),
+                folderTrackOrders = folderTrackOrders.toMap(),
+            )
+        }
 
-        _state.value = LibraryUiState(
-            roots = initialRoots,
-            availableRootIds = initialAvailable,
-            tracks = initialTracks,
-            albums = albums,
-            artists = artists,
-            playlists = loadedPlaylists?.playlists.orEmpty(),
-            favourites = loadedPlaylists?.favourites.orEmpty(),
-            favouritesSortOrder = loadedPlaylists?.favouritesSortOrder ?: TrackSortOrder.NAME_ASC,
-            folderSortOrders = folderSortOrders.toMap(),
-            folderTrackOrders = folderTrackOrders.toMap(),
-        )
+        if (deferInitialLoad && runAvailabilityOnCaller) {
+            // Run SAF availability IPC off-lock on IO thread, then publish.
+            val available = computeAvailableRootIds(initialRoots)
+            synchronized(stateLock) {
+                val cur = _state.value
+                _state.value = cur.copy(availableRootIds = available)
+            }
+        }
+
+        val callbacksToRun = synchronized(loadCallbackLock) {
+            initialLoadCompleted = true
+            val copy = onLoadedCallbacks.toList()
+            onLoadedCallbacks.clear()
+            copy
+        }
         cloudMetadataProber?.scheduleCandidatesFromStore()
+        for (cb in callbacksToRun) {
+            runCatching { cb() }
+        }
+    }
+
+    private fun buildAndInstallIndexLocked(tracks: List<Track>): LibraryIndex {
+        val next = LibraryIndex.build(tracks)
+        index = next
+        return next
     }
 
     private fun computeAvailableRootIds(roots: List<LibraryRoot>): Set<String> {
@@ -297,9 +446,26 @@ class LibraryStore(
     }
 
     fun refreshAvailability() {
+        if (context == null) {
+            refreshAvailabilitySync()
+            return
+        }
+        initScope.launch {
+            initialLoadJob?.join()
+            refreshAvailabilitySync()
+        }
+    }
+
+    private fun refreshAvailabilitySync() {
+        val rootsSnapshot = synchronized(stateLock) { _state.value.roots }
+        val checkedIds = rootsSnapshot.mapTo(HashSet()) { it.id }
+        val available = computeAvailableRootIds(rootsSnapshot)
         synchronized(stateLock) {
             val cur = _state.value
-            _state.value = cur.copy(availableRootIds = computeAvailableRootIds(cur.roots))
+            val currentRootIds = cur.roots.mapTo(HashSet()) { it.id }
+            val preservedNew = cur.availableRootIds.filterTo(HashSet()) { it !in checkedIds && it in currentRootIds }
+            val nextAvailable = available.filterTo(HashSet()) { it in currentRootIds } + preservedNew
+            _state.value = cur.copy(availableRootIds = nextAvailable)
         }
     }
 
@@ -327,45 +493,36 @@ class LibraryStore(
         return providerRegistry.providerForRoot(root)?.supportsTree == true
     }
 
-    private fun saveLibrary() {
-        val snapshot = synchronized(stateLock) {
-            val current = _state.value
-            val referenced = referencedQueueTrackIdsProvider?.invoke()
-            val persistedEphemeral = if (referenced != null) {
-                ephemeralTracks.filterKeys { it in referenced }
-            } else {
-                ephemeralTracks.toMap()
-            }
-            persistedEphemeralIds.clear()
-            persistedEphemeralIds.addAll(persistedEphemeral.keys)
-            LibraryFile(
-                roots = current.roots,
-                tracks = current.tracks,
-                readerVersion = if (rereadAll) null else READER_VERSION,
-                trackUris = trackUris.toMap(),
-                metadataOverrides = metadataOverrides.toMap(),
-                folderSortOrders = folderSortOrders.toMap(),
-                folderTrackOrders = folderTrackOrders.toMap(),
-                ephemeralTracks = persistedEphemeral,
-            )
+    private fun snapshotLibraryForPersistence(): LibraryFile = synchronized(stateLock) {
+        val current = _state.value
+        val referenced = referencedQueueTrackIdsProvider?.invoke()
+        val persistedEphemeral = if (referenced != null) {
+            ephemeralTracks.filterKeys { it in referenced }
+        } else {
+            ephemeralTracks.toMap()
         }
-        runCatching {
-            Persistence.save(snapshot, libraryFile)
-        }
+        persistedEphemeralIds.clear()
+        persistedEphemeralIds.addAll(persistedEphemeral.keys)
+        LibraryFile(
+            roots = current.roots,
+            tracks = current.tracks,
+            readerVersion = if (rereadAll) null else READER_VERSION,
+            trackUris = trackUris.toMap(),
+            metadataOverrides = metadataOverrides.toMap(),
+            folderSortOrders = folderSortOrders.toMap(),
+            folderTrackOrders = folderTrackOrders.toMap(),
+            ephemeralTracks = persistedEphemeral,
+        )
     }
 
-    private fun savePlaylists() {
-        val current = _state.value
-        runCatching {
-            Persistence.save(
-                PlaylistFile(
-                    playlists = current.playlists,
-                    favourites = current.favourites,
-                    favouritesSortOrder = current.favouritesSortOrder,
-                ),
-                playlistsFile,
-            )
-        }
+    private fun scheduleLibrarySave() {
+        if (!initialLoadCompleted) return
+        persistence.scheduleLibrarySave()
+    }
+
+    private fun schedulePlaylistsSave() {
+        if (!initialLoadCompleted) return
+        persistence.schedulePlaylistsSave()
     }
 
     private fun fileFromUriString(uriStr: String?): File? {
@@ -443,6 +600,7 @@ class LibraryStore(
         trackedSubfolderName: String? = null,
         mergeCloudRoot: Boolean = true,
     ): Result<Unit> {
+        ensureLoaded()
         if (!dir.exists() || !dir.isDirectory || !dir.canRead()) {
             return Result.failure(LibraryException.NotAFolder)
         }
@@ -465,6 +623,7 @@ class LibraryStore(
         trackedSubfolderName: String? = null,
         mergeCloudRoot: Boolean = true,
     ): Result<Unit> {
+        ensureLoaded()
         val name = resolvePickedRootName(treeUri)
             ?: return Result.failure(LibraryException.NotAFolder)
         return addPickedRootInternal(
@@ -475,42 +634,6 @@ class LibraryStore(
             cloudSourceRoot = cloudSourceRoot,
             trackedSubfolderName = trackedSubfolderName,
             mergeCloudRoot = mergeCloudRoot,
-        )
-    }
-
-    private fun migrateLegacySubfolderTracking(root: LibraryRoot): LibraryRoot {
-        val sub = root.trackedSubfolderName?.let { LibraryRoot.normalizeFolderPath(it) }?.takeIf { it.isNotEmpty() }
-            ?: return root
-        val url = root.sourceUrl?.takeIf { it.isNotBlank() }
-        val kind = root.effectiveCloudKind
-        val pid = root.effectiveProviderId
-        val nextSubs = if (url != null && kind != null && !root.trackedSubfolders.containsKey(sub)) {
-            root.trackedSubfolders + (
-                sub to CloudTrackingInfo(
-                    sourceUrl = url,
-                    remoteId = root.remoteId,
-                    cloudKind = kind,
-                    providerId = if (kind == RootKind.CLOUD_EXTENSION) pid else root.linkedProviderId,
-                    cookie = root.cookie,
-                    lastSyncedEpochMs = root.lastSyncedEpochMs,
-                    streamQualityId = root.streamQualityId,
-                    downloadQualityId = root.downloadQualityId,
-                )
-                )
-        } else {
-            root.trackedSubfolders
-        }
-        return root.copy(
-            sourceUrl = null,
-            remoteId = null,
-            cookie = null,
-            lastSyncedEpochMs = null,
-            linkedCloudKind = null,
-            linkedProviderId = null,
-            streamQualityId = null,
-            downloadQualityId = null,
-            trackedSubfolderName = null,
-            trackedSubfolders = nextSubs,
         )
     }
 
@@ -664,9 +787,9 @@ class LibraryStore(
         if (contained.isEmpty()) return
         val containedIds = contained.map { it.first.id }.toSet()
         val idMap = HashMap<String, String>()
-        val currentState = _state.value
 
         synchronized(stateLock) {
+            val currentState = _state.value
             for ((childRoot, childRel) in contained) {
                 childRoot.trackingFor("")?.let { rootTracking ->
                     migratedSubfolders.putIfAbsent(childRel, rootTracking)
@@ -712,22 +835,18 @@ class LibraryStore(
 
             val nextRoots = currentState.roots.filterNot { it.id in containedIds }
             val nextTracks = currentState.tracks.filterNot { it.rootId in containedIds }
-            val nextPlaylists = if (idMap.isEmpty()) currentState.playlists else {
-                currentState.playlists.map { pl ->
-                    pl.copy(trackIds = pl.trackIds.map { idMap[it] ?: it })
-                }
-            }
-            val nextFavourites = if (idMap.isEmpty()) currentState.favourites else {
-                currentState.favourites.mapTo(mutableSetOf()) { idMap[it] ?: it }
-            }
-            val (albums, artists, newById) = buildIndices(nextTracks)
-            byId = newById
+            val (nextPlaylists, nextFavourites, _) = playlistRepository.remapLocked(
+                currentState.playlists,
+                currentState.favourites,
+                idMap,
+            )
+            val idx = buildAndInstallIndexLocked(nextTracks)
             _state.value = currentState.copy(
                 roots = nextRoots,
                 availableRootIds = currentState.availableRootIds - containedIds,
                 tracks = nextTracks,
-                albums = albums,
-                artists = artists,
+                albums = idx.albums,
+                artists = idx.artists,
                 playlists = nextPlaylists,
                 favourites = nextFavourites,
                 folderSortOrders = folderSortOrders.toMap(),
@@ -735,7 +854,7 @@ class LibraryStore(
             )
         }
         if (idMap.isNotEmpty()) {
-            savePlaylists()
+            schedulePlaylistsSave()
         }
     }
 
@@ -754,7 +873,7 @@ class LibraryStore(
             cloudSourceRoot.kind.isCloud &&
             _state.value.roots.any { it.id == cloudSourceRoot.id && it.kind.isCloud }
         if (shouldMergeCloudRoot) {
-            mergingCloudRootIds.add(cloudSourceRoot!!.id)
+            cloudSyncCoordinator.mergingCloudRootIds.add(cloudSourceRoot!!.id)
         }
         try {
             val containing = findContainingRoot(candidateKey, treeUriString, treeUri, subNorm)
@@ -765,15 +884,22 @@ class LibraryStore(
 
                 if (cloudSourceRoot == null) {
                     if (relPath.isNotEmpty() && existing.isExcluded(relPath)) {
-                        val updatedRoot = existing.copy(
-                            excludedPaths = unexcludePath(existing.excludedPaths, relPath),
-                        )
+                        var applied = false
                         synchronized(stateLock) {
-                            val updatedRoots = _state.value.roots.toMutableList()
-                            updatedRoots[existingIndex] = updatedRoot
-                            _state.value = _state.value.copy(roots = updatedRoots)
+                            val cur = _state.value
+                            val liveIndex = cur.roots.indexOfFirst { it.id == existing.id }
+                            if (liveIndex >= 0) {
+                                val liveExisting = cur.roots[liveIndex]
+                                val updatedRoots = cur.roots.toMutableList()
+                                updatedRoots[liveIndex] = liveExisting.copy(
+                                    excludedPaths = unexcludePath(liveExisting.excludedPaths, relPath),
+                                )
+                                _state.value = cur.copy(roots = updatedRoots)
+                                applied = true
+                            }
                         }
-                        saveLibrary()
+                        if (!applied) return Result.failure(LibraryException.NotAFolder)
+                        scheduleLibrarySave()
                         rescan()
                         return Result.success(Unit)
                     }
@@ -800,41 +926,48 @@ class LibraryStore(
                     } else null
                 }
 
-                val updatedRoot = if (relPath.isEmpty()) {
-                    existing.copy(
-                        sourceUrl = cloudSourceRoot.sourceUrl ?: existing.sourceUrl,
-                        remoteId = cloudSourceRoot.remoteId ?: existing.remoteId,
-                        linkedCloudKind = cloudKind ?: existing.linkedCloudKind,
-                        linkedProviderId = cloudProviderId ?: existing.linkedProviderId,
-                        cookie = cloudSourceRoot.cookie ?: existing.cookie,
-                        lastSyncedEpochMs = System.currentTimeMillis(),
-                        streamQualityId = cloudSourceRoot.streamQualityId ?: existing.streamQualityId,
-                        downloadQualityId = cloudSourceRoot.downloadQualityId ?: existing.downloadQualityId,
-                        trackedSubfolderName = null,
-                    )
-                } else {
-                    val nextSubs = if (trackingInfo != null) {
-                        existing.trackedSubfolders + (relPath to trackingInfo)
-                    } else {
-                        existing.trackedSubfolders
-                    }
-                    existing.copy(
-                        excludedPaths = unexcludePath(existing.excludedPaths, relPath),
-                        trackedSubfolders = nextSubs,
-                    )
-                }
-
+                var updatedRoot: LibraryRoot? = null
                 synchronized(stateLock) {
-                    val updatedRoots = _state.value.roots.toMutableList()
-                    updatedRoots[existingIndex] = updatedRoot
-                    _state.value = _state.value.copy(roots = updatedRoots)
+                    val cur = _state.value
+                    val liveIndex = cur.roots.indexOfFirst { it.id == existing.id }
+                    if (liveIndex >= 0) {
+                        val liveExisting = cur.roots[liveIndex]
+                        val nextRoot = if (relPath.isEmpty()) {
+                            liveExisting.copy(
+                                sourceUrl = cloudSourceRoot.sourceUrl ?: liveExisting.sourceUrl,
+                                remoteId = cloudSourceRoot.remoteId ?: liveExisting.remoteId,
+                                linkedCloudKind = cloudKind ?: liveExisting.linkedCloudKind,
+                                linkedProviderId = cloudProviderId ?: liveExisting.linkedProviderId,
+                                cookie = cloudSourceRoot.cookie ?: liveExisting.cookie,
+                                lastSyncedEpochMs = System.currentTimeMillis(),
+                                streamQualityId = cloudSourceRoot.streamQualityId ?: liveExisting.streamQualityId,
+                                downloadQualityId = cloudSourceRoot.downloadQualityId ?: liveExisting.downloadQualityId,
+                                trackedSubfolderName = null,
+                            )
+                        } else {
+                            val nextSubs = if (trackingInfo != null) {
+                                liveExisting.trackedSubfolders + (relPath to trackingInfo)
+                            } else {
+                                liveExisting.trackedSubfolders
+                            }
+                            liveExisting.copy(
+                                excludedPaths = unexcludePath(liveExisting.excludedPaths, relPath),
+                                trackedSubfolders = nextSubs,
+                            )
+                        }
+                        val updatedRoots = cur.roots.toMutableList()
+                        updatedRoots[liveIndex] = nextRoot
+                        _state.value = cur.copy(roots = updatedRoots)
+                        updatedRoot = nextRoot
+                    }
                 }
-                saveLibrary()
+                val committedRoot = updatedRoot ?: return Result.failure(LibraryException.NotAFolder)
+                scheduleLibrarySave()
                 rescan()
                 val merged = if (shouldMergeCloudRoot) {
                     finalizeCloudRootMergeAfterExport(
                         cloudRootId = cloudSourceRoot!!.id,
-                        targetRootId = updatedRoot.id,
+                        targetRootId = committedRoot.id,
                         targetRelPath = relPath,
                         placeTargetRootAtCloudIndex = false,
                     )
@@ -842,7 +975,7 @@ class LibraryStore(
                     false
                 }
                 if (!merged) {
-                    notifyFolderAddedForPath(updatedRoot, relPath)
+                    notifyFolderAddedForPath(committedRoot, relPath)
                 }
                 return Result.success(Unit)
             }
@@ -944,7 +1077,7 @@ class LibraryStore(
                     availableRootIds = current.availableRootIds + root.id,
                 )
             }
-            saveLibrary()
+            scheduleLibrarySave()
             rescan()
             val merged = if (shouldMergeCloudRoot) {
                 finalizeCloudRootMergeAfterExport(
@@ -962,7 +1095,7 @@ class LibraryStore(
             return Result.success(Unit)
         } finally {
             if (shouldMergeCloudRoot) {
-                mergingCloudRootIds.remove(cloudSourceRoot!!.id)
+                cloudSyncCoordinator.mergingCloudRootIds.remove(cloudSourceRoot!!.id)
             }
         }
     }
@@ -975,6 +1108,7 @@ class LibraryStore(
         targetDir: File? = null,
         targetTreeUri: Uri? = null,
     ): Boolean {
+        ensureLoaded()
         val normTargetPath = LibraryRoot.normalizeFolderPath(targetRelPath)
         val snapshot = synchronized(stateLock) {
             val current = _state.value
@@ -982,10 +1116,11 @@ class LibraryStore(
                 ?: return false
             val targetRoot = current.roots.firstOrNull { it.id == targetRootId && !it.kind.isCloud }
                 ?: return false
-            val oldCloudTracks = current.tracks.filter { it.rootId == cloudRootId }
-            val localTracks = current.tracks.filter { track ->
-                track.rootId == targetRootId &&
-                    (normTargetPath.isEmpty() || LibraryRoot.folderContains(normTargetPath, track.relativePath))
+            val oldCloudTracks = index.tracksForRoot(cloudRootId)
+            val localTracks = if (normTargetPath.isEmpty()) {
+                index.tracksForRoot(targetRootId)
+            } else {
+                index.subtreeTracks(targetRootId, normTargetPath)
             }
             Triple(cloudRoot, targetRoot, oldCloudTracks to localTracks)
         }
@@ -1021,9 +1156,7 @@ class LibraryStore(
                 return false
             }
 
-            activeCloudSyncJobs.remove(cloudRootId)?.cancel()
-            cloudPriorityPaths.remove(cloudRootId)
-            knownCloudSubfolders.remove(cloudRootId)
+            cloudSyncCoordinator.cancelAndClearRoot(cloudRootId)
 
             val oldCloudById = oldCloudTracks.associateBy { it.id }
             for ((oldId, newId) in trackIdMap) {
@@ -1066,39 +1199,26 @@ class LibraryStore(
             folderSortOrders.keys.removeAll { it.startsWith(cloudPrefix) }
             folderTrackOrders.keys.removeAll { it.startsWith(cloudPrefix) }
 
-            var nextPlaylists = current.playlists
-            var nextFavs = current.favourites
-            if (trackIdMap.isNotEmpty()) {
-                nextPlaylists = current.playlists.map { pl ->
-                    val mapped = pl.trackIds.map { trackIdMap[it] ?: it }
-                    if (mapped != pl.trackIds) {
-                        playlistsUpdated = true
-                        pl.copy(trackIds = mapped)
-                    } else {
-                        pl
-                    }
-                }
-                val mappedFavs = current.favourites.mapTo(mutableSetOf()) { trackIdMap[it] ?: it }
-                if (mappedFavs != current.favourites) {
-                    playlistsUpdated = true
-                    nextFavs = mappedFavs
-                }
-            }
+            val (nextPlaylists, nextFavs, plChanged) = playlistRepository.remapLocked(
+                current.playlists,
+                current.favourites,
+                trackIdMap,
+            )
+            playlistsUpdated = plChanged
 
             val refreshedTracks = if (trackIdMap.isEmpty()) {
                 current.tracks
             } else {
                 val remappedTargets = trackIdMap.values.toHashSet()
                 current.tracks.map { t ->
-                    if (t.id in remappedTargets) applyMetadataOverride(t) else t
+                    if (t.id in remappedTargets) applyMetadataOverrideLocked(t) else t
                 }
             }
-            val (albumsPre, artistsPre, byIdPre) = buildIndices(refreshedTracks)
-            byId = byIdPre
+            val idxPre = buildAndInstallIndexLocked(refreshedTracks)
             _state.value = current.copy(
                 tracks = refreshedTracks,
-                albums = albumsPre,
-                artists = artistsPre,
+                albums = idxPre.albums,
+                artists = idxPre.artists,
                 playlists = nextPlaylists,
                 favourites = nextFavs,
                 folderSortOrders = folderSortOrders.toMap(),
@@ -1107,7 +1227,7 @@ class LibraryStore(
         }
 
         if (playlistsUpdated) {
-            savePlaylists()
+            schedulePlaylistsSave()
         }
         if (trackIdMap.isNotEmpty()) {
             onTracksRemapped?.invoke(trackIdMap)
@@ -1138,14 +1258,13 @@ class LibraryStore(
             }
 
             val keptTracks = latest.tracks.filter { it.rootId != cloudRootId }
-            val (albums, artists, idMap) = buildIndices(keptTracks)
-            byId = idMap
+            val idx = buildAndInstallIndexLocked(keptTracks)
             _state.value = latest.copy(
                 roots = nextRoots,
                 availableRootIds = latest.availableRootIds - cloudRootId,
                 tracks = keptTracks,
-                albums = albums,
-                artists = artists,
+                albums = idx.albums,
+                artists = idx.artists,
                 cloudSyncProgress = latest.cloudSyncProgress - cloudRootId,
             )
         }
@@ -1153,7 +1272,7 @@ class LibraryStore(
         if (unmappedCloudIds.isNotEmpty()) {
             forget(unmappedCloudIds)
         }
-        saveLibrary()
+        scheduleLibrarySave()
         _lastCloudMerge.value = CloudRootMergeEvent(
             cloudRootId = cloudRootId,
             targetRootId = targetRootId,
@@ -1203,10 +1322,10 @@ class LibraryStore(
             byRelExact.putIfAbsent(rel, local)
             byRelLower.putIfAbsent(rel.lowercase(), local)
             byFileNameLower.getOrPut(local.fileName.lowercase()) { mutableListOf() }.add(local)
-            val stem = foldForSearch(local.fileName.substringBeforeLast('.', local.fileName))
+            val stem = LibraryIndex.foldForSearch(local.fileName.substringBeforeLast('.', local.fileName))
             byStemFolded.getOrPut(stem) { mutableListOf() }.add(local)
-            val titleKey = foldForSearch(local.title)
-            val artistKey = foldForSearch(local.artist)
+            val titleKey = LibraryIndex.foldForSearch(local.title)
+            val artistKey = LibraryIndex.foldForSearch(local.artist)
             byTitleArtist.getOrPut(titleKey to artistKey) { mutableListOf() }.add(local)
             byTitle.getOrPut(titleKey) { mutableListOf() }.add(local)
         }
@@ -1236,9 +1355,9 @@ class LibraryStore(
 
         for (cloud in oldCloudTracks) {
             if (cloud.id in result) continue
-            val sanitizedStem = foldForSearch(CloudExporter.sanitizeFileName(cloud.title, cloud.remoteTrackId ?: "track"))
-            val cloudTitleKey = foldForSearch(cloud.title)
-            val cloudArtistKey = foldForSearch(cloud.artist)
+            val sanitizedStem = LibraryIndex.foldForSearch(CloudExporter.sanitizeFileName(cloud.title, cloud.remoteTrackId ?: "track"))
+            val cloudTitleKey = LibraryIndex.foldForSearch(cloud.title)
+            val cloudArtistKey = LibraryIndex.foldForSearch(cloud.artist)
 
             val matched = byFileNameLower[cloud.fileName.lowercase()]?.firstOrNull { it.id !in usedLocalIds }
                 ?: byStemFolded[sanitizedStem]?.firstOrNull { it.id !in usedLocalIds }
@@ -1297,6 +1416,7 @@ class LibraryStore(
         streamQualityId: String? = null,
         downloadQualityId: String? = null,
     ): Result<CloudTrackingInfo> {
+        ensureLoaded()
         val classified = try {
             withContext(Dispatchers.IO) {
                 providerRegistry.classifyUrl(newSourceUrl, providerIdHint)
@@ -1410,7 +1530,7 @@ class LibraryStore(
             updatedInfo = info
         }
 
-        saveLibrary()
+        scheduleLibrarySave()
         val finalRoot = updatedRoot!!
         val finalInfo = updatedInfo!!
         if (!finalRoot.kind.isCloud) {
@@ -1429,7 +1549,7 @@ class LibraryStore(
     ) {
         if (provider.supportsTree) {
             val signal = CompletableDeferred<Result<Unit>>()
-            launchCloudTreeSync(
+            cloudSyncCoordinator.launchCloudTreeSync(
                 provider = provider,
                 root = root,
                 isNewRoot = false,
@@ -1457,7 +1577,7 @@ class LibraryStore(
         }
 
         val existingTracks = synchronized(stateLock) {
-            _state.value.tracks.filter { it.rootId == root.id }
+            index.tracksForRoot(root.id)
         }
         val existingByRel = LinkedHashMap<String, Track>(existingTracks.size)
         val existingByRemoteId = LinkedHashMap<String, Track>(existingTracks.size)
@@ -1492,8 +1612,9 @@ class LibraryStore(
                 }
             }
         }
+        val syncedIds = syncedTracks.mapTo(HashSet()) { it.id }
         val removedIds = existingTracks
-            .filter { it.id !in matchedOldIds && it.id !in syncedTracks.mapTo(HashSet()) { s -> s.id } }
+            .filter { it.id !in matchedOldIds && it.id !in syncedIds }
             .mapTo(HashSet()) { it.id }
 
         var playlistsUpdated = false
@@ -1509,7 +1630,7 @@ class LibraryStore(
                 metadataOverrides.remove(rid)
             }
 
-            val finalSyncedTracks = syncedTracks.map { applyMetadataOverride(it) }
+            val finalSyncedTracks = syncedTracks.map { applyMetadataOverrideLocked(it) }
             val nextRoots = current.roots.map { r ->
                 if (r.id == root.id) {
                     r.copy(
@@ -1529,23 +1650,13 @@ class LibraryStore(
                 }
                 .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title })
 
-            var nextPlaylists = current.playlists
-            var nextFavs = current.favourites
+            val (nextPlaylists, nextFavs, plChanged) = playlistRepository.remapLocked(
+                current.playlists,
+                current.favourites,
+                idRemap,
+            )
+            playlistsUpdated = plChanged
             if (idRemap.isNotEmpty()) {
-                nextPlaylists = current.playlists.map { pl ->
-                    val mapped = pl.trackIds.map { idRemap[it] ?: it }
-                    if (mapped != pl.trackIds) {
-                        playlistsUpdated = true
-                        pl.copy(trackIds = mapped)
-                    } else {
-                        pl
-                    }
-                }
-                val mappedFavs = current.favourites.mapTo(HashSet()) { idRemap[it] ?: it }
-                if (mappedFavs != current.favourites) {
-                    playlistsUpdated = true
-                    nextFavs = mappedFavs
-                }
                 val rootPrefix = "${root.id}\u001F"
                 for (key in folderTrackOrders.keys.filter { it.startsWith(rootPrefix) }.toList()) {
                     val order = folderTrackOrders[key] ?: continue
@@ -1556,14 +1667,13 @@ class LibraryStore(
                 }
             }
 
-            val (albums, artists, idMap) = buildIndices(combined)
-            byId = idMap
+            val idx = buildAndInstallIndexLocked(combined)
             _state.value = current.copy(
                 roots = nextRoots,
                 availableRootIds = current.availableRootIds + root.id,
                 tracks = combined,
-                albums = albums,
-                artists = artists,
+                albums = idx.albums,
+                artists = idx.artists,
                 playlists = nextPlaylists,
                 favourites = nextFavs,
                 folderTrackOrders = folderTrackOrders.toMap(),
@@ -1571,7 +1681,7 @@ class LibraryStore(
         }
 
         if (playlistsUpdated) {
-            savePlaylists()
+            schedulePlaylistsSave()
         }
         if (idRemap.isNotEmpty()) {
             onTracksRemapped?.invoke(idRemap)
@@ -1579,7 +1689,7 @@ class LibraryStore(
         if (removedIds.isNotEmpty()) {
             forget(removedIds)
         }
-        saveLibrary()
+        scheduleLibrarySave()
         enqueueCloudProbeCandidates(syncedTracks)
     }
 
@@ -1621,15 +1731,7 @@ class LibraryStore(
 
         val ctx = context ?: return
         val treeUri = root.treeUri?.let { runCatching { Uri.parse(it) }.getOrNull() } ?: return
-        var targetDoc = runCatching { DocumentFile.fromTreeUri(ctx, treeUri) }.getOrNull() ?: return
-        if (normPath.isNotEmpty()) {
-            for (seg in normPath.split('/')) {
-                if (seg.isEmpty()) continue
-                targetDoc = targetDoc.findFile(seg)?.takeIf { it.isDirectory }
-                    ?: targetDoc.listFiles().firstOrNull { it.isDirectory && it.name.equals(seg, ignoreCase = true) }
-                    ?: return
-            }
-        }
+        val targetDoc = lyricsRepository.resolveSafFolderDoc(ctx, treeUri, normPath) ?: return
         if (!targetDoc.exists() || !targetDoc.isDirectory || !targetDoc.canWrite()) return
         val existing = CloudExporter.loadManifest(ctx, targetDoc)
         runCatching {
@@ -1702,10 +1804,11 @@ class LibraryStore(
             updated[index] = updatedRoot
             _state.value = current.copy(roots = updated)
         }
-        saveLibrary()
+        scheduleLibrarySave()
     }
 
     suspend fun relocateRoot(rootId: String, treeUri: Uri): Result<Unit> {
+        ensureLoaded()
         val current = _state.value
         val index = current.roots.indexOfFirst { it.id == rootId && it.kind == RootKind.PICKED }
         if (index < 0) return Result.success(Unit)
@@ -1734,20 +1837,14 @@ class LibraryStore(
                 )
             }
         }
-        saveLibrary()
+        scheduleLibrarySave()
         rescan()
         return Result.success(Unit)
     }
 
     fun prioritizeCloudFolder(rootId: String, path: String) {
         val norm = LibraryRoot.normalizeFolderPath(path)
-        if (rootId.isBlank() || norm.isEmpty()) {
-            if (rootId.isNotBlank()) {
-                cloudPriorityPaths.remove(rootId)
-            }
-        } else {
-            cloudPriorityPaths[rootId] = norm
-        }
+        cloudSyncCoordinator.prioritizeFolder(rootId, norm)
         cloudMetadataProber?.prioritizeFolder(
             rootId = rootId.takeIf { it.isNotBlank() },
             folderPath = norm.takeIf { it.isNotEmpty() },
@@ -1755,11 +1852,7 @@ class LibraryStore(
     }
 
     suspend fun awaitCloudSync(rootId: String? = null) {
-        if (rootId != null) {
-            activeCloudSyncJobs[rootId]?.join()
-        } else {
-            activeCloudSyncJobs.values.toList().forEach { it.join() }
-        }
+        cloudSyncCoordinator.awaitCloudSync(rootId)
     }
 
     suspend fun addCloudRoot(
@@ -1767,6 +1860,7 @@ class LibraryStore(
         cookie: String? = null,
         providerIdHint: String? = null,
     ): Result<Unit> {
+        ensureLoaded()
         val classified = try {
             withContext(Dispatchers.IO) {
                 providerRegistry.classifyUrl(sourceUrl, providerIdHint)
@@ -1793,7 +1887,7 @@ class LibraryStore(
                 providerId = provider.providerId,
             )
             val firstBatchSignal = CompletableDeferred<Result<Unit>>()
-            launchCloudTreeSync(
+            cloudSyncCoordinator.launchCloudTreeSync(
                 provider = provider,
                 root = draftRoot,
                 isNewRoot = true,
@@ -1815,10 +1909,12 @@ class LibraryStore(
             return Result.failure(err)
         }
 
-        val duplicate = _state.value.roots.any {
-            it.kind == provider.rootKind &&
-                it.resolvedProviderId == provider.providerId &&
-                it.remoteId == playlist.remoteId
+        val duplicate = synchronized(stateLock) {
+            _state.value.roots.any {
+                it.kind == provider.rootKind &&
+                    it.resolvedProviderId == provider.providerId &&
+                    it.remoteId == playlist.remoteId
+            }
         }
         if (duplicate) {
             return Result.failure(LibraryException.DuplicateRoot)
@@ -1848,21 +1944,29 @@ class LibraryStore(
 
         synchronized(stateLock) {
             val current = _state.value
+            val nextRoots = current.roots + root
+            val activeRoots = nextRoots.associateBy { it.id }
+            val filtered = (current.tracks + newTracks).filter { track ->
+                val r = activeRoots[track.rootId] ?: return@filter false
+                !r.isExcluded(track.relativePath)
+            }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title })
+            val idx = buildAndInstallIndexLocked(filtered)
             _state.value = current.copy(
-                roots = current.roots + root,
+                roots = nextRoots,
                 availableRootIds = current.availableRootIds + root.id,
+                tracks = filtered,
+                albums = idx.albums,
+                artists = idx.artists,
             )
         }
-        publish(_state.value.tracks + newTracks)
+        scheduleLibrarySave()
         enqueueCloudProbeCandidates(newTracks)
         onFolderAdded?.invoke(root.name, newTracks.map { it.id })
         return Result.success(Unit)
     }
 
     fun removeRoot(rootId: String) {
-        activeCloudSyncJobs.remove(rootId)?.cancel()
-        cloudPriorityPaths.remove(rootId)
-        knownCloudSubfolders.remove(rootId)
+        cloudSyncCoordinator.cancelAndClearRoot(rootId)
 
         var removedIds: Set<String> = emptySet()
         synchronized(stateLock) {
@@ -1887,86 +1991,94 @@ class LibraryStore(
             folderSortOrders.keys.removeAll { it.startsWith(rootPrefix) }
             folderTrackOrders.keys.removeAll { it.startsWith(rootPrefix) }
 
-            val (albums, artists, idMap) = buildIndices(keptTracks)
-            byId = idMap
-
+            val idx = buildAndInstallIndexLocked(keptTracks)
             _state.value = current.copy(
                 roots = updatedRoots,
                 availableRootIds = current.availableRootIds - rootId,
                 tracks = keptTracks,
-                albums = albums,
-                artists = artists,
+                albums = idx.albums,
+                artists = idx.artists,
                 folderSortOrders = folderSortOrders.toMap(),
                 folderTrackOrders = folderTrackOrders.toMap(),
                 cloudSyncProgress = current.cloudSyncProgress - rootId,
             )
         }
         forget(removedIds)
-        saveLibrary()
+        scheduleLibrarySave()
     }
 
     /** Excludes a subfolder from the library without deleting files on disk. */
     fun removeSubfolder(rootId: String, path: String) {
         val norm = LibraryRoot.normalizeFolderPath(path)
         if (norm.isEmpty()) return
-        val current = _state.value
-        val index = current.roots.indexOfFirst { it.id == rootId }
-        if (index < 0) return
 
-        val existingExcluded = current.roots[index].excludedPaths
-            .map { LibraryRoot.normalizeFolderPath(it) }
-            .filter { it.isNotEmpty() }
-        val alreadyCovered = existingExcluded.any { ex -> norm == ex || norm.startsWith("$ex/") }
-        val nextExcluded = if (alreadyCovered) {
-            existingExcluded
-        } else {
-            (existingExcluded.filterNot { ex -> ex.startsWith("$norm/") } + norm).sorted()
+        var removedIds: Set<String> = emptySet()
+        var keysToKeep: Set<String>? = null
+        synchronized(stateLock) {
+            val current = _state.value
+            val index = current.roots.indexOfFirst { it.id == rootId }
+            if (index < 0) return
+
+            val existingExcluded = current.roots[index].excludedPaths
+                .map { LibraryRoot.normalizeFolderPath(it) }
+                .filter { it.isNotEmpty() }
+            val alreadyCovered = existingExcluded.any { ex -> norm == ex || norm.startsWith("$ex/") }
+            val nextExcluded = if (alreadyCovered) {
+                existingExcluded
+            } else {
+                (existingExcluded.filterNot { ex -> ex.startsWith("$norm/") } + norm).sorted()
+            }
+
+            val updatedRoots = current.roots.toMutableList()
+            updatedRoots[index] = updatedRoots[index].copy(excludedPaths = nextExcluded)
+
+            removedIds = current.tracks
+                .filter { it.rootId == rootId && LibraryRoot.folderContains(norm, it.relativePath) }
+                .mapTo(HashSet()) { it.id }
+
+            if (removedIds.isEmpty()) {
+                _state.value = current.copy(roots = updatedRoots)
+            } else {
+                val keptTracks = current.tracks.filter { it.id !in removedIds }
+                for (id in removedIds) {
+                    trackUris.remove(id)
+                    metadataOverrides.remove(id)
+                }
+                val idx = buildAndInstallIndexLocked(keptTracks)
+                _state.value = current.copy(
+                    roots = updatedRoots,
+                    tracks = keptTracks,
+                    albums = idx.albums,
+                    artists = idx.artists,
+                )
+                keysToKeep = keptTracks.mapNotNull { it.artworkKey }.toSet() +
+                    metadataOverrides.values.mapNotNull { it.artworkKey }
+            }
         }
 
-        val updatedRoots = current.roots.toMutableList()
-        updatedRoots[index] = updatedRoots[index].copy(excludedPaths = nextExcluded)
-
-        val removedIds = current.tracks
-            .filter { it.rootId == rootId && LibraryRoot.folderContains(norm, it.relativePath) }
-            .map { it.id }
-            .toSet()
-
-        if (removedIds.isEmpty()) {
-            _state.value = current.copy(roots = updatedRoots)
-            saveLibrary()
-            return
+        if (removedIds.isNotEmpty()) {
+            forget(removedIds)
         }
-
-        val keptTracks = current.tracks.filter { it.id !in removedIds }
-        for (id in removedIds) {
-            trackUris.remove(id)
-            metadataOverrides.remove(id)
-        }
-        val (albums, artists, idMap) = buildIndices(keptTracks)
-        byId = idMap
-
-        _state.value = current.copy(
-            roots = updatedRoots,
-            tracks = keptTracks,
-            albums = albums,
-            artists = artists,
-        )
-        forget(removedIds)
-        saveLibrary()
-        val keysToKeep = keptTracks.mapNotNull { it.artworkKey }.toSet() +
-            metadataOverrides.values.mapNotNull { it.artworkKey }
-        artwork.prune(keysToKeep)
+        scheduleLibrarySave()
+        keysToKeep?.let { artwork.prune(it) }
     }
 
     /** Clears excluded subfolders on [rootId] and rescans so its songs return. */
     suspend fun restoreExcludedFolders(rootId: String) {
-        val current = _state.value
-        val index = current.roots.indexOfFirst { it.id == rootId }
-        if (index < 0 || current.roots[index].excludedPaths.isEmpty()) return
-        val updatedRoots = current.roots.toMutableList()
-        updatedRoots[index] = updatedRoots[index].copy(excludedPaths = emptyList())
-        _state.value = current.copy(roots = updatedRoots)
-        saveLibrary()
+        ensureLoaded()
+        var changed = false
+        synchronized(stateLock) {
+            val current = _state.value
+            val index = current.roots.indexOfFirst { it.id == rootId }
+            if (index >= 0 && current.roots[index].excludedPaths.isNotEmpty()) {
+                val updatedRoots = current.roots.toMutableList()
+                updatedRoots[index] = updatedRoots[index].copy(excludedPaths = emptyList())
+                _state.value = current.copy(roots = updatedRoots)
+                changed = true
+            }
+        }
+        if (!changed) return
+        scheduleLibrarySave()
         rescan()
     }
 
@@ -2056,7 +2168,7 @@ class LibraryStore(
         val removedSet = setOf(trackId)
         synchronized(stateLock) {
             val current = _state.value
-            val track = current.tracks.firstOrNull { it.id == trackId } ?: return
+            val track = index.byId[trackId] ?: current.tracks.firstOrNull { it.id == trackId } ?: return
             val rootIndex = current.roots.indexOfFirst { it.id == track.rootId }
             val normRel = LibraryRoot.normalizeFolderPath(track.relativePath)
 
@@ -2081,24 +2193,23 @@ class LibraryStore(
             val keptTracks = current.tracks.filter { it.id != trackId }
             trackUris.remove(trackId)
             metadataOverrides.remove(trackId)
-            val (albums, artists, idMap) = buildIndices(keptTracks)
-            byId = idMap
+            val idx = buildAndInstallIndexLocked(keptTracks)
 
             _state.value = current.copy(
                 roots = updatedRoots,
                 tracks = keptTracks,
-                albums = albums,
-                artists = artists,
+                albums = idx.albums,
+                artists = idx.artists,
             )
         }
         forget(removedSet)
-        saveLibrary()
+        scheduleLibrarySave()
     }
 
     /** Permanently deletes a local track file from disk and removes it from the library. */
     fun deleteTrackFile(trackId: String): Result<Unit> {
         val current = _state.value
-        val track = current.tracks.firstOrNull { it.id == trackId }
+        val track = index.byId[trackId] ?: current.tracks.firstOrNull { it.id == trackId }
             ?: return Result.failure(IllegalArgumentException("Track not found."))
         if (track.isCloud || track.isEphemeral) {
             return Result.failure(IllegalStateException("Cloud tracks cannot be deleted from device."))
@@ -2121,23 +2232,23 @@ class LibraryStore(
             return deleteResult
         }
 
+        val keysToKeep: Set<String>
         synchronized(stateLock) {
             val latest = _state.value
             val keptTracks = latest.tracks.filter { it.id != trackId }
             trackUris.remove(trackId)
             metadataOverrides.remove(trackId)
-            val (albums, artists, idMap) = buildIndices(keptTracks)
-            byId = idMap
+            val idx = buildAndInstallIndexLocked(keptTracks)
             _state.value = latest.copy(
                 tracks = keptTracks,
-                albums = albums,
-                artists = artists,
+                albums = idx.albums,
+                artists = idx.artists,
             )
+            keysToKeep = keptTracks.mapNotNull { it.artworkKey }.toSet() +
+                metadataOverrides.values.mapNotNull { it.artworkKey }
         }
         forget(setOf(trackId))
-        saveLibrary()
-        val keysToKeep = _state.value.tracks.mapNotNull { it.artworkKey }.toSet() +
-            metadataOverrides.values.mapNotNull { it.artworkKey }
+        scheduleLibrarySave()
         artwork.prune(keysToKeep)
         return Result.success(Unit)
     }
@@ -2171,7 +2282,7 @@ class LibraryStore(
             ?: return Result.failure(IllegalStateException("Folder URI is missing."))
         return runCatching {
             val folderPath = normRel.substringBeforeLast('/', "")
-            val dirDoc = resolveSafFolderDoc(ctx, treeUri, folderPath)
+            val dirDoc = lyricsRepository.resolveSafFolderDoc(ctx, treeUri, folderPath)
                 ?: throw IllegalStateException("Could not open folder on device.")
             val targetDoc = dirDoc.findFile(fileName)?.takeIf { !it.isDirectory }
                 ?: dirDoc.listFiles().firstOrNull { !it.isDirectory && it.name.equals(fileName, ignoreCase = true) }
@@ -2216,10 +2327,9 @@ class LibraryStore(
             return deleteResult
         }
 
+        val keysToKeep: Set<String>
         if (normPath.isEmpty()) {
-            activeCloudSyncJobs.remove(rootId)?.cancel()
-            cloudPriorityPaths.remove(rootId)
-            knownCloudSubfolders.remove(rootId)
+            cloudSyncCoordinator.cancelAndClearRoot(rootId)
             synchronized(stateLock) {
                 val latest = _state.value
                 if (root.kind == RootKind.PICKED) {
@@ -2235,21 +2345,22 @@ class LibraryStore(
                 val rootPrefix = "$rootId\u001F"
                 folderSortOrders.keys.removeAll { it.startsWith(rootPrefix) }
                 folderTrackOrders.keys.removeAll { it.startsWith(rootPrefix) }
-                val (albums, artists, idMap) = buildIndices(keptTracks)
-                byId = idMap
+                val idx = buildAndInstallIndexLocked(keptTracks)
                 _state.value = latest.copy(
                     roots = updatedRoots,
                     availableRootIds = latest.availableRootIds - rootId,
                     tracks = keptTracks,
-                    albums = albums,
-                    artists = artists,
+                    albums = idx.albums,
+                    artists = idx.artists,
                     folderSortOrders = folderSortOrders.toMap(),
                     folderTrackOrders = folderTrackOrders.toMap(),
                     cloudSyncProgress = latest.cloudSyncProgress - rootId,
                 )
+                keysToKeep = keptTracks.mapNotNull { it.artworkKey }.toSet() +
+                    metadataOverrides.values.mapNotNull { it.artworkKey }
             }
             forget(affectedIds)
-            saveLibrary()
+            scheduleLibrarySave()
         } else {
             synchronized(stateLock) {
                 val latest = _state.value
@@ -2283,23 +2394,22 @@ class LibraryStore(
                 folderSortOrders.keys.removeAll { it == exactFolderKey || it.startsWith(subFolderPrefix) }
                 folderTrackOrders.keys.removeAll { it == exactFolderKey || it.startsWith(subFolderPrefix) }
 
-                val (albums, artists, idMap) = buildIndices(keptTracks)
-                byId = idMap
+                val idx = buildAndInstallIndexLocked(keptTracks)
                 _state.value = latest.copy(
                     roots = updatedRoots,
                     tracks = keptTracks,
-                    albums = albums,
-                    artists = artists,
+                    albums = idx.albums,
+                    artists = idx.artists,
                     folderSortOrders = folderSortOrders.toMap(),
                     folderTrackOrders = folderTrackOrders.toMap(),
                 )
+                keysToKeep = keptTracks.mapNotNull { it.artworkKey }.toSet() +
+                    metadataOverrides.values.mapNotNull { it.artworkKey }
             }
             forget(affectedIds)
-            saveLibrary()
+            scheduleLibrarySave()
         }
 
-        val keysToKeep = _state.value.tracks.mapNotNull { it.artworkKey }.toSet() +
-            metadataOverrides.values.mapNotNull { it.artworkKey }
         artwork.prune(keysToKeep)
         return Result.success(Unit)
     }
@@ -2334,7 +2444,7 @@ class LibraryStore(
         val treeUri = root.treeUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
             ?: return Result.failure(IllegalStateException("Folder URI is missing."))
         return runCatching {
-            val targetDoc = resolveSafFolderDoc(ctx, treeUri, normPath)
+            val targetDoc = lyricsRepository.resolveSafFolderDoc(ctx, treeUri, normPath)
                 ?: throw IllegalStateException("Folder does not exist on device.")
             if (!targetDoc.canWrite()) {
                 throw IllegalStateException("Folder is read-only.")
@@ -2346,8 +2456,17 @@ class LibraryStore(
     }
 
     suspend fun rescan() {
-        if (_state.value.isScanning) {
-            rescanRequested = true
+        ensureLoaded()
+        val alreadyScanning = synchronized(stateLock) {
+            if (_state.value.isScanning) {
+                rescanRequested = true
+                true
+            } else {
+                _state.value = _state.value.copy(isScanning = true)
+                false
+            }
+        }
+        if (alreadyScanning) {
             while (_state.value.isScanning) {
                 delay(50)
             }
@@ -2355,299 +2474,78 @@ class LibraryStore(
         }
 
         cloudMetadataProber?.clearFailures()
-        _state.value = _state.value.copy(isScanning = true)
         try {
             coroutineScope {
                 scanningJob = launch {
                     do {
-                        rescanRequested = false
+                        synchronized(stateLock) { rescanRequested = false }
                         scanOnce()
-                    } while (rescanRequested)
+                    } while (synchronized(stateLock) { rescanRequested })
                 }
                 scanningJob?.join()
                 scanningJob = null
             }
         } finally {
-            _state.value = _state.value.copy(isScanning = false)
+            synchronized(stateLock) {
+                _state.value = _state.value.copy(isScanning = false)
+            }
+            _scanProgress.value = ScanProgress()
             cloudMetadataProber?.scheduleCandidatesFromStore()
         }
     }
 
-    private fun launchCloudTreeSync(
-        provider: CloudSourceProvider,
-        root: LibraryRoot,
-        isNewRoot: Boolean,
-        firstBatchSignal: CompletableDeferred<Result<Unit>>? = null,
-    ) {
-        activeCloudSyncJobs.remove(root.id)?.cancel()
-        val sourceUrl = root.sourceUrl ?: root.remoteId
-        if (sourceUrl.isNullOrBlank()) {
-            firstBatchSignal?.complete(Result.failure(LibraryException.UnsupportedCloudUrl))
-            return
-        }
-
-        val job = cloudSyncScope.launch {
-            var resolvedRoot = root
-            var hasInitialized = false
-            val existingTracks = synchronized(stateLock) {
-                _state.value.tracks.filter { it.rootId == root.id }
-            }
-            val existingByRel = LinkedHashMap<String, Track>(existingTracks.size).apply {
-                for (t in existingTracks) putIfAbsent(t.relativePath, t)
-            }
-            val seenRel = HashSet<String>()
-            val crawledAllTracks = ArrayList<Track>()
-            val syncNow = System.currentTimeMillis()
-
-            try {
-                val effectiveCookie = if (provider.supportsCookie) {
-                    root.cookie?.trim()?.takeIf { it.isNotEmpty() }
-                        ?: providerRegistry.extensionCookieFor(provider.providerId)
-                } else {
-                    null
-                }
-                provider.crawlProgressive(
-                    sourceUrl = sourceUrl,
-                    cookie = effectiveCookie,
-                    priorityPathProvider = { cloudPriorityPaths[root.id] },
-                ) { batch ->
-                    if (!isActive) throw CancellationException()
-                    val isFirstBatch = !hasInitialized
-                    if (!hasInitialized) {
-                        if (isNewRoot) {
-                            val duplicate = synchronized(stateLock) {
-                                _state.value.roots.any {
-                                    it.kind == provider.rootKind &&
-                                        it.resolvedProviderId == provider.providerId &&
-                                        it.remoteId == batch.rootRemoteId
-                                }
-                            }
-                            if (duplicate) {
-                                firstBatchSignal?.complete(Result.failure(LibraryException.DuplicateRoot))
-                                throw CancellationException("Duplicate root")
-                            }
-                        }
-                        resolvedRoot = root.copy(
-                            name = batch.rootTitle.ifBlank { root.name },
-                            remoteId = batch.rootRemoteId,
-                            providerId = provider.providerId,
-                            lastSyncedEpochMs = if (batch.isComplete) System.currentTimeMillis() else root.lastSyncedEpochMs,
-                        )
-                        synchronized(stateLock) {
-                            val cur = _state.value
-                            val updatedRoots = if (isNewRoot) {
-                                cur.roots + resolvedRoot
-                            } else {
-                                if (cur.roots.none { it.id == resolvedRoot.id }) {
-                                    throw CancellationException("Root removed")
-                                }
-                                cur.roots.map { if (it.id == resolvedRoot.id) resolvedRoot else it }
-                            }
-                            _state.value = cur.copy(
-                                roots = updatedRoots,
-                                availableRootIds = cur.availableRootIds + resolvedRoot.id,
-                            )
-                        }
-                        hasInitialized = true
-                    } else {
-                        val stillExists = synchronized(stateLock) {
-                            _state.value.roots.any { it.id == resolvedRoot.id }
-                        }
-                        if (!stillExists) throw CancellationException("Root removed")
-                    }
-
-                    val batchTracks = buildCloudTracks(
-                        root = resolvedRoot,
-                        provider = provider,
-                        items = batch.batchTracks,
-                        existingByRel = existingByRel,
-                        nowMs = syncNow,
-                    )
-                    for (t in batchTracks) {
-                        if (seenRel.add(t.relativePath)) {
-                            crawledAllTracks.add(t)
-                        }
-                    }
-
-                    var removedOnComplete: Set<String> = emptySet()
-                    var completeTrackIds: List<String>? = null
-
-                    synchronized(stateLock) {
-                        val cur = _state.value
-                        if (cur.roots.none { it.id == resolvedRoot.id }) {
-                            throw CancellationException("Root removed")
-                        }
-
-                        if (batch.isComplete) {
-                            knownCloudSubfolders.remove(resolvedRoot.id)
-                        } else {
-                            knownCloudSubfolders[resolvedRoot.id] = batch.knownFolderPaths
-                        }
-
-                        val nextProgress = if (batch.isComplete) {
-                            cur.cloudSyncProgress - resolvedRoot.id
-                        } else {
-                            cur.cloudSyncProgress + (
-                                resolvedRoot.id to CloudSyncProgress(
-                                    rootId = resolvedRoot.id,
-                                    completedFolders = batch.completedFolders,
-                                    totalFolders = batch.totalDiscoveredFolders,
-                                    tracksFound = crawledAllTracks.size,
-                                )
-                            )
-                        }
-
-                        val nextRoots = if (batch.isComplete) {
-                            val doneAt = System.currentTimeMillis()
-                            cur.roots.map {
-                                if (it.id == resolvedRoot.id) {
-                                    it.copy(
-                                        name = batch.rootTitle.ifBlank { it.name },
-                                        remoteId = batch.rootRemoteId,
-                                        providerId = provider.providerId,
-                                        lastSyncedEpochMs = doneAt,
-                                    )
-                                } else it
-                            }
-                        } else {
-                            cur.roots
-                        }
-
-                        val otherTracks = cur.tracks.filter { it.rootId != resolvedRoot.id }
-                        val rootTracksNext = if (!batch.isComplete) {
-                            // Merge without deleting existing tracks until the full crawl finishes.
-                            val mergedByRel = LinkedHashMap<String, Track>()
-                            for (t in cur.tracks) {
-                                if (t.rootId == resolvedRoot.id) mergedByRel[t.relativePath] = t
-                            }
-                            for (t in batchTracks) {
-                                mergedByRel[t.relativePath] = t
-                            }
-                            mergedByRel.values.toList()
-                        } else {
-                            if (crawledAllTracks.isEmpty() && existingByRel.isNotEmpty()) {
-                                existingByRel.values.toList()
-                            } else {
-                                removedOnComplete = existingByRel
-                                    .filterKeys { it !in seenRel }
-                                    .values
-                                    .mapTo(mutableSetOf()) { it.id }
-                                crawledAllTracks.toList()
-                            }
-                        }
-
-                        val activeRootMap = nextRoots.associateBy { it.id }
-                        val combined = (otherTracks + rootTracksNext).filter { t ->
-                            val r = activeRootMap[t.rootId] ?: return@filter false
-                            !r.isExcluded(t.relativePath)
-                        }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title })
-
-                        val (albums, artists, idMap) = buildIndices(combined)
-                        byId = idMap
-                        _state.value = cur.copy(
-                            roots = nextRoots,
-                            tracks = combined,
-                            albums = albums,
-                            artists = artists,
-                            cloudSyncProgress = nextProgress,
-                        )
-                        if (batch.isComplete) {
-                            completeTrackIds = combined.filter { it.rootId == resolvedRoot.id }.map { it.id }
-                        }
-                    }
-
-                    if (isFirstBatch || batchTracks.isNotEmpty() || batch.isComplete) {
-                        saveLibrary()
-                    }
-                    if (batchTracks.isNotEmpty()) {
-                        enqueueCloudProbeCandidates(batchTracks)
-                    }
-                    if (removedOnComplete.isNotEmpty()) {
-                        for (id in removedOnComplete) {
-                            trackUris.remove(id)
-                            metadataOverrides.remove(id)
-                        }
-                        forget(removedOnComplete)
-                    }
-                    if (firstBatchSignal != null && !firstBatchSignal.isCompleted) {
-                        firstBatchSignal.complete(Result.success(Unit))
-                    }
-                    if (batch.isComplete && isNewRoot) {
-                        onFolderAdded?.invoke(resolvedRoot.name, completeTrackIds.orEmpty())
-                    }
-                }
-            } catch (cancel: CancellationException) {
-                knownCloudSubfolders.remove(resolvedRoot.id)
-                synchronized(stateLock) {
-                    val cur = _state.value
-                    _state.value = cur.copy(cloudSyncProgress = cur.cloudSyncProgress - resolvedRoot.id)
-                }
-                if (firstBatchSignal != null && !firstBatchSignal.isCompleted) {
-                    firstBatchSignal.complete(Result.failure(cancel))
-                }
-                throw cancel
-            } catch (err: Exception) {
-                knownCloudSubfolders.remove(resolvedRoot.id)
-                synchronized(stateLock) {
-                    val cur = _state.value
-                    _state.value = cur.copy(cloudSyncProgress = cur.cloudSyncProgress - resolvedRoot.id)
-                }
-                if (firstBatchSignal != null && !firstBatchSignal.isCompleted) {
-                    firstBatchSignal.complete(Result.failure(err))
-                }
-            }
-        }
-        activeCloudSyncJobs[root.id] = job
-        job.invokeOnCompletion { activeCloudSyncJobs.remove(root.id, job) }
-    }
-
     private suspend fun scanOnce() {
-        _state.value = _state.value.copy(scanDone = 0, scanTotal = 0)
+        _scanProgress.value = ScanProgress(0, 0)
 
-        val currentRoots = _state.value.roots
-        val availableNow = computeAvailableRootIds(currentRoots)
-        _state.value = _state.value.copy(availableRootIds = availableNow)
+        val (currentRoots, currentTracks, reread) = synchronized(stateLock) {
+            val cur = _state.value
+            Triple(cur.roots, cur.tracks, rereadAll)
+        }
+        val checkedRootIds = currentRoots.mapTo(HashSet()) { it.id }
+        val availableNow = withContext(Dispatchers.IO) { computeAvailableRootIds(currentRoots) }
+        synchronized(stateLock) {
+            val cur = _state.value
+            val liveRootIds = cur.roots.mapTo(HashSet()) { it.id }
+            val preservedNewAvailable = cur.availableRootIds.filterTo(HashSet()) {
+                it !in checkedRootIds && it in liveRootIds
+            }
+            val nextAvailable = availableNow.filterTo(HashSet()) { it in liveRootIds } + preservedNewAvailable
+            _state.value = cur.copy(availableRootIds = nextAvailable)
+        }
 
-        val currentTracks = _state.value.tracks
-        val kept = currentTracks.filter { it.rootId !in availableNow }.toMutableList()
-        val pending = mutableListOf<PendingScan>()
+        // Only tracks/roots belonging to [replacedRootIds] are replaced by this scan pass;
+        // skipped/unreadable/progressive/concurrently-added roots stay untouched on live state.
+        val replacedRootIds = HashSet<String>()
+        val replacementTracks = ArrayList<Track>()
+        val updatedRootsById = HashMap<String, LibraryRoot>()
+        val pending = mutableListOf<PendingLocalScan>()
         val removed = mutableSetOf<String>()
-        val reread = rereadAll
-        val updatedRoots = currentRoots.toMutableList()
-        val progressiveDriveRootIds = mutableSetOf<String>()
+        val scannedUriUpdates = HashMap<String, String>()
         var rootsChanged = false
         var cloudTracksChanged = false
 
-        for ((rootIndex, root) in currentRoots.withIndex()) {
+        for (root in currentRoots) {
             if (root.id !in availableNow) continue
             val existingTracks = currentTracks.filter { it.rootId == root.id }
 
             if (root.kind.isCloud) {
-                if (root.id in mergingCloudRootIds) {
-                    kept.addAll(existingTracks)
+                if (root.id in cloudSyncCoordinator.mergingCloudRootIds) {
                     continue
                 }
                 val url = root.sourceUrl ?: root.remoteId
                 val provider = providerRegistry.providerForRoot(root)
                 if (url.isNullOrBlank() || provider == null) {
-                    kept.addAll(existingTracks)
                     continue
                 }
                 if (provider.supportsTree) {
                     val signal = CompletableDeferred<Result<Unit>>()
-                    launchCloudTreeSync(
+                    cloudSyncCoordinator.launchCloudTreeSync(
                         provider = provider,
                         root = root,
                         isNewRoot = false,
                         firstBatchSignal = signal,
                     )
-                    val firstRes = signal.await()
-                    if (firstRes.isSuccess) {
-                        progressiveDriveRootIds.add(root.id)
-                        updatedRoots[rootIndex] = _state.value.roots.firstOrNull { it.id == root.id } ?: root
-                    } else {
-                        kept.addAll(existingTracks)
-                    }
+                    signal.await()
                     continue
                 }
                 val syncResult = withContext(Dispatchers.IO) {
@@ -2664,7 +2562,6 @@ class LibraryStore(
                 val playlist = syncResult.getOrNull()
                 if (playlist == null || (playlist.tracks.isEmpty() && existingTracks.isNotEmpty())) {
                     // Retain existing cloud tracks on transient network errors.
-                    kept.addAll(existingTracks)
                     continue
                 }
 
@@ -2691,9 +2588,10 @@ class LibraryStore(
                 if (syncedTracks != existingTracks) {
                     cloudTracksChanged = true
                 }
-                kept.addAll(syncedTracks)
+                replacedRootIds.add(root.id)
+                replacementTracks.addAll(syncedTracks)
                 enqueueCloudProbeCandidates(syncedTracks)
-                updatedRoots[rootIndex] = root.copy(
+                updatedRootsById[root.id] = root.copy(
                     name = playlist.title.ifBlank { root.name },
                     providerId = provider.providerId,
                     lastSyncedEpochMs = syncNow,
@@ -2702,24 +2600,28 @@ class LibraryStore(
                 continue
             }
 
-            val (scanned, discovery) = withContext(Dispatchers.IO) {
-                scanRoot(root) to discoverLocalCloudInfo(root)
+            // Single-pass scan returning both audio files and cloud manifest discovery.
+            val scanResult = withContext(Dispatchers.IO) {
+                localScanner.scanRootWithCloudDiscovery(root)
             }
+            val scanned = scanResult?.files
+            val discovery = scanResult?.cloudDiscovery
 
             // Treat unreachable/suddenly empty picked root as temporarily unreadable to avoid purging playlists.
             if (scanned == null || (scanned.isEmpty() && existingTracks.isNotEmpty() && root.kind == RootKind.PICKED)) {
-                kept.addAll(existingTracks)
                 continue
             }
 
+            var effectiveRoot = root
             if (discovery != null) {
-                val syncedRoot = reconcileLocalCloudTracking(root, scanned, discovery)
+                val syncedRoot = localScanner.reconcileLocalCloudTracking(root, scanned, discovery)
                 if (syncedRoot != root) {
-                    updatedRoots[rootIndex] = syncedRoot
+                    updatedRootsById[root.id] = syncedRoot
+                    effectiveRoot = syncedRoot
                     rootsChanged = true
                 }
             }
-            val effectiveRoot = updatedRoots[rootIndex]
+            replacedRootIds.add(root.id)
 
             val existingByRel = LinkedHashMap<String, Track>()
             for (t in existingTracks) {
@@ -2732,16 +2634,17 @@ class LibraryStore(
                 if (!seen.add(file.relativePath)) continue
                 val old = existingByRel[file.relativePath]
                 if (old != null && file.uriString != null) {
-                    trackUris[old.id] = file.uriString
+                    scannedUriUpdates[old.id] = file.uriString
                 }
                 if (!reread &&
                     old != null &&
                     old.fileSize == file.fileSize &&
                     abs(old.modifiedEpochMs - file.modifiedEpochMs) < 1L
                 ) {
-                    kept.add(applyMetadataOverride(old))
+                    val refreshedOld = synchronized(stateLock) { applyMetadataOverrideLocked(old) }
+                    replacementTracks.add(refreshedOld)
                 } else {
-                    pending.add(PendingScan(root = effectiveRoot, file = file, old = old))
+                    pending.add(PendingLocalScan(root = effectiveRoot, file = file, old = old))
                 }
             }
 
@@ -2752,211 +2655,141 @@ class LibraryStore(
             }
         }
 
-        _state.value = _state.value.copy(scanDone = 0, scanTotal = pending.size)
+        if (scannedUriUpdates.isNotEmpty()) {
+            synchronized(stateLock) {
+                trackUris.putAll(scannedUriUpdates)
+            }
+        }
+
         val nowMs = System.currentTimeMillis()
-
-        for ((index, item) in pending.withIndex()) {
-            val fileUri = item.file.uriString?.let { runCatching { Uri.parse(it) }.getOrNull() }
-                ?: resolveFileUri(item.root, item.file.relativePath)
-            val localFile = resolveLocalFile(item.root, item.file.relativePath)
-
-            val (metadata, artworkKey) = withContext(Dispatchers.IO) {
-                val meta = when {
-                    fileUri != null -> reader.read(fileUri, item.file.relativePath.substringAfterLast('/'))
-                    localFile != null -> reader.read(localFile)
-                    else -> TrackMetadata()
+        val extracted = localScanner.extractPendingTracks(
+            pending = pending,
+            nowMs = nowMs,
+            batchSize = batchSize,
+            onProgress = { done, total ->
+                _scanProgress.value = ScanProgress(done, total)
+            },
+            onBatchExtracted = { batch, remainingOld ->
+                synchronized(stateLock) {
+                    for (item in batch) {
+                        if (item.uriString != null) {
+                            trackUris[item.track.id] = item.uriString
+                        }
+                    }
                 }
-                val resolvedArtBytes = meta.artwork ?: item.file.siblingArtworkUriString?.let { artUriStr ->
-                    readImageBytesFromUriString(artUriStr)
-                }
-                val artKey = resolvedArtBytes?.let { artwork.store(it) }
-                meta to artKey
-            }
+                replacementTracks.addAll(batch.map { it.track })
+                // Intermediate UI batch publish skips saveLibrary() and preserves any concurrently added roots.
+                publishInMemoryForReplacedRoots(replacementTracks + remainingOld, replacedRootIds)
+            },
+        )
 
-            val track = applyMetadataOverride(
-                makeTrack(
-                    root = item.root,
-                    file = item.file,
-                    metadata = metadata,
-                    artworkKey = artworkKey,
-                    dateAddedEpochMs = item.old?.dateAddedEpochMs ?: nowMs,
-                )
-            )
-            if (item.file.uriString != null) {
-                trackUris[track.id] = item.file.uriString
+        // Add any final-chunk extracted tracks not yet added by intermediate callbacks.
+        val addedIds = replacementTracks.mapTo(HashSet()) { it.id }
+        val finalChunkUris = HashMap<String, String>()
+        for (item in extracted) {
+            if (item.uriString != null) {
+                finalChunkUris[item.track.id] = item.uriString
             }
-            kept.add(track)
-            _state.value = _state.value.copy(scanDone = index + 1, scanTotal = pending.size)
-
-            if ((index + 1) % batchSize == 0 && index + 1 < pending.size) {
-                val notReached = pending.subList(index + 1, pending.size).mapNotNull { it.old }
-                publishWithProgressiveDrive(kept + notReached, progressiveDriveRootIds)
+            if (item.track.id !in addedIds) {
+                replacementTracks.add(item.track)
+                addedIds.add(item.track.id)
+            }
+        }
+        if (finalChunkUris.isNotEmpty()) {
+            synchronized(stateLock) {
+                trackUris.putAll(finalChunkUris)
             }
         }
 
         var hadStateChange = false
+        var finalRemoved: Set<String> = emptySet()
+        var keysToKeep: Set<String>? = null
         synchronized(stateLock) {
             val latest = _state.value
             val finalRoots = if (rootsChanged) {
-                val updatedMap = updatedRoots.associateBy { it.id }
                 latest.roots.map { existing ->
-                    if (existing.id in progressiveDriveRootIds) existing else (updatedMap[existing.id] ?: existing)
+                    if (existing.id in replacedRootIds) {
+                        updatedRootsById[existing.id] ?: existing
+                    } else {
+                        existing
+                    }
                 }
             } else {
                 latest.roots
             }
             val activeRoots = finalRoots.associateBy { it.id }
-            val liveDriveTracks = if (progressiveDriveRootIds.isEmpty()) {
-                emptyList()
-            } else {
-                latest.tracks.filter { it.rootId in progressiveDriveRootIds }
-            }
-            val finalTracks = (kept.filter { it.rootId !in progressiveDriveRootIds } + liveDriveTracks)
+            val preservedTracks = latest.tracks.filter { it.rootId !in replacedRootIds }
+            // Re-apply any metadataOverrides written concurrently during the scan.
+            val finalTracks = (preservedTracks + replacementTracks.filter { it.rootId in replacedRootIds })
                 .filter { track ->
                     val r = activeRoots[track.rootId] ?: return@filter false
                     !r.isExcluded(track.relativePath)
                 }
+                .map { applyMetadataOverrideLocked(it) }
                 .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title })
 
-            val finalIds = finalTracks.map { it.id }.toSet()
-            val finalRemoved = removed.filter { it !in finalIds }.toSet()
+            val finalIds = finalTracks.mapTo(HashSet()) { it.id }
+            finalRemoved = removed.filterTo(HashSet()) { it !in finalIds }
             if (reread) rereadAll = false
 
             if (pending.isEmpty() && finalRemoved.isEmpty() && !cloudTracksChanged && finalTracks.size == latest.tracks.size) {
                 if (rootsChanged) {
                     _state.value = latest.copy(roots = finalRoots)
                 }
-                if (reread || rootsChanged) {
-                    hadStateChange = false
-                }
             } else {
                 hadStateChange = true
-                val (albums, artists, idMap) = buildIndices(finalTracks)
-                byId = idMap
+                for (id in finalRemoved) {
+                    trackUris.remove(id)
+                    metadataOverrides.remove(id)
+                }
+                val idx = buildAndInstallIndexLocked(finalTracks)
                 _state.value = latest.copy(
                     roots = finalRoots,
                     tracks = finalTracks,
-                    albums = albums,
-                    artists = artists,
+                    albums = idx.albums,
+                    artists = idx.artists,
                 )
+                keysToKeep = finalTracks.mapNotNull { it.artworkKey }.toSet() +
+                    metadataOverrides.values.mapNotNull { it.artworkKey }
             }
         }
 
-        val finalRemoved = removed.filter { it !in byId.keys }.toSet()
         if (!hadStateChange && finalRemoved.isEmpty()) {
-            if (reread || rootsChanged) saveLibrary()
+            if (reread || rootsChanged) scheduleLibrarySave()
             return
         }
 
-        saveLibrary()
-        for (id in finalRemoved) {
-            trackUris.remove(id)
-            metadataOverrides.remove(id)
+        scheduleLibrarySave()
+        if (finalRemoved.isNotEmpty()) {
+            forget(finalRemoved)
         }
-        forget(finalRemoved)
-
-        val keysToKeep = _state.value.tracks.mapNotNull { it.artworkKey }.toSet() +
-            metadataOverrides.values.mapNotNull { it.artworkKey }
-        withContext(Dispatchers.IO) {
-            artwork.prune(keysToKeep)
+        keysToKeep?.let { keep ->
+            withContext(Dispatchers.IO) {
+                artwork.prune(keep)
+            }
         }
     }
 
-    private fun publishWithProgressiveDrive(list: List<Track>, progressiveDriveRootIds: Set<String>) {
+    private fun publishInMemoryForReplacedRoots(
+        replacementTracks: List<Track>,
+        replacedRootIds: Set<String>,
+    ) {
         synchronized(stateLock) {
             val current = _state.value
-            val liveDriveTracks = if (progressiveDriveRootIds.isEmpty()) {
-                emptyList()
-            } else {
-                current.tracks.filter { it.rootId in progressiveDriveRootIds }
-            }
-            val merged = list.filter { it.rootId !in progressiveDriveRootIds } + liveDriveTracks
+            val preservedTracks = current.tracks.filter { it.rootId !in replacedRootIds }
+            val merged = preservedTracks + replacementTracks.filter { it.rootId in replacedRootIds }
             val activeRoots = current.roots.associateBy { it.id }
             val filtered = merged.filter { track ->
                 val r = activeRoots[track.rootId] ?: return@filter false
                 !r.isExcluded(track.relativePath)
-            }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title })
-            val (albums, artists, idMap) = buildIndices(filtered)
-            byId = idMap
+            }.map { applyMetadataOverrideLocked(it) }
+                .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title })
+            val idx = buildAndInstallIndexLocked(filtered)
             _state.value = current.copy(
                 tracks = filtered,
-                albums = albums,
-                artists = artists,
+                albums = idx.albums,
+                artists = idx.artists,
             )
-        }
-        saveLibrary()
-    }
-
-    private fun discoverLocalCloudInfo(root: LibraryRoot): LocalCloudDiscovery? {
-        if (root.kind == RootKind.APP_FOLDER) {
-            return FolderScanner.discoverCloudInfo(appFolderDir)
-        }
-        val uriStr = root.treeUri ?: return null
-        fileFromUriString(uriStr)?.let { dir ->
-            return FolderScanner.discoverCloudInfo(dir)
-        }
-        val uri = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return null
-        val ctx = context ?: return null
-        return FolderScanner.discoverCloudInfo(ctx, uri)
-    }
-
-    private fun reconcileLocalCloudTracking(
-        root: LibraryRoot,
-        scanned: List<ScannedFile>,
-        discovery: LocalCloudDiscovery,
-    ): LibraryRoot {
-        var nextRoot = migrateLegacySubfolderTracking(root)
-        val existingDirs = HashSet<String>(discovery.existingSubfolders)
-        for (file in scanned) {
-            var dir = LibraryRoot.normalizeFolderPath(file.relativePath.substringBeforeLast('/', ""))
-            while (dir.isNotEmpty()) {
-                existingDirs.add(dir)
-                dir = dir.substringBeforeLast('/', "")
-            }
-        }
-
-        val nextSubs = LinkedHashMap<String, CloudTrackingInfo>()
-        for ((subKey, info) in nextRoot.trackedSubfolders) {
-            val normKey = LibraryRoot.normalizeFolderPath(subKey)
-            if (normKey.isNotEmpty() && normKey in existingDirs) {
-                nextSubs[normKey] = info
-            }
-        }
-
-        for ((rawPath, manifest) in discovery.manifests) {
-            val normPath = LibraryRoot.normalizeFolderPath(rawPath)
-            val parsedKind = runCatching { RootKind.valueOf(manifest.cloudKind) }.getOrNull() ?: continue
-            val url = manifest.sourceURL.trim().takeIf { it.isNotEmpty() } ?: continue
-            val pid = manifest.providerId?.trim()?.takeIf { it.isNotEmpty() } ?: parsedKind.builtinProviderId
-            if (normPath.isEmpty()) {
-                if (nextRoot.sourceUrl.isNullOrBlank() && nextSubs.isEmpty()) {
-                    nextRoot = nextRoot.copy(
-                        sourceUrl = url,
-                        remoteId = manifest.remoteID ?: nextRoot.remoteId,
-                        linkedCloudKind = parsedKind,
-                        linkedProviderId = pid,
-                        lastSyncedEpochMs = manifest.lastSyncedEpochMs.takeIf { it > 0L } ?: nextRoot.lastSyncedEpochMs,
-                        streamQualityId = nextRoot.streamQualityId ?: manifest.streamQualityId,
-                        downloadQualityId = nextRoot.downloadQualityId ?: manifest.downloadQualityId,
-                    )
-                }
-            } else if (!nextRoot.isExcluded(normPath) && !nextSubs.containsKey(normPath)) {
-                nextSubs[normPath] = CloudTrackingInfo(
-                    sourceUrl = url,
-                    remoteId = manifest.remoteID,
-                    cloudKind = parsedKind,
-                    providerId = if (parsedKind == RootKind.CLOUD_EXTENSION) pid else manifest.providerId,
-                    lastSyncedEpochMs = manifest.lastSyncedEpochMs.takeIf { it > 0L },
-                    streamQualityId = manifest.streamQualityId,
-                    downloadQualityId = manifest.downloadQualityId,
-                )
-            }
-        }
-
-        return if (nextSubs != nextRoot.trackedSubfolders) {
-            nextRoot.copy(trackedSubfolders = nextSubs)
-        } else {
-            nextRoot
         }
     }
 
@@ -3111,56 +2944,10 @@ class LibraryStore(
                 metadataOrigin = resolvedOrigin,
                 remoteFileSize = resolvedRemoteFileSize,
             )
-            val cachedAudio = if (isFileEmbedded) cloudAudioCache?.latestCachedFile(trackId) else null
-            val maybeEnriched = if (cachedAudio != null) {
-                val enrichment = readCloudFileEnrichmentData(cachedAudio, needArtwork = baseTrack.artworkKey == null || artwork.file(baseTrack.artworkKey) == null)
-                applyCloudFileEnrichmentLocked(baseTrack, root, enrichment) ?: baseTrack
-            } else {
-                baseTrack
-            }
 
-            result.add(applyMetadataOverride(maybeEnriched))
+            result.add(synchronized(stateLock) { applyMetadataOverrideLocked(baseTrack) })
         }
         return result
-    }
-
-    private fun scanRoot(root: LibraryRoot): List<ScannedFile>? {
-        if (root.kind == RootKind.APP_FOLDER) {
-            return FolderScanner.scan(appFolderDir)
-        }
-        val uriStr = root.treeUri ?: return null
-        fileFromUriString(uriStr)?.let { dir ->
-            return FolderScanner.scan(dir)
-        }
-        val uri = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return null
-        val ctx = context ?: return null
-        return FolderScanner.scanTree(ctx, uri)
-    }
-
-    private fun readImageBytesFromUriString(uriStr: String): ByteArray? {
-        fileFromUriString(uriStr)?.let { file ->
-            val raw = runCatching { if (file.isFile && file.canRead()) file.readBytes() else null }.getOrNull()
-            return raw?.let { com.musico.core.EmbeddedArtworkExtractor.normalizeImageBytes(it) }
-        }
-        val ctx = context ?: return null
-        val uri = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return null
-        val raw = runCatching {
-            ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-        }.getOrNull() ?: return null
-        return com.musico.core.EmbeddedArtworkExtractor.normalizeImageBytes(raw)
-    }
-
-    private fun resolveFileUri(root: LibraryRoot, relativePath: String): Uri? {
-        val local = resolveLocalFile(root, relativePath) ?: return null
-        return runCatching { Uri.fromFile(local) }.getOrNull()
-    }
-
-    private fun resolveLocalFile(root: LibraryRoot, relativePath: String): File? {
-        if (root.kind == RootKind.APP_FOLDER) {
-            return FolderScanner.fileFor(appFolderDir, relativePath)
-        }
-        val baseDir = fileFromUriString(root.treeUri) ?: return null
-        return FolderScanner.fileFor(baseDir, relativePath)
     }
 
     fun localFileFor(track: Track): File? {
@@ -3169,61 +2956,7 @@ class LibraryStore(
         if (track.rootId !in current.availableRootIds) return null
         val root = current.roots.firstOrNull { it.id == track.rootId } ?: return null
         if (root.kind.isCloud) return null
-        return resolveLocalFile(root, track.relativePath)
-    }
-
-    private fun publish(list: List<Track>) {
-        synchronized(stateLock) {
-            val current = _state.value
-            val activeRoots = current.roots.associateBy { it.id }
-            val filtered = list.filter { track ->
-                val r = activeRoots[track.rootId] ?: return@filter false
-                !r.isExcluded(track.relativePath)
-            }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title })
-            val (albums, artists, idMap) = buildIndices(filtered)
-            byId = idMap
-            _state.value = _state.value.copy(
-                tracks = filtered,
-                albums = albums,
-                artists = artists,
-            )
-        }
-        saveLibrary()
-    }
-
-    private fun makeTrack(
-        root: LibraryRoot,
-        file: ScannedFile,
-        metadata: TrackMetadata,
-        artworkKey: String?,
-        dateAddedEpochMs: Long,
-    ): Track {
-        val fileName = file.relativePath.substringAfterLast('/')
-        val stem = fileName.substringBeforeLast('.', fileName)
-        val parentFolder = file.relativePath.substringBeforeLast('/', "")
-            .substringAfterLast('/')
-        val artist = metadata.artist ?: "Unknown Artist"
-        val album = metadata.album ?: if (parentFolder.isEmpty()) "Unknown Album" else parentFolder
-
-        return Track(
-            id = Track.makeId(root.id, file.relativePath),
-            rootId = root.id,
-            relativePath = file.relativePath,
-            title = metadata.title ?: stem,
-            artist = artist,
-            album = album,
-            albumArtist = metadata.albumArtist ?: artist,
-            genre = metadata.genre.orEmpty(),
-            trackNumber = metadata.trackNumber,
-            discNumber = metadata.discNumber,
-            durationSec = metadata.durationSec,
-            fileSize = file.fileSize,
-            modifiedEpochMs = file.modifiedEpochMs,
-            hasEmbeddedLyrics = metadata.lyrics != null,
-            dateAddedEpochMs = dateAddedEpochMs,
-            artworkKey = artworkKey,
-            metadataOrigin = TrackMetadataOrigin.EMBEDDED_TAGS,
-        )
+        return localScanner.resolveLocalFile(root, track.relativePath)
     }
 
     fun metadataOverrideFor(trackId: String): TrackMetadataOverride? = synchronized(stateLock) {
@@ -3243,8 +2976,14 @@ class LibraryStore(
             genre == null &&
             artworkKey == null
 
-    private fun applyMetadataOverride(track: Track): Track {
-        val ov = metadataOverrides[track.id] ?: return track
+    private fun applyMetadataOverrideLocked(track: Track): Track =
+        applyMetadataOverrideWithMap(track, metadataOverrides)
+
+    private fun applyMetadataOverrideWithMap(
+        track: Track,
+        overrides: Map<String, TrackMetadataOverride>,
+    ): Track {
+        val ov = overrides[track.id] ?: return track
         if (ov.isEmpty()) return track
         val nextArtist = ov.artist ?: track.artist
         val nextAlbumArtist = when {
@@ -3439,12 +3178,18 @@ class LibraryStore(
     suspend fun probeCloudTrackImmediately(
         trackId: String,
         ignoreWifiGate: Boolean = true,
-    ): Boolean = cloudMetadataProber?.probeTrackNow(trackId, ignoreWifiGate = ignoreWifiGate) ?: false
+    ): Boolean {
+        val ok = cloudMetadataProber?.probeTrackNow(trackId, ignoreWifiGate = ignoreWifiGate) ?: false
+        if (ok) {
+            cloudSyncCoordinator.flushPendingProbes()
+        }
+        return ok
+    }
 
     private fun lookupTrackAndRootForProber(trackId: String): Pair<Track, LibraryRoot?>? =
         synchronized(stateLock) {
             val cur = _state.value
-            val tr = cur.tracks.firstOrNull { it.id == trackId } ?: return@synchronized null
+            val tr = index.byId[trackId] ?: cur.tracks.firstOrNull { it.id == trackId } ?: return@synchronized null
             val rt = cur.roots.firstOrNull { it.id == tr.rootId }
             tr to rt
         }
@@ -3492,121 +3237,97 @@ class LibraryStore(
         }
     }
 
-    private suspend fun applyProbedMetadata(
-        trackId: String,
-        result: ParsedAudioHeaderResult,
-    ) {
-        val meta = result.metadata
-        val storedArtKey = meta.artwork?.takeIf { it.isNotEmpty() }?.let { bytes ->
-            withContext(Dispatchers.IO) {
-                runCatching { artwork.store(bytes) }.getOrNull()
-            }
-        }
-        var updated: Track? = null
-        synchronized(stateLock) {
-            val current = _state.value
-            val existing = current.tracks.firstOrNull { it.id == trackId } ?: return@synchronized
-            val root = current.roots.firstOrNull { it.id == existing.rootId }
-            val ov = metadataOverrides[trackId]
-            val canUpgradeFallback = existing.effectiveMetadataOrigin() == TrackMetadataOrigin.FILENAME_FALLBACK
-            val parsedTitle = meta.title?.trim()?.takeIf { it.isNotEmpty() }
-            val parsedArtist = meta.artist?.trim()?.takeIf { it.isNotEmpty() }
-            val parsedAlbumArtist = meta.albumArtist?.trim()?.takeIf { it.isNotEmpty() } ?: parsedArtist
-            val parsedAlbum = meta.album?.trim()?.takeIf { it.isNotEmpty() }
-            val parsedGenre = meta.genre?.trim()?.takeIf { it.isNotEmpty() }
-            val parsedDuration = meta.durationSec.takeIf { it > 0.0 }
-            val needArt = existing.artworkKey == null || artwork.file(existing.artworkKey) == null
+    private fun applySingleProbeLocked(
+        existing: Track,
+        root: LibraryRoot?,
+        update: PendingProbeUpdate,
+    ): Track {
+        val meta = update.result.metadata
+        val storedArtKey = update.storedArtKey
+        val ov = metadataOverrides[existing.id]
+        val canUpgradeFallback = existing.effectiveMetadataOrigin() == TrackMetadataOrigin.FILENAME_FALLBACK
+        val parsedTitle = meta.title?.trim()?.takeIf { it.isNotEmpty() }
+        val parsedArtist = meta.artist?.trim()?.takeIf { it.isNotEmpty() }
+        val parsedAlbumArtist = meta.albumArtist?.trim()?.takeIf { it.isNotEmpty() } ?: parsedArtist
+        val parsedAlbum = meta.album?.trim()?.takeIf { it.isNotEmpty() }
+        val parsedGenre = meta.genre?.trim()?.takeIf { it.isNotEmpty() }
+        val parsedDuration = meta.durationSec.takeIf { it > 0.0 }
+        val needArt = existing.artworkKey == null || artwork.file(existing.artworkKey) == null
 
-            val rootName = root?.name
-            val nextTitle = if (ov?.title == null && parsedTitle != null) parsedTitle else existing.title
-            val nextArtist = if (ov?.artist == null && parsedArtist != null &&
-                (canUpgradeFallback || existing.artist.isBlank() || isPlaceholderGoogleDriveArtist(existing.artist) ||
-                    existing.artist.equals("Unknown Artist", ignoreCase = true) || existing.artist == rootName)
-            ) {
-                parsedArtist
-            } else {
-                existing.artist
-            }
-            val nextAlbumArtist = if (ov?.albumArtist == null && parsedAlbumArtist != null &&
-                (canUpgradeFallback || existing.albumArtist.isBlank() || isPlaceholderGoogleDriveArtist(existing.albumArtist) ||
-                    existing.albumArtist.equals("Unknown Artist", ignoreCase = true) || existing.albumArtist == rootName)
-            ) {
-                parsedAlbumArtist
-            } else {
-                existing.albumArtist
-            }
-            val nextAlbum = if (ov?.album == null && parsedAlbum != null &&
-                (canUpgradeFallback || existing.album.isBlank() ||
-                    existing.album.equals("Unknown Album", ignoreCase = true) || existing.album == rootName)
-            ) {
-                parsedAlbum
-            } else {
-                existing.album
-            }
-            val nextGenre = if (ov?.genre == null && parsedGenre != null && (canUpgradeFallback || existing.genre.isBlank())) {
-                parsedGenre
-            } else {
-                existing.genre
-            }
-            val nextTrackNum = if ((canUpgradeFallback || existing.trackNumber == null) && meta.trackNumber != null) {
-                meta.trackNumber
-            } else {
-                existing.trackNumber
-            }
-            val nextDiscNum = if ((canUpgradeFallback || existing.discNumber == null) && meta.discNumber != null) {
-                meta.discNumber
-            } else {
-                existing.discNumber
-            }
-            val nextDuration = if (parsedDuration != null && (canUpgradeFallback || existing.durationSec <= 0.0)) {
-                parsedDuration
-            } else {
-                existing.durationSec
-            }
-            val nextArtKey = ov?.artworkKey ?: if (needArt && storedArtKey != null) storedArtKey else existing.artworkKey
-            val nextOrigin = when {
-                ov != null && !ov.isEmpty() -> TrackMetadataOrigin.USER_OVERRIDE
-                else -> TrackMetadataOrigin.EMBEDDED_TAGS
-            }
-            val nextTrack = applyMetadataOverride(
-                existing.copy(
-                    title = nextTitle,
-                    artist = nextArtist,
-                    albumArtist = nextAlbumArtist,
-                    album = nextAlbum,
-                    genre = nextGenre,
-                    trackNumber = nextTrackNum,
-                    discNumber = nextDiscNum,
-                    durationSec = nextDuration,
-                    hasEmbeddedLyrics = existing.hasEmbeddedLyrics || meta.lyrics != null,
-                    artworkKey = nextArtKey,
-                    metadataOrigin = nextOrigin,
-                    remoteFileSize = result.discoveredSize ?: existing.remoteFileSize,
-                )
+        val rootName = root?.name
+        val nextTitle = if (ov?.title == null && parsedTitle != null) parsedTitle else existing.title
+        val nextArtist = if (ov?.artist == null && parsedArtist != null &&
+            (canUpgradeFallback || existing.artist.isBlank() || isPlaceholderGoogleDriveArtist(existing.artist) ||
+                existing.artist.equals("Unknown Artist", ignoreCase = true) || existing.artist == rootName)
+        ) {
+            parsedArtist
+        } else {
+            existing.artist
+        }
+        val nextAlbumArtist = if (ov?.albumArtist == null && parsedAlbumArtist != null &&
+            (canUpgradeFallback || existing.albumArtist.isBlank() || isPlaceholderGoogleDriveArtist(existing.albumArtist) ||
+                existing.albumArtist.equals("Unknown Artist", ignoreCase = true) || existing.albumArtist == rootName)
+        ) {
+            parsedAlbumArtist
+        } else {
+            existing.albumArtist
+        }
+        val nextAlbum = if (ov?.album == null && parsedAlbum != null &&
+            (canUpgradeFallback || existing.album.isBlank() ||
+                existing.album.equals("Unknown Album", ignoreCase = true) || existing.album == rootName)
+        ) {
+            parsedAlbum
+        } else {
+            existing.album
+        }
+        val nextGenre = if (ov?.genre == null && parsedGenre != null && (canUpgradeFallback || existing.genre.isBlank())) {
+            parsedGenre
+        } else {
+            existing.genre
+        }
+        val nextTrackNum = if ((canUpgradeFallback || existing.trackNumber == null) && meta.trackNumber != null) {
+            meta.trackNumber
+        } else {
+            existing.trackNumber
+        }
+        val nextDiscNum = if ((canUpgradeFallback || existing.discNumber == null) && meta.discNumber != null) {
+            meta.discNumber
+        } else {
+            existing.discNumber
+        }
+        val nextDuration = if (parsedDuration != null && (canUpgradeFallback || existing.durationSec <= 0.0)) {
+            parsedDuration
+        } else {
+            existing.durationSec
+        }
+        val nextArtKey = ov?.artworkKey ?: if (needArt && storedArtKey != null) storedArtKey else existing.artworkKey
+        val nextOrigin = when {
+            ov != null && !ov.isEmpty() -> TrackMetadataOrigin.USER_OVERRIDE
+            else -> TrackMetadataOrigin.EMBEDDED_TAGS
+        }
+        return applyMetadataOverrideLocked(
+            existing.copy(
+                title = nextTitle,
+                artist = nextArtist,
+                albumArtist = nextAlbumArtist,
+                album = nextAlbum,
+                genre = nextGenre,
+                trackNumber = nextTrackNum,
+                discNumber = nextDiscNum,
+                durationSec = nextDuration,
+                hasEmbeddedLyrics = existing.hasEmbeddedLyrics || meta.lyrics != null,
+                artworkKey = nextArtKey,
+                metadataOrigin = nextOrigin,
+                remoteFileSize = update.result.discoveredSize ?: existing.remoteFileSize,
             )
-            if (nextTrack != existing) {
-                val nextTracks = current.tracks.map { if (it.id == trackId) nextTrack else it }
-                val (albums, artists, idMap) = buildIndices(nextTracks)
-                byId = idMap
-                _state.value = current.copy(
-                    tracks = nextTracks,
-                    albums = albums,
-                    artists = artists,
-                )
-                updated = nextTrack
-            }
-        }
-        updated?.let { tr ->
-            saveLibrary()
-            onTrackUpdated?.invoke(tr)
-        }
+        )
     }
 
     suspend fun enrichCloudTrackFromFile(trackId: String, file: File): Track? =
         withContext(Dispatchers.IO) {
             if (!file.exists() || !file.isFile) return@withContext null
             val snapshot = synchronized(stateLock) {
-                val existing = _state.value.tracks.firstOrNull { it.id == trackId } ?: return@synchronized null
+                val existing = index.byId[trackId] ?: _state.value.tracks.firstOrNull { it.id == trackId } ?: return@synchronized null
                 val root = _state.value.roots.firstOrNull { it.id == existing.rootId }
                 if (!needsCloudFileEnrichment(existing, root)) return@synchronized null
                 existing to root
@@ -3616,23 +3337,22 @@ class LibraryStore(
             var updated: Track? = null
             synchronized(stateLock) {
                 val current = _state.value
-                val existing = current.tracks.firstOrNull { it.id == trackId } ?: return@synchronized
+                val existing = index.byId[trackId] ?: current.tracks.firstOrNull { it.id == trackId } ?: return@synchronized
                 val root = current.roots.firstOrNull { it.id == existing.rootId }
                 val enriched = applyCloudFileEnrichmentLocked(existing, root, data) ?: return@synchronized
-                val finalTrack = applyMetadataOverride(enriched)
+                val finalTrack = applyMetadataOverrideLocked(enriched)
                 if (finalTrack == existing) return@synchronized
                 val nextTracks = current.tracks.map { if (it.id == trackId) finalTrack else it }
-                val (albums, artists, idMap) = buildIndices(nextTracks)
-                byId = idMap
+                val idx = buildAndInstallIndexLocked(nextTracks)
                 _state.value = current.copy(
                     tracks = nextTracks,
-                    albums = albums,
-                    artists = artists,
+                    albums = idx.albums,
+                    artists = idx.artists,
                 )
                 updated = finalTrack
             }
             updated?.let { tr ->
-                saveLibrary()
+                scheduleLibrarySave()
                 onTrackUpdated?.invoke(tr)
             }
             updated
@@ -3646,29 +3366,31 @@ class LibraryStore(
         genre: String? = null,
         artworkKey: String? = null,
     ): Track? {
-        val current = _state.value
-        val existing = current.tracks.firstOrNull { it.id == trackId } ?: return null
-        val cleanArtist = artist?.trim()?.takeIf { it.isNotEmpty() }
-        val prevOverride = metadataOverrides[trackId]
-        val nextOverride = TrackMetadataOverride(
-            title = title?.trim()?.takeIf { it.isNotEmpty() } ?: prevOverride?.title,
-            artist = cleanArtist ?: prevOverride?.artist,
-            album = album?.trim()?.takeIf { it.isNotEmpty() } ?: prevOverride?.album,
-            albumArtist = cleanArtist ?: prevOverride?.albumArtist,
-            genre = genre?.trim() ?: prevOverride?.genre,
-            artworkKey = artworkKey ?: prevOverride?.artworkKey,
-        )
-        metadataOverrides[trackId] = nextOverride
-        val updatedTrack = applyMetadataOverride(existing)
-        val nextTracks = current.tracks.map { if (it.id == trackId) updatedTrack else it }
-        val (albums, artists, idMap) = buildIndices(nextTracks)
-        byId = idMap
-        _state.value = current.copy(
-            tracks = nextTracks,
-            albums = albums,
-            artists = artists,
-        )
-        saveLibrary()
+        val updatedTrack: Track = synchronized(stateLock) {
+            val current = _state.value
+            val existing = index.byId[trackId] ?: current.tracks.firstOrNull { it.id == trackId } ?: return null
+            val cleanArtist = artist?.trim()?.takeIf { it.isNotEmpty() }
+            val prevOverride = metadataOverrides[trackId]
+            val nextOverride = TrackMetadataOverride(
+                title = title?.trim()?.takeIf { it.isNotEmpty() } ?: prevOverride?.title,
+                artist = cleanArtist ?: prevOverride?.artist,
+                album = album?.trim()?.takeIf { it.isNotEmpty() } ?: prevOverride?.album,
+                albumArtist = cleanArtist ?: prevOverride?.albumArtist,
+                genre = genre?.trim() ?: prevOverride?.genre,
+                artworkKey = artworkKey ?: prevOverride?.artworkKey,
+            )
+            metadataOverrides[trackId] = nextOverride
+            val nextTrack = applyMetadataOverrideLocked(existing)
+            val nextTracks = current.tracks.map { if (it.id == trackId) nextTrack else it }
+            val idx = buildAndInstallIndexLocked(nextTracks)
+            _state.value = current.copy(
+                tracks = nextTracks,
+                albums = idx.albums,
+                artists = idx.artists,
+            )
+            nextTrack
+        }
+        scheduleLibrarySave()
         onTrackUpdated?.invoke(updatedTrack)
         return updatedTrack
     }
@@ -3678,6 +3400,7 @@ class LibraryStore(
         artist: String?,
         album: String?,
     ): Int {
+        ensureLoaded()
         val cleanArtist = artist?.trim()?.takeIf { it.isNotEmpty() }
         val cleanAlbum = album?.trim()?.takeIf { it.isNotEmpty() }
         if (cleanArtist == null && cleanAlbum == null) return 0
@@ -3702,21 +3425,20 @@ class LibraryStore(
                     artworkKey = prevOverride?.artworkKey,
                 )
                 metadataOverrides[existing.id] = nextOverride
-                val updatedTrack = applyMetadataOverride(existing)
+                val updatedTrack = applyMetadataOverrideLocked(existing)
                 updatedById[existing.id] = updatedTrack
                 updatedTracks.add(updatedTrack)
             }
             val nextTracks = current.tracks.map { updatedById[it.id] ?: it }
-            val (albums, artists, idMap) = buildIndices(nextTracks)
-            byId = idMap
+            val idx = buildAndInstallIndexLocked(nextTracks)
             _state.value = current.copy(
                 tracks = nextTracks,
-                albums = albums,
-                artists = artists,
+                albums = idx.albums,
+                artists = idx.artists,
             )
         }
 
-        saveLibrary()
+        scheduleLibrarySave()
         for (updatedTrack in updatedTracks) {
             onTrackUpdated?.invoke(updatedTrack)
         }
@@ -3745,35 +3467,112 @@ class LibraryStore(
                 val ctx = context ?: continue
                 val uriStr = synchronized(stateLock) { trackUris[track.id] } ?: continue
                 val uri = runCatching { Uri.parse(uriStr) }.getOrNull() ?: continue
-                runCatching {
-                    val cacheDir = (ctx.cacheDir ?: ctx.filesDir).apply { mkdirs() }
-                    val tempFile = File.createTempFile("musico_batch_tag_", ".$ext", cacheDir)
-                    try {
-                        ctx.contentResolver.openInputStream(uri)?.use { input ->
-                            tempFile.outputStream().use { out ->
-                                input.copyTo(out)
-                            }
-                        } ?: return@runCatching
-                        if (!AudioTagWriter.write(tempFile, tagPayload, formatExtension = ext)) {
-                            return@runCatching
-                        }
-                        val outStream = runCatching {
-                            ctx.contentResolver.openOutputStream(uri, "wt")
-                        }.getOrNull() ?: ctx.contentResolver.openOutputStream(uri, "w")
-                        outStream?.use { out ->
-                            tempFile.inputStream().use { input ->
-                                input.copyTo(out)
-                            }
-                            out.flush()
-                        }
-                    } finally {
-                        runCatching { tempFile.delete() }
-                    }
-                }
+                writeSafTagSafely(ctx, uri, ext, tagPayload)
             }
         }
 
         return updatedTracks.size
+    }
+
+    private suspend fun writeSafTagSafely(
+        ctx: Context,
+        uri: Uri,
+        ext: String,
+        tagPayload: AudioTagPayload,
+    ) {
+        runCatching {
+            val cacheDir = (ctx.cacheDir ?: ctx.filesDir).apply { mkdirs() }
+            val backupFile = File.createTempFile("musico_batch_tag_bak_", ".$ext", cacheDir)
+            val tempFile = File.createTempFile("musico_batch_tag_", ".$ext", cacheDir)
+            try {
+                ctx.contentResolver.openInputStream(uri)?.use { input ->
+                    backupFile.outputStream().use { out ->
+                        input.copyTo(out)
+                    }
+                } ?: return@runCatching
+                if (!backupFile.exists() || backupFile.length() <= 0L) {
+                    return@runCatching
+                }
+                backupFile.copyTo(tempFile, overwrite = true)
+                if (!AudioTagWriter.write(tempFile, tagPayload, formatExtension = ext)) {
+                    return@runCatching
+                }
+                if (!tempFile.exists() || tempFile.length() <= 0L) {
+                    return@runCatching
+                }
+
+                withContext(NonCancellable) {
+                    fun writeBufferedToRw(sourceFile: File, onByteWritten: () -> Unit): Boolean {
+                        val pfd = ctx.contentResolver.openFileDescriptor(uri, "rw") ?: return false
+                        pfd.use { descriptor ->
+                            val total = sourceFile.length()
+                            val buf = ByteArray(64 * 1024)
+                            FileInputStream(sourceFile).use { fis ->
+                                FileOutputStream(descriptor.fileDescriptor).use { fos ->
+                                    fos.channel.position(0L)
+                                    var written = 0L
+                                    while (true) {
+                                        val read = fis.read(buf)
+                                        if (read <= 0) break
+                                        onByteWritten()
+                                        fos.write(buf, 0, read)
+                                        written += read.toLong()
+                                    }
+                                    if (written != total) {
+                                        throw IOException("Incomplete SAF rw write ($written/$total)")
+                                    }
+                                    fos.flush()
+                                    fos.channel.truncate(written)
+                                    descriptor.fileDescriptor.sync()
+                                }
+                            }
+                        }
+                        return true
+                    }
+
+                    fun writeViaStreamFallback(sourceFile: File) {
+                        val outStream = runCatching {
+                            ctx.contentResolver.openOutputStream(uri, "wt")
+                        }.getOrNull() ?: ctx.contentResolver.openOutputStream(uri, "w")
+                        outStream?.use { out ->
+                            sourceFile.inputStream().use { input ->
+                                input.copyTo(out)
+                            }
+                            out.flush()
+                        }
+                    }
+
+                    var wroteAnyRwByte = false
+                    val rwResult = runCatching {
+                        writeBufferedToRw(tempFile) { wroteAnyRwByte = true }
+                    }
+                    val wroteViaRw = rwResult.getOrDefault(false)
+
+                    if (!wroteViaRw) {
+                        if (wroteAnyRwByte) {
+                            // Mid-write failure after touching target bytes: roll back original backup immediately.
+                            val rolledBackViaRw = runCatching {
+                                writeBufferedToRw(backupFile) {}
+                            }.getOrDefault(false)
+                            if (!rolledBackViaRw) {
+                                runCatching { writeViaStreamFallback(backupFile) }
+                            }
+                        } else {
+                            // Opening "rw" failed before writing any bytes; fall back to "wt" with backup rollback.
+                            try {
+                                writeViaStreamFallback(tempFile)
+                            } catch (writeErr: Throwable) {
+                                runCatching { writeViaStreamFallback(backupFile) }
+                                throw writeErr
+                            }
+                        }
+                    }
+                }
+            } finally {
+                runCatching { tempFile.delete() }
+                runCatching { backupFile.delete() }
+            }
+        }
     }
 
     suspend fun applyFallbackMetadataForSavedFile(
@@ -3855,64 +3654,32 @@ class LibraryStore(
 
     private fun forget(ids: Set<String>) {
         if (ids.isEmpty()) return
-        val current = _state.value
-        val nextPlaylists = current.playlists.map { pl ->
-            pl.copy(trackIds = pl.trackIds.filter { it !in ids })
-        }
-        val nextFavourites = current.favourites - ids
         var ordersChanged = false
-        for (key in folderTrackOrders.keys.toList()) {
-            val oldOrder = folderTrackOrders[key] ?: continue
-            val pruned = oldOrder.filter { it !in ids }
-            if (pruned.size != oldOrder.size) {
-                folderTrackOrders[key] = pruned
-                ordersChanged = true
+        synchronized(stateLock) {
+            val current = _state.value
+            val nextPlaylists = current.playlists.map { pl ->
+                pl.copy(trackIds = pl.trackIds.filter { it !in ids })
             }
+            val nextFavourites = current.favourites - ids
+            for (key in folderTrackOrders.keys.toList()) {
+                val oldOrder = folderTrackOrders[key] ?: continue
+                val pruned = oldOrder.filter { it !in ids }
+                if (pruned.size != oldOrder.size) {
+                    folderTrackOrders[key] = pruned
+                    ordersChanged = true
+                }
+            }
+            _state.value = current.copy(
+                playlists = nextPlaylists,
+                favourites = nextFavourites,
+                folderTrackOrders = if (ordersChanged) folderTrackOrders.toMap() else current.folderTrackOrders,
+            )
         }
-        _state.value = current.copy(
-            playlists = nextPlaylists,
-            favourites = nextFavourites,
-            folderTrackOrders = if (ordersChanged) folderTrackOrders.toMap() else current.folderTrackOrders,
-        )
-        savePlaylists()
+        schedulePlaylistsSave()
         if (ordersChanged) {
-            saveLibrary()
+            scheduleLibrarySave()
         }
         onTracksRemoved?.invoke(ids)
-    }
-
-    private fun buildIndices(trackList: List<Track>): Triple<List<Album>, List<String>, Map<String, Track>> {
-        val idMap = LinkedHashMap<String, Track>(trackList.size)
-        val groups = LinkedHashMap<String, MutableList<Track>>()
-        val artistSet = LinkedHashSet<String>()
-
-        for (t in trackList) {
-            idMap.putIfAbsent(t.id, t)
-            val key = "${t.albumArtist}\u001F${t.album}"
-            groups.getOrPut(key) { mutableListOf() }.add(t)
-            artistSet.add(t.artist)
-        }
-
-        val albums = groups.map { (key, members) ->
-            val sorted = members.sortedWith(
-                compareBy<Track> { it.discNumber ?: 1 }
-                    .thenBy { it.trackNumber ?: Int.MAX_VALUE }
-                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
-            )
-            Album(
-                id = key,
-                title = sorted[0].album,
-                artist = sorted[0].albumArtist,
-                trackIds = sorted.map { it.id },
-                artworkKey = sorted.firstNotNullOfOrNull { it.artworkKey },
-            )
-        }.sortedWith(
-            compareBy<Album, String>(String.CASE_INSENSITIVE_ORDER) { it.title }
-                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.artist }
-        )
-
-        val artists = artistSet.sortedWith(String.CASE_INSENSITIVE_ORDER)
-        return Triple(albums, artists, idMap)
     }
 
     fun registerEphemeralTrack(track: Track) {
@@ -3928,11 +3695,12 @@ class LibraryStore(
             }
         }
         if (referencedQueueTrackIdsProvider == null) {
-            saveLibrary()
+            scheduleLibrarySave()
         }
     }
 
     fun pruneEphemeralTracks(referencedIds: Set<String>) {
+        if (!initialLoadCompleted) return
         var changed = false
         synchronized(stateLock) {
             val iter = ephemeralTracks.entries.iterator()
@@ -3949,13 +3717,13 @@ class LibraryStore(
             }
         }
         if (changed) {
-            saveLibrary()
+            scheduleLibrarySave()
         }
     }
 
     fun ephemeralTrackIds(): Set<String> = synchronized(stateLock) { ephemeralTracks.keys.toSet() }
 
-    fun track(id: String): Track? = byId[id] ?: synchronized(stateLock) { ephemeralTracks[id] }
+    fun track(id: String): Track? = index.byId[id] ?: synchronized(stateLock) { ephemeralTracks[id] }
 
     fun tracks(ids: List<String>): List<Track> = ids.mapNotNull { track(it) }
 
@@ -3979,7 +3747,7 @@ class LibraryStore(
         if (treeUri.scheme == "file" && treeUri.path != null) {
             return Uri.fromFile(FolderScanner.fileFor(File(treeUri.path!!), track.relativePath))
         }
-        val cached = trackUris[track.id] ?: return null
+        val cached = synchronized(stateLock) { trackUris[track.id] } ?: return null
         return runCatching { Uri.parse(cached) }.getOrNull()
     }
 
@@ -3995,7 +3763,7 @@ class LibraryStore(
         return track.rootId in _state.value.availableRootIds
     }
 
-    /** Returns true if [uri] matches or resides inside an already-indexed local root. */
+    /** Returns true if [dir] matches or resides inside an already-indexed local root. */
     fun isDirectoryInsideIndexedRoot(dir: File): Boolean {
         val candidate = runCatching { dir.canonicalPath }.getOrNull() ?: return false
         return isPathInsideIndexedRoot(candidate)
@@ -4030,378 +3798,26 @@ class LibraryStore(
         }
     }
 
-    suspend fun embeddedLyrics(track: Track): String? {
-        if (!track.hasEmbeddedLyrics) return null
-        val uri = uriFor(track) ?: return null
-        return reader.read(uri, track.fileName).lyrics
-    }
+    suspend fun embeddedLyrics(track: Track): String? = lyricsRepository.embeddedLyrics(track)
 
-    suspend fun readSiblingLyrics(track: Track): ByteArray? = withContext(Dispatchers.IO) {
-        if (track.isCloud) return@withContext null
-        val current = _state.value
-        if (track.rootId !in current.availableRootIds) return@withContext null
-        val root = current.roots.firstOrNull { it.id == track.rootId } ?: return@withContext null
-        if (root.kind.isCloud) return@withContext null
+    suspend fun readSiblingLyrics(track: Track): ByteArray? = lyricsRepository.readSiblingLyrics(track)
 
-        val stem = track.fileName.substringBeforeLast('.', track.fileName)
-        val folderPath = track.folderPath
+    suspend fun readFolderMatchedLyrics(track: Track): ByteArray? = lyricsRepository.readFolderMatchedLyrics(track)
 
-        if (root.kind == RootKind.APP_FOLDER) {
-            val dir = if (folderPath.isEmpty()) appFolderDir else File(appFolderDir, folderPath)
-            return@withContext readLocalSibling(dir, stem)
-        }
+    fun canWriteSidecarLyrics(track: Track): Boolean = lyricsRepository.canWriteSidecarLyrics(track)
 
-        val treeUriStr = root.treeUri ?: return@withContext null
-        val treeUri = runCatching { Uri.parse(treeUriStr) }.getOrNull() ?: return@withContext null
-        if (treeUri.scheme == "file" && treeUri.path != null) {
-            val base = File(treeUri.path!!)
-            val dir = if (folderPath.isEmpty()) base else File(base, folderPath)
-            return@withContext readLocalSibling(dir, stem)
-        }
+    suspend fun writeSidecarLyrics(track: Track, text: String): Result<Unit> =
+        lyricsRepository.writeSidecarLyrics(track, text)
 
-        val ctx = context ?: return@withContext null
-        readSafSibling(ctx, treeUri, folderPath, stem)
-    }
+    fun albumsByArtist(artist: String): List<Album> = index.albumsForArtist(artist)
 
-    suspend fun readFolderMatchedLyrics(track: Track): ByteArray? = withContext(Dispatchers.IO) {
-        if (track.isCloud) return@withContext null
-        val current = _state.value
-        if (track.rootId !in current.availableRootIds) return@withContext null
-        val root = current.roots.firstOrNull { it.id == track.rootId } ?: return@withContext null
-        if (root.kind.isCloud) return@withContext null
+    fun tracksByArtist(artist: String): List<Track> = index.tracksForArtist(artist)
 
-        val stem = track.fileName.substringBeforeLast('.', track.fileName)
-        val folderPath = track.folderPath
-
-        if (root.kind == RootKind.APP_FOLDER) {
-            val dir = if (folderPath.isEmpty()) appFolderDir else File(appFolderDir, folderPath)
-            return@withContext readLocalFolderMatch(dir, stem, track.title, track.artist)
-        }
-
-        val treeUriStr = root.treeUri ?: return@withContext null
-        val treeUri = runCatching { Uri.parse(treeUriStr) }.getOrNull() ?: return@withContext null
-        if (treeUri.scheme == "file" && treeUri.path != null) {
-            val base = File(treeUri.path!!)
-            val dir = if (folderPath.isEmpty()) base else File(base, folderPath)
-            return@withContext readLocalFolderMatch(dir, stem, track.title, track.artist)
-        }
-
-        val ctx = context ?: return@withContext null
-        readSafFolderMatch(ctx, treeUri, folderPath, stem, track.title, track.artist)
-    }
-
-    fun canWriteSidecarLyrics(track: Track): Boolean {
-        if (track.isCloud) return false
-        val current = _state.value
-        if (track.rootId !in current.availableRootIds) return false
-        val root = current.roots.firstOrNull { it.id == track.rootId } ?: return false
-        if (root.kind.isCloud) return false
-
-        val folderPath = track.folderPath
-        if (root.kind == RootKind.APP_FOLDER) {
-            val dir = if (folderPath.isEmpty()) appFolderDir else File(appFolderDir, folderPath)
-            return dir.exists() && dir.isDirectory && dir.canWrite()
-        }
-
-        val treeUriStr = root.treeUri ?: return false
-        val treeUri = runCatching { Uri.parse(treeUriStr) }.getOrNull() ?: return false
-        if (treeUri.scheme == "file" && treeUri.path != null) {
-            val base = File(treeUri.path!!)
-            val dir = if (folderPath.isEmpty()) base else File(base, folderPath)
-            return dir.exists() && dir.isDirectory && dir.canWrite()
-        }
-
-        val ctx = context ?: return false
-        val dirDoc = resolveSafFolderDoc(ctx, treeUri, folderPath) ?: return false
-        return dirDoc.canWrite()
-    }
-
-    suspend fun writeSidecarLyrics(track: Track, text: String): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            if (LrcParser.parse(text).lines.isEmpty()) {
-                throw IllegalArgumentException("Lyrics text is empty or unreadable.")
-            }
-            if (track.isCloud) throw IllegalStateException("Cloud tracks do not have a local song folder.")
-            val current = _state.value
-            if (track.rootId !in current.availableRootIds) {
-                throw IllegalStateException("Song folder is currently unavailable.")
-            }
-            val root = current.roots.firstOrNull { it.id == track.rootId }
-                ?: throw IllegalStateException("Song folder could not be found.")
-            if (root.kind.isCloud) throw IllegalStateException("Cloud tracks do not have a local song folder.")
-
-            val stem = track.fileName.substringBeforeLast('.', track.fileName)
-            val targetName = "$stem.lrc"
-            val folderPath = track.folderPath
-
-            if (root.kind == RootKind.APP_FOLDER) {
-                val dir = if (folderPath.isEmpty()) appFolderDir else File(appFolderDir, folderPath)
-                writeLocalSidecar(dir, targetName, text)
-                return@runCatching
-            }
-
-            val treeUriStr = root.treeUri ?: throw IllegalStateException("Folder URI is missing.")
-            val treeUri = Uri.parse(treeUriStr)
-            if (treeUri.scheme == "file" && treeUri.path != null) {
-                val base = File(treeUri.path!!)
-                val dir = if (folderPath.isEmpty()) base else File(base, folderPath)
-                writeLocalSidecar(dir, targetName, text)
-                return@runCatching
-            }
-
-            val ctx = context ?: throw IllegalStateException("Android context unavailable.")
-            val dirDoc = resolveSafFolderDoc(ctx, treeUri, folderPath)
-                ?: throw IllegalStateException("Could not open song folder.")
-            if (!dirDoc.canWrite()) {
-                throw IllegalStateException("Song folder is read-only.")
-            }
-            dirDoc.listFiles()
-                .firstOrNull { !it.isDirectory && it.name.equals(targetName, ignoreCase = true) }
-                ?.delete()
-            val created = dirDoc.createFile("application/octet-stream", targetName)
-                ?: throw IllegalStateException("Could not create .lrc file in song folder.")
-            ctx.contentResolver.openOutputStream(created.uri, "wt")?.use { out ->
-                out.write(text.toByteArray(Charsets.UTF_8))
-                out.flush()
-            } ?: throw IllegalStateException("Could not open output stream for .lrc file.")
-        }
-    }
-
-    private fun writeLocalSidecar(dir: File, targetName: String, text: String) {
-        if (!dir.exists()) dir.mkdirs()
-        val dest = File(dir, targetName)
-        val temp = File(dir, "$targetName.tmp.${System.nanoTime()}")
-        try {
-            temp.writeText(text, Charsets.UTF_8)
-            if (!temp.renameTo(dest)) {
-                temp.copyTo(dest, overwrite = true)
-                temp.delete()
-            }
-        } catch (t: Throwable) {
-            runCatching { temp.delete() }
-            throw t
-        }
-    }
-
-    private fun readLocalFolderMatch(
-        dir: File,
-        audioStem: String,
-        trackTitle: String,
-        trackArtist: String,
-    ): ByteArray? {
-        val children = dir.listFiles() ?: return null
-        val exactNames = setOf(
-            "$audioStem.lrc".lowercase(),
-            "$audioStem.txt".lowercase(),
-        )
-        data class Candidate(
-            val fileName: String,
-            val isLrc: Boolean,
-            val isTimed: Boolean,
-            val score: Double,
-            val bytes: ByteArray,
-        )
-
-        val candidates = ArrayList<Candidate>()
-        for (child in children) {
-            if (!child.isFile || child.isHidden) continue
-            val name = child.name
-            if (name.lowercase() in exactNames) continue
-            val ext = child.extension.lowercase()
-            if (ext != "lrc" && ext != "txt") continue
-            val score = LyricsNameMatcher.matchScore(child.nameWithoutExtension, audioStem, trackTitle, trackArtist)
-            if (score < LyricsNameMatcher.MINIMUM_MATCH_SCORE) continue
-            val bytes = runCatching { child.readBytes() }.getOrNull() ?: continue
-            val decoded = LrcParser.decode(bytes) ?: continue
-            val parsed = LrcParser.parse(decoded)
-            if (parsed.lines.isEmpty()) continue
-            candidates.add(Candidate(name, ext == "lrc", parsed.isTimed, score, bytes))
-        }
-        return candidates.sortedWith { a, b ->
-            if (kotlin.math.abs(a.score - b.score) > 0.001) b.score.compareTo(a.score)
-            else if (a.isTimed != b.isTimed) if (b.isTimed) 1 else -1
-            else if (a.isLrc != b.isLrc) if (b.isLrc) 1 else -1
-            else a.fileName.lowercase().compareTo(b.fileName.lowercase())
-        }.firstOrNull()?.bytes
-    }
-
-    private fun readSafFolderMatch(
-        ctx: Context,
-        treeUri: Uri,
-        folderPath: String,
-        audioStem: String,
-        trackTitle: String,
-        trackArtist: String,
-    ): ByteArray? {
-        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return null
-        var currentDocId = rootDocId
-        if (folderPath.isNotEmpty()) {
-            for (segment in folderPath.split('/')) {
-                if (segment.isEmpty()) continue
-                currentDocId = findChildDocId(ctx, treeUri, currentDocId, segment, wantDir = true) ?: return null
-            }
-        }
-        val exactNames = setOf(
-            "$audioStem.lrc".lowercase(),
-            "$audioStem.txt".lowercase(),
-        )
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, currentDocId)
-        val projection = arrayOf(
-            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-            DocumentsContract.Document.COLUMN_MIME_TYPE,
-        )
-
-        data class RawSafChild(val docId: String, val name: String, val isLrc: Boolean, val score: Double)
-
-        val matched = ArrayList<RawSafChild>()
-        val cursor = runCatching {
-            ctx.contentResolver.query(childrenUri, projection, null, null, null)
-        }.getOrNull() ?: return null
-
-        cursor.use { c ->
-            val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-            val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-            val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-            while (c.moveToNext()) {
-                val id = if (idIdx >= 0) c.getString(idIdx) else null
-                val name = if (nameIdx >= 0) c.getString(nameIdx) else null
-                val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
-                if (id == null || name == null) continue
-                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
-                if (name.lowercase() in exactNames) continue
-                val dot = name.lastIndexOf('.')
-                if (dot <= 0 || dot >= name.length - 1) continue
-                val stem = name.substring(0, dot)
-                val ext = name.substring(dot + 1).lowercase()
-                if (ext != "lrc" && ext != "txt") continue
-                val score = LyricsNameMatcher.matchScore(stem, audioStem, trackTitle, trackArtist)
-                if (score >= LyricsNameMatcher.MINIMUM_MATCH_SCORE) {
-                    matched.add(RawSafChild(id, name, ext == "lrc", score))
-                }
-            }
-        }
-
-        if (matched.isEmpty()) return null
-        data class ParsedSafChild(val name: String, val isLrc: Boolean, val isTimed: Boolean, val score: Double, val bytes: ByteArray)
-
-        val parsedCandidates = ArrayList<ParsedSafChild>(matched.size)
-        for (item in matched) {
-            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, item.docId)
-            val bytes = runCatching {
-                ctx.contentResolver.openInputStream(docUri)?.use { it.readBytes() }
-            }.getOrNull() ?: continue
-            val decoded = LrcParser.decode(bytes) ?: continue
-            val parsed = LrcParser.parse(decoded)
-            if (parsed.lines.isEmpty()) continue
-            parsedCandidates.add(ParsedSafChild(item.name, item.isLrc, parsed.isTimed, item.score, bytes))
-        }
-
-        return parsedCandidates.sortedWith { a, b ->
-            if (kotlin.math.abs(a.score - b.score) > 0.001) b.score.compareTo(a.score)
-            else if (a.isTimed != b.isTimed) if (b.isTimed) 1 else -1
-            else if (a.isLrc != b.isLrc) if (b.isLrc) 1 else -1
-            else a.name.lowercase().compareTo(b.name.lowercase())
-        }.firstOrNull()?.bytes
-    }
-
-    private fun resolveSafFolderDoc(ctx: Context, treeUri: Uri, folderPath: String): DocumentFile? {
-        var current = DocumentFile.fromTreeUri(ctx, treeUri) ?: return null
-        if (folderPath.isNotEmpty()) {
-            for (segment in folderPath.split('/')) {
-                if (segment.isEmpty()) continue
-                current = current.findFile(segment)?.takeIf { it.isDirectory }
-                    ?: current.listFiles().firstOrNull { it.isDirectory && it.name.equals(segment, ignoreCase = true) }
-                    ?: return null
-            }
-        }
-        return current
-    }
-
-    private fun readLocalSibling(dir: File, stem: String): ByteArray? {
-        for (ext in listOf("lrc", "txt")) {
-            val candidate = File(dir, "$stem.$ext")
-            if (candidate.exists() && candidate.isFile) {
-                return runCatching { candidate.readBytes() }.getOrNull()
-            }
-        }
-        return null
-    }
-
-    private fun readSafSibling(
-        ctx: Context,
-        treeUri: Uri,
-        folderPath: String,
-        stem: String,
-    ): ByteArray? {
-        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return null
-        var currentDocId = rootDocId
-
-        if (folderPath.isNotEmpty()) {
-            for (segment in folderPath.split('/')) {
-                if (segment.isEmpty()) continue
-                currentDocId = findChildDocId(ctx, treeUri, currentDocId, segment, wantDir = true) ?: return null
-            }
-        }
-
-        for (ext in listOf("lrc", "txt")) {
-            val targetName = "$stem.$ext"
-            val docId = findChildDocId(ctx, treeUri, currentDocId, targetName, wantDir = false)
-            if (docId != null) {
-                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                val bytes = runCatching {
-                    ctx.contentResolver.openInputStream(docUri)?.use { it.readBytes() }
-                }.getOrNull()
-                if (bytes != null) return bytes
-            }
-        }
-        return null
-    }
-
-    private fun findChildDocId(
-        ctx: Context,
-        treeUri: Uri,
-        parentDocId: String,
-        targetName: String,
-        wantDir: Boolean,
-    ): String? {
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
-        val projection = arrayOf(
-            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-            DocumentsContract.Document.COLUMN_MIME_TYPE,
-        )
-        val cursor = runCatching {
-            ctx.contentResolver.query(childrenUri, projection, null, null, null)
-        }.getOrNull() ?: return null
-
-        cursor.use { c ->
-            val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-            val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-            val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-            while (c.moveToNext()) {
-                val id = if (idIdx >= 0) c.getString(idIdx) else null
-                val name = if (nameIdx >= 0) c.getString(nameIdx) else null
-                val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
-                if (id == null || name == null) continue
-                val isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
-                if (isDir == wantDir && name.equals(targetName, ignoreCase = true)) {
-                    return id
-                }
-            }
-        }
-        return null
-    }
-
-    fun albumsByArtist(artist: String): List<Album> =
-        _state.value.albums.filter { album ->
-            album.artist == artist || album.trackIds.any { byId[it]?.artist == artist }
-        }
-
-    fun tracksByArtist(artist: String): List<Track> =
-        _state.value.tracks.filter { it.artist == artist }
-
-    private fun migrateCloudFolderKeys(roots: List<LibraryRoot>) {
+    private fun migrateCloudFolderKeysMap(
+        roots: List<LibraryRoot>,
+        sortMap: MutableMap<String, TrackSortOrder>,
+        trackOrderMap: MutableMap<String, List<String>>,
+    ) {
         val cloudRoots = roots.filter { it.kind.isCloud }
         if (cloudRoots.isEmpty()) return
         val knownSubfolders = setOf(
@@ -4411,55 +3827,55 @@ class LibraryStore(
         )
         for (root in cloudRoots) {
             val rootKey = "${root.id}\u001F"
-            val matchingOrderKeys = folderTrackOrders.keys.filter { key ->
+            val matchingOrderKeys = trackOrderMap.keys.filter { key ->
                 if (!key.startsWith(rootKey)) return@filter false
                 val sub = key.substring(rootKey.length).lowercase()
                 sub in knownSubfolders || (sub.startsWith("cloud_") && !sub.contains('/'))
             }
             for (legacyKey in matchingOrderKeys) {
-                folderTrackOrders.remove(legacyKey)?.let { legacyOrder ->
-                    if (!folderTrackOrders.containsKey(rootKey)) {
-                        folderTrackOrders[rootKey] = legacyOrder
+                trackOrderMap.remove(legacyKey)?.let { legacyOrder ->
+                    if (!trackOrderMap.containsKey(rootKey)) {
+                        trackOrderMap[rootKey] = legacyOrder
                     }
                 }
             }
-            val matchingSortKeys = folderSortOrders.keys.filter { key ->
+            val matchingSortKeys = sortMap.keys.filter { key ->
                 if (!key.startsWith(rootKey)) return@filter false
                 val sub = key.substring(rootKey.length).lowercase()
                 sub in knownSubfolders || (sub.startsWith("cloud_") && !sub.contains('/'))
             }
             for (legacyKey in matchingSortKeys) {
-                folderSortOrders.remove(legacyKey)?.let { legacySort ->
-                    if (!folderSortOrders.containsKey(rootKey)) {
-                        folderSortOrders[rootKey] = legacySort
+                sortMap.remove(legacyKey)?.let { legacySort ->
+                    if (!sortMap.containsKey(rootKey)) {
+                        sortMap[rootKey] = legacySort
                     }
                 }
             }
         }
     }
 
-    private fun isFlatCloudRoot(root: LibraryRoot?): Boolean {
+    private fun isFlatCloudRoot(root: LibraryRoot?, idx: LibraryIndex = index): Boolean {
         if (root == null || !root.kind.isCloud) return false
         val provider = providerRegistry.providerForRoot(root)
         if (provider != null) {
             if (provider.usesFlatCloudListing) return true
             if (root.kind == RootKind.CLOUD_GOOGLE_DRIVE) {
-                if (knownCloudSubfolders[root.id]?.isNotEmpty() == true) return false
-                val driveTracks = _state.value.tracks.filter { it.rootId == root.id }
+                if (cloudSyncCoordinator.hasKnownSubfolders(root.id)) return false
+                val driveTracks = idx.tracksForRoot(root.id)
                 if (driveTracks.isEmpty()) return false
                 return driveTracks.all { it.relativePath.startsWith("gdrive/", ignoreCase = true) }
             }
             return false
         }
         if (root.kind == RootKind.CLOUD_GOOGLE_DRIVE) {
-            if (knownCloudSubfolders[root.id]?.isNotEmpty() == true) return false
-            val driveTracks = _state.value.tracks.filter { it.rootId == root.id }
+            if (cloudSyncCoordinator.hasKnownSubfolders(root.id)) return false
+            val driveTracks = idx.tracksForRoot(root.id)
             if (driveTracks.isEmpty()) return false
             return driveTracks.all { it.relativePath.startsWith("gdrive/", ignoreCase = true) }
         }
         if (root.kind == RootKind.CLOUD_EXTENSION) {
-            if (knownCloudSubfolders[root.id]?.isNotEmpty() == true) return false
-            val extTracks = _state.value.tracks.filter { it.rootId == root.id }
+            if (cloudSyncCoordinator.hasKnownSubfolders(root.id)) return false
+            val extTracks = idx.tracksForRoot(root.id)
             if (extTracks.isEmpty()) return false
             val slug = root.resolvedProviderId.orEmpty()
             return extTracks.all { t ->
@@ -4470,10 +3886,15 @@ class LibraryStore(
         return true
     }
 
-    private fun canonicalFolderPath(rootId: String, path: String): String {
+    private fun canonicalFolderPath(
+        rootId: String,
+        path: String,
+        current: LibraryUiState = _state.value,
+        idx: LibraryIndex = index,
+    ): String {
         val norm = LibraryRoot.normalizeFolderPath(path)
-        val root = _state.value.roots.firstOrNull { it.id == rootId }
-        if (isFlatCloudRoot(root)) {
+        val root = current.roots.firstOrNull { it.id == rootId }
+        if (isFlatCloudRoot(root, idx)) {
             if (norm.isEmpty() ||
                 norm.equals(root!!.kind.name, ignoreCase = true) ||
                 (norm.startsWith("cloud_", ignoreCase = true) && !norm.contains('/')) ||
@@ -4490,27 +3911,34 @@ class LibraryStore(
         "$rootId\u001F${canonicalFolderPath(rootId, path)}"
 
     fun folderSortOrder(rootId: String, path: String): TrackSortOrder {
-        val key = folderKey(rootId, path)
-        return folderSortOrders[key]
-            ?: if (folderTrackOrders.containsKey(key)) TrackSortOrder.CUSTOM else TrackSortOrder.NAME_ASC
+        val current = _state.value
+        val key = "$rootId\u001F${canonicalFolderPath(rootId, path, current)}"
+        return current.folderSortOrders[key]
+            ?: if (current.folderTrackOrders.containsKey(key)) TrackSortOrder.CUSTOM else TrackSortOrder.NAME_ASC
     }
 
     fun setFolderSortOrder(rootId: String, path: String, sortOrder: TrackSortOrder) {
-        val key = folderKey(rootId, path)
-        folderSortOrders[key] = sortOrder
-        _state.value = _state.value.copy(folderSortOrders = folderSortOrders.toMap())
-        saveLibrary()
+        synchronized(stateLock) {
+            val current = _state.value
+            val key = "$rootId\u001F${canonicalFolderPath(rootId, path, current)}"
+            folderSortOrders[key] = sortOrder
+            _state.value = current.copy(folderSortOrders = folderSortOrders.toMap())
+        }
+        scheduleLibrarySave()
     }
 
     fun setFolderTrackOrder(rootId: String, path: String, orderedTrackIds: List<String>) {
-        val key = folderKey(rootId, path)
-        folderTrackOrders[key] = orderedTrackIds
-        folderSortOrders[key] = TrackSortOrder.CUSTOM
-        _state.value = _state.value.copy(
-            folderSortOrders = folderSortOrders.toMap(),
-            folderTrackOrders = folderTrackOrders.toMap(),
-        )
-        saveLibrary()
+        synchronized(stateLock) {
+            val current = _state.value
+            val key = "$rootId\u001F${canonicalFolderPath(rootId, path, current)}"
+            folderTrackOrders[key] = orderedTrackIds
+            folderSortOrders[key] = TrackSortOrder.CUSTOM
+            _state.value = current.copy(
+                folderSortOrders = folderSortOrders.toMap(),
+                folderTrackOrders = folderTrackOrders.toMap(),
+            )
+        }
+        scheduleLibrarySave()
     }
 
     fun moveFolderTrack(
@@ -4542,13 +3970,14 @@ class LibraryStore(
 
     private fun orderDirectTracks(
         rootId: String,
-        path: String,
+        normPath: String,
         direct: List<Track>,
         playCounts: (String) -> Int,
+        current: LibraryUiState,
     ): List<Track> {
-        val key = folderKey(rootId, path)
-        val explicitSort = folderSortOrders[key]
-        val customIds = folderTrackOrders[key]
+        val key = "$rootId\u001F$normPath"
+        val explicitSort = current.folderSortOrders[key]
+        val customIds = current.folderTrackOrders[key]
         return when {
             explicitSort == TrackSortOrder.CUSTOM || (explicitSort == null && customIds != null) -> {
                 if (customIds.isNullOrEmpty()) {
@@ -4568,53 +3997,61 @@ class LibraryStore(
 
     /**
      * Direct children of a folder: sorted subfolder names, then ordered direct tracks.
+     * Uses [LibraryIndex] for O(direct children) lookup.
      */
     fun folderContents(
         rootId: String,
         path: String,
         playCounts: (String) -> Int = { 0 },
     ): Pair<List<String>, List<Track>> {
-        val root = _state.value.roots.firstOrNull { it.id == rootId }
-        val normPath = canonicalFolderPath(rootId, path)
-        if (isFlatCloudRoot(root)) {
+        val current = _state.value
+        val idx = index
+        val root = current.roots.firstOrNull { it.id == rootId }
+        val normPath = canonicalFolderPath(rootId, path, current, idx)
+        if (isFlatCloudRoot(root, idx)) {
             if (normPath.isNotEmpty()) {
                 return emptyList<String>() to emptyList()
             }
-            val direct = _state.value.tracks.filter { it.rootId == rootId }
-            return emptyList<String>() to orderDirectTracks(rootId, "", direct, playCounts)
+            val direct = idx.tracksForRoot(rootId)
+            return emptyList<String>() to orderDirectTracks(rootId, "", direct, playCounts, current)
         }
 
-        val prefix = if (normPath.isEmpty()) "" else "$normPath/"
-        val folders = linkedSetOf<String>()
-        val direct = mutableListOf<Track>()
-        for (track in _state.value.tracks) {
-            if (track.rootId != rootId || !track.relativePath.startsWith(prefix)) continue
-            val rest = track.relativePath.substring(prefix.length)
-            val slash = rest.indexOf('/')
-            if (slash >= 0) {
-                folders.add(rest.substring(0, slash))
+        val indexedFolders = idx.childFolders(rootId, normPath)
+        val direct = idx.directTracks(rootId, normPath)
+
+        val folders = if (root != null && root.kind.isCloud && !isFlatCloudRoot(root, idx)) {
+            val known = cloudSyncCoordinator.knownSubfoldersFor(rootId)
+            if (known.isEmpty()) {
+                indexedFolders
             } else {
-                direct.add(track)
-            }
-        }
-        if (root != null && root.kind.isCloud && !isFlatCloudRoot(root)) {
-            for (knownPath in knownCloudSubfolders[rootId].orEmpty()) {
-                if (root.isExcluded(knownPath)) continue
-                if (!knownPath.startsWith(prefix)) continue
-                val rest = knownPath.substring(prefix.length)
-                if (rest.isNotEmpty()) {
-                    folders.add(rest.substringBefore('/'))
+                val prefix = if (normPath.isEmpty()) "" else "$normPath/"
+                val merged = LinkedHashSet<String>(indexedFolders)
+                for (knownPath in known) {
+                    if (root.isExcluded(knownPath)) continue
+                    if (!knownPath.startsWith(prefix)) continue
+                    val rest = knownPath.substring(prefix.length)
+                    if (rest.isNotEmpty()) {
+                        merged.add(rest.substringBefore('/'))
+                    }
+                }
+                if (merged.size == indexedFolders.size) {
+                    indexedFolders
+                } else {
+                    merged.sortedWith(String.CASE_INSENSITIVE_ORDER)
                 }
             }
+        } else {
+            indexedFolders
         }
-        return folders.sortedWith(String.CASE_INSENSITIVE_ORDER) to
-            orderDirectTracks(rootId, normPath, direct, playCounts)
+
+        return folders to orderDirectTracks(rootId, normPath, direct, playCounts, current)
     }
 
-    private fun hasDescendantOrder(rootId: String, normPath: String): Boolean {
+    private fun hasDescendantOrder(rootId: String, normPath: String, current: LibraryUiState): Boolean {
+        val exactKey = "$rootId\u001F$normPath"
         val prefixKey = if (normPath.isEmpty()) "$rootId\u001F" else "$rootId\u001F$normPath/"
-        return folderSortOrders.keys.any { it.startsWith(prefixKey) && it != "$rootId\u001F$normPath" } ||
-            folderTrackOrders.keys.any { it.startsWith(prefixKey) && it != "$rootId\u001F$normPath" }
+        return current.folderSortOrders.keys.any { it.startsWith(prefixKey) && it != exactKey } ||
+            current.folderTrackOrders.keys.any { it.startsWith(prefixKey) && it != exactKey }
     }
 
     /** Every song in a folder and its subfolders, respecting persisted sort/custom order when set. */
@@ -4623,23 +4060,21 @@ class LibraryStore(
         path: String,
         playCounts: (String) -> Int = { 0 },
     ): List<Track> {
-        val root = _state.value.roots.firstOrNull { it.id == rootId }
-        val normPath = canonicalFolderPath(rootId, path)
-        if (isFlatCloudRoot(root)) {
+        val current = _state.value
+        val idx = index
+        val root = current.roots.firstOrNull { it.id == rootId }
+        val normPath = canonicalFolderPath(rootId, path, current, idx)
+        if (isFlatCloudRoot(root, idx)) {
             if (normPath.isNotEmpty()) return emptyList()
             return folderContents(rootId, "", playCounts).second
         }
 
-        val prefix = if (normPath.isEmpty()) "" else "$normPath/"
-        val matching = _state.value.tracks.filter {
-            it.rootId == rootId && it.relativePath.startsWith(prefix)
-        }
-        val key = folderKey(rootId, normPath)
-        val explicitSort = folderSortOrders[key]
+        val key = "$rootId\u001F$normPath"
+        val explicitSort = current.folderSortOrders[key]
         val hasCustom = explicitSort == TrackSortOrder.CUSTOM ||
-            (explicitSort == null && folderTrackOrders.containsKey(key))
+            (explicitSort == null && current.folderTrackOrders.containsKey(key))
 
-        if (hasCustom || (explicitSort == null && hasDescendantOrder(rootId, normPath))) {
+        if (hasCustom || (explicitSort == null && hasDescendantOrder(rootId, normPath, current))) {
             val (subfolders, direct) = folderContents(rootId, normPath, playCounts)
             val subTracks = subfolders.flatMap { sub ->
                 val subPath = if (normPath.isEmpty()) sub else "$normPath/$sub"
@@ -4647,148 +4082,54 @@ class LibraryStore(
             }
             return direct + subTracks
         }
+
+        val matching = idx.subtreeTracks(rootId, normPath)
         if (explicitSort != null) {
             return sortTracks(matching, explicitSort, playCounts)
         }
         return matching.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.relativePath })
     }
 
-    fun search(query: String, field: SearchField = SearchField.KEYWORD): List<Track> {
-        val needle = foldForSearch(query.trim())
-        if (needle.isEmpty()) return emptyList()
-        return _state.value.tracks.filter { track ->
-            when (field) {
-                SearchField.KEYWORD ->
-                    foldForSearch(track.title).contains(needle) ||
-                        foldForSearch(track.artist).contains(needle) ||
-                        foldForSearch(track.album).contains(needle) ||
-                        foldForSearch(track.genre).contains(needle)
-                SearchField.ARTIST -> foldForSearch(track.artist).contains(needle)
-                SearchField.ALBUM -> foldForSearch(track.album).contains(needle)
-                SearchField.GENRE -> foldForSearch(track.genre).contains(needle)
-            }
-        }
-    }
+    fun search(query: String, field: SearchField = SearchField.KEYWORD): List<Track> =
+        index.search(query, field)
 
-    fun isFavourite(id: String): Boolean = id in _state.value.favourites
+    fun isFavourite(id: String): Boolean = playlistRepository.isFavourite(id)
 
-    fun toggleFavourite(id: String) {
-        if (Track.isEphemeralId(id) || track(id)?.isEphemeral == true) return
-        val current = _state.value
-        val nextFavs = if (id in current.favourites) {
-            current.favourites - id
-        } else {
-            current.favourites + id
-        }
-        _state.value = current.copy(favourites = nextFavs)
-        savePlaylists()
-    }
+    fun toggleFavourite(id: String) = playlistRepository.toggleFavourite(id)
 
-    fun createPlaylist(name: String): String {
-        val playlist = Playlist(id = UUID.randomUUID().toString(), name = name, trackIds = emptyList())
-        val current = _state.value
-        _state.value = current.copy(playlists = current.playlists + playlist)
-        savePlaylists()
-        return playlist.id
-    }
+    fun createPlaylist(name: String): String = playlistRepository.createPlaylist(name)
 
-    private inline fun updatePlaylist(id: String, block: (Playlist) -> Playlist) {
-        val current = _state.value
-        val index = current.playlists.indexOfFirst { it.id == id }
-        if (index < 0) return
-        val next = current.playlists.toMutableList()
-        next[index] = block(next[index])
-        _state.value = current.copy(playlists = next)
-        savePlaylists()
-    }
+    fun renamePlaylist(id: String, name: String) = playlistRepository.renamePlaylist(id, name)
 
-    fun renamePlaylist(id: String, name: String) {
-        updatePlaylist(id) { it.copy(name = name) }
-    }
+    fun deletePlaylist(id: String) = playlistRepository.deletePlaylist(id)
 
-    fun deletePlaylist(id: String) {
-        val current = _state.value
-        _state.value = current.copy(playlists = current.playlists.filter { it.id != id })
-        savePlaylists()
-    }
+    fun addToPlaylist(trackIds: List<String>, playlistId: String) =
+        playlistRepository.addToPlaylist(trackIds, playlistId)
 
-    fun addToPlaylist(trackIds: List<String>, playlistId: String) {
-        val eligible = trackIds.filterNot { Track.isEphemeralId(it) || track(it)?.isEphemeral == true }
-        if (eligible.isEmpty()) return
-        updatePlaylist(playlistId) { it.copy(trackIds = it.trackIds + eligible) }
-    }
+    fun removeFromPlaylist(playlistId: String, index: Int) =
+        playlistRepository.removeFromPlaylist(playlistId, index)
 
-    fun removeFromPlaylist(playlistId: String, index: Int) {
-        updatePlaylist(playlistId) { pl ->
-            if (index !in pl.trackIds.indices) pl
-            else pl.copy(trackIds = pl.trackIds.toMutableList().apply { removeAt(index) })
-        }
-    }
+    fun restoreToPlaylist(playlistId: String, trackId: String, index: Int) =
+        playlistRepository.restoreToPlaylist(playlistId, trackId, index)
 
-    fun restoreToPlaylist(playlistId: String, trackId: String, index: Int) {
-        if (Track.isEphemeralId(trackId) || track(trackId)?.isEphemeral == true) return
-        updatePlaylist(playlistId) { pl ->
-            val mutable = pl.trackIds.toMutableList()
-            val clampedIndex = index.coerceIn(0, mutable.size)
-            mutable.add(clampedIndex, trackId)
-            pl.copy(trackIds = mutable)
-        }
-    }
-
-    fun setFavouritesSortOrder(sortOrder: TrackSortOrder) {
-        _state.value = _state.value.copy(favouritesSortOrder = sortOrder)
-        savePlaylists()
-    }
+    fun setFavouritesSortOrder(sortOrder: TrackSortOrder) =
+        playlistRepository.setFavouritesSortOrder(sortOrder)
 
     fun setPlaylistSortOrder(
         playlistId: String,
         sortOrder: TrackSortOrder,
         playCounts: (String) -> Int = { 0 },
-    ) {
-        updatePlaylist(playlistId) { pl ->
-            if (sortOrder == TrackSortOrder.CUSTOM) {
-                pl.copy(sortOrder = TrackSortOrder.CUSTOM)
-            } else {
-                val sortedIds = sortTracks(tracks(pl.trackIds), sortOrder, playCounts).map { it.id }
-                pl.copy(trackIds = sortedIds, sortOrder = sortOrder)
-            }
-        }
-    }
+    ) = playlistRepository.setPlaylistSortOrder(playlistId, sortOrder, playCounts)
 
-    fun reorderPlaylistTracks(playlistId: String, orderedTrackIds: List<String>) {
-        updatePlaylist(playlistId) { pl ->
-            pl.copy(trackIds = orderedTrackIds, sortOrder = TrackSortOrder.CUSTOM)
-        }
-    }
+    fun reorderPlaylistTracks(playlistId: String, orderedTrackIds: List<String>) =
+        playlistRepository.reorderPlaylistTracks(playlistId, orderedTrackIds)
 
-    fun movePlaylistTrack(playlistId: String, fromIndex: Int, toIndex: Int) {
-        updatePlaylist(playlistId) { pl ->
-            if (fromIndex !in pl.trackIds.indices || toIndex !in pl.trackIds.indices || fromIndex == toIndex) {
-                pl
-            } else {
-                val updated = pl.trackIds.toMutableList()
-                val item = updated.removeAt(fromIndex)
-                updated.add(toIndex, item)
-                pl.copy(trackIds = updated, sortOrder = TrackSortOrder.CUSTOM)
-            }
-        }
-    }
-
-    private data class PendingScan(
-        val root: LibraryRoot,
-        val file: ScannedFile,
-        val old: Track?,
-    )
+    fun movePlaylistTrack(playlistId: String, fromIndex: Int, toIndex: Int) =
+        playlistRepository.movePlaylistTrack(playlistId, fromIndex, toIndex)
 
     companion object {
         private const val READER_VERSION = 5
         const val APP_FOLDER_NAME = "Musico Folder"
-        private val combiningMarks = "\\p{InCombiningDiacriticalMarks}+".toRegex()
-
-        private fun foldForSearch(input: String): String {
-            val nfd = Normalizer.normalize(input, Normalizer.Form.NFD)
-            return combiningMarks.replace(nfd, "").lowercase()
-        }
 
         private fun makeAppFolderVisible(folder: File) {
             runCatching {

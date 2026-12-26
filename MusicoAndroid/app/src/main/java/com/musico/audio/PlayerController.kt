@@ -595,7 +595,7 @@ class PlayerController(
                 val cachedAudioFile = if (isFileEmbedded) {
                     runCatching {
                         val fileUri = stream.url.takeIf { it.startsWith("file://") }?.let { java.io.File(java.net.URI(it)) }
-                        fileUri?.takeIf { it.isFile } ?: cloudResolver.audioCache?.latestCachedFile(track.id)
+                        fileUri?.takeIf { it.isFile }
                     }.getOrNull()
                 } else {
                     null
@@ -797,7 +797,6 @@ class PlayerController(
         val shouldPlay = isActiveOrLoadingToPlay
         trackQualityOverrides[current.id] = cleanId
         cloudRetryCount = 0
-        cloudResolver.audioCache?.evictTrack(current.id, keepQualityId = cleanId)
         startCloudTrack(
             track = current,
             autoplay = shouldPlay,

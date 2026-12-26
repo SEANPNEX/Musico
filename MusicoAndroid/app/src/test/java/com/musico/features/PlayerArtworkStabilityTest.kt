@@ -4,7 +4,6 @@ import android.net.Uri
 import androidx.media3.common.MediaMetadata
 import com.musico.audio.AudioPlaybackEngine
 import com.musico.audio.PlayerController
-import com.musico.cloud.CloudAudioCache
 import com.musico.cloud.CloudPlaylistResult
 import com.musico.cloud.CloudQualityOption
 import com.musico.cloud.CloudStreamPurpose
@@ -252,7 +251,7 @@ class PlayerArtworkStabilityTest {
         library.addCloudRoot("https://stability.test/pl_stab")
         val track = library.state.value.tracks.first()
 
-        val resolver = CloudStreamResolver(registry, CloudAudioCache(File(stateDir, "cloud_cache")))
+        val resolver = CloudStreamResolver(registry)
         val queues = QueueStore(stateDir)
         val history = PlayHistoryStore(stateDir)
         val engine = TransientPauseEngine()

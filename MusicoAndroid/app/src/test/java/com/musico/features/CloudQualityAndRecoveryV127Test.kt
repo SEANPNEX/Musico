@@ -4,7 +4,6 @@ import android.net.Uri
 import androidx.media3.common.MediaMetadata
 import com.musico.audio.AudioPlaybackEngine
 import com.musico.audio.PlayerController
-import com.musico.cloud.CloudAudioCache
 import com.musico.cloud.CloudExporter
 import com.musico.cloud.CloudHttpClient
 import com.musico.cloud.CloudHttpResponse
@@ -382,9 +381,7 @@ class CloudQualityAndRecoveryV127Test {
         }
         registry.registerExtensionProvider(provider)
 
-        val cacheDir = tempFolder.newFolder("audio_cache")
-        val audioCache = CloudAudioCache(cacheDir, maxBytes = 100L)
-        val resolver = CloudStreamResolver(registry, audioCache)
+        val resolver = CloudStreamResolver(registry)
 
         val root = LibraryRoot(
             id = "root_q",
@@ -442,26 +439,6 @@ class CloudQualityAndRecoveryV127Test {
         val savedName = exporter.exportTrack(track, root, exportDir)
         assertEquals("Song.flac", savedName)
         assertEquals("highest" to CloudStreamPurpose.DOWNLOAD, resolveCalls.last())
-
-        // CloudAudioCache quality partitioning + stale variant eviction + LRU budget
-        val stdFile = audioCache.storeBytes("trk_cache_1", "standard", "m4a", ByteArray(40) { 1 })
-        assertTrue(stdFile.exists())
-        assertEquals("trk_cache_1__standard.m4a", stdFile.name)
-        assertNotNull(audioCache.cachedFile("trk_cache_1", "standard"))
-
-        val highFile = audioCache.storeBytes("trk_cache_1", "highest", "flac", ByteArray(40) { 2 })
-        assertTrue(highFile.exists())
-        assertEquals("trk_cache_1__highest.flac", highFile.name)
-        // Stale standard variant for the same trackId was evicted cleanly
-        assertFalse(stdFile.exists())
-        assertNull(audioCache.cachedFile("trk_cache_1", "standard"))
-        assertNotNull(audioCache.cachedFile("trk_cache_1", "highest"))
-
-        // Exceeding 100 byte LRU budget evicts older tracks
-        audioCache.storeBytes("trk_cache_2", "standard", "m4a", ByteArray(70) { 3 })
-        assertTrue(audioCache.totalSizeBytes() <= 100L)
-        assertNull(audioCache.cachedFile("trk_cache_1", "highest"))
-        assertNotNull(audioCache.cachedFile("trk_cache_2", "standard"))
     }
 
     @Test

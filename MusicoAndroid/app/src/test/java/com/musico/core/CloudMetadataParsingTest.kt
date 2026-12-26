@@ -1,7 +1,6 @@
 package com.musico.core
 
 import android.net.Uri
-import com.musico.cloud.CloudAudioCache
 import com.musico.cloud.CloudExporter
 import com.musico.cloud.CloudHttpClient
 import com.musico.cloud.CloudHttpResponse
@@ -327,7 +326,7 @@ class CloudMetadataParsingTest {
     // =========================================================================
 
     @Test
-    fun magicByteSnifferAndCloudAudioCacheIgnoreWrongExtensions() {
+    fun magicByteSnifferIgnoresWrongExtensionsAndScannerMatchesDriveExtensions() {
         val flacBytes = buildFlacFixture(
             title = "Real FLAC",
             artist = "FLAC Artist",
@@ -347,11 +346,8 @@ class CloudMetadataParsingTest {
             flacBytes
         assertEquals(AudioContainerFormat.FLAC, AudioHeaderParser.sniffFormat(id3Flac))
 
-        val cacheDir = tempFolder.newFolder("cloud_cache_sniff")
-        val cache = CloudAudioCache(cacheDir)
-        val cached = cache.storeBytes("trk_wrong_ext", qualityId = null, fileExtension = "mp3", bytes = flacBytes)!!
-        assertEquals("flac", cached.extension)
-        assertTrue(cached.exists())
+        val misnamedFile = tempFolder.newFile("wrong_ext.mp3").apply { writeBytes(flacBytes) }
+        assertEquals(AudioContainerFormat.FLAC, AudioHeaderParser.sniffFormat(misnamedFile))
         assertTrue(FolderScanner.AUDIO_EXTENSIONS.containsAll(GoogleDriveClient.SUPPORTED_AUDIO_EXTENSIONS))
     }
 
@@ -595,7 +591,6 @@ class CloudMetadataParsingTest {
         val prober = CloudMetadataProber(
             httpClient = httpClient,
             providerRegistry = CloudProviderRegistry(),
-            audioCache = null,
             prefs = prefs,
             networkMonitor = monitor,
             resolveStream = { track, _ ->
@@ -659,7 +654,6 @@ class CloudMetadataParsingTest {
         val stateDir = tempFolder.newFolder("prov_state")
         val appDir = tempFolder.newFolder("prov_app")
         val artCache = ArtworkCache(tempFolder.newFolder("prov_art"))
-        val audioCache = CloudAudioCache(tempFolder.newFolder("prov_audio_cache"))
 
         var currentSize = 1000L
         val fakeProvider = object : CloudSourceProvider {
@@ -715,6 +709,7 @@ class CloudMetadataParsingTest {
             registerExtensionProvider(fakeProvider)
         }
         val flacBytes = buildFlacFixture("Tagged Title", "Tagged Artist", "Tagged Album", "Tagged AA", "Rock", 5, 1, 200.0)
+        val tempFlacFile = tempFolder.newFile("prov_enriched.flac").apply { writeBytes(flacBytes) }
         val store = LibraryStore(
             directory = stateDir,
             appFolderDir = appDir,
@@ -722,7 +717,6 @@ class CloudMetadataParsingTest {
             artwork = artCache,
             context = null,
             providerRegistry = registry,
-            cloudAudioCache = audioCache,
             enableCloudMetadataProbing = false,
         )
 
@@ -731,9 +725,8 @@ class CloudMetadataParsingTest {
         assertEquals(TrackMetadataOrigin.FILENAME_FALLBACK, initial.effectiveMetadataOrigin())
         assertEquals(1000L, initial.remoteFileSize)
 
-        // Generalized FILE_EMBEDDED enrichment via cached audio file
-        audioCache.storeBytes(initial.id, null, "flac", flacBytes)
-        val enriched = store.enrichCloudTrackFromFile(initial.id, audioCache.latestCachedFile(initial.id)!!)!!
+        // Generalized FILE_EMBEDDED enrichment via local audio file
+        val enriched = store.enrichCloudTrackFromFile(initial.id, tempFlacFile)!!
         assertEquals(TrackMetadataOrigin.EMBEDDED_TAGS, enriched.effectiveMetadataOrigin())
         assertEquals("Tagged Artist", enriched.artist)
 
@@ -743,8 +736,7 @@ class CloudMetadataParsingTest {
         assertEquals(TrackMetadataOrigin.EMBEDDED_TAGS, afterSameSize.effectiveMetadataOrigin())
         assertEquals("Tagged Artist", afterSameSize.artist)
 
-        // Remove cached file & simulate remote file size change -> resets to FILENAME_FALLBACK for re-probing!
-        audioCache.latestCachedFile(initial.id)?.delete()
+        // Simulate remote file size change -> resets to FILENAME_FALLBACK for re-probing!
         currentSize = 2000L
         store.rescan()
         val afterNewSize = store.state.value.tracks.single()

@@ -11,14 +11,12 @@ import java.util.concurrent.ConcurrentHashMap
 
 open class CloudStreamResolver(
     private val providerRegistry: CloudProviderRegistry,
-    val audioCache: CloudAudioCache? = null,
 ) {
-    constructor() : this(CloudProviderRegistry(), null)
+    constructor() : this(CloudProviderRegistry())
 
     constructor(
         googleDriveClient: GoogleDriveClient,
-        audioCache: CloudAudioCache? = null,
-    ) : this(CloudProviderRegistry(googleDriveClient), audioCache)
+    ) : this(CloudProviderRegistry(googleDriveClient))
 
     private val cache = ConcurrentHashMap<String, ResolvedStream>()
 

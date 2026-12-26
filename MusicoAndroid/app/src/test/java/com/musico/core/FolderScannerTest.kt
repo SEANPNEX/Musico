@@ -1,5 +1,7 @@
 package com.musico.core
 
+import com.musico.cloud.CloudExporter
+import com.musico.cloud.CloudFolderManifest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -73,5 +75,50 @@ class FolderScannerTest {
 
         val missing = File(tempFolder.root, "missing")
         assertNull(FolderScanner.scan(missing))
+    }
+
+    @Test
+    fun scanWithCloudDiscoveryReturnsAudioFilesSubfoldersAndManifestsInSinglePass() {
+        val root = tempFolder.newFolder("single_pass")
+        touch(root, "root_track.mp3")
+        touch(root, "root_track.jpg")
+        touch(root, "AlbumA/01.flac")
+        touch(root, "AlbumA/Nested/02.m4a")
+        touch(root, "EmptyTrackedSub/.keep")
+
+        val rootManifest = CloudFolderManifest(
+            sourceURL = "https://drive.google.com/drive/folders/root123",
+            remoteID = "root123",
+            cloudKind = "CLOUD_GOOGLE_DRIVE",
+            providerId = "builtin.gdrive",
+        )
+        CloudExporter.saveManifest(root, rootManifest)
+
+        val nestedManifest = CloudFolderManifest(
+            sourceURL = "https://drive.google.com/drive/folders/sub456",
+            remoteID = "sub456",
+            cloudKind = "CLOUD_GOOGLE_DRIVE",
+            providerId = "builtin.gdrive",
+        )
+        // Write SAF-style musico-cloud.json in AlbumA and dot-file manifest in EmptyTrackedSub.
+        File(root, "AlbumA/musico-cloud.json").writeText(
+            Persistence.json.encodeToString(CloudFolderManifest.serializer(), nestedManifest),
+            Charsets.UTF_8,
+        )
+        CloudExporter.saveManifest(File(root, "EmptyTrackedSub"), nestedManifest)
+
+        val combined = FolderScanner.scanWithCloudDiscovery(root)
+        assertNotNull(combined)
+        assertEquals(
+            listOf("AlbumA/01.flac", "AlbumA/Nested/02.m4a", "root_track.mp3"),
+            combined!!.files.map { it.relativePath },
+        )
+        assertNotNull(combined.files.first { it.relativePath == "root_track.mp3" }.siblingArtworkUriString)
+        assertTrue("AlbumA" in combined.cloudDiscovery.existingSubfolders)
+        assertTrue("AlbumA/Nested" in combined.cloudDiscovery.existingSubfolders)
+        assertTrue("EmptyTrackedSub" in combined.cloudDiscovery.existingSubfolders)
+        assertEquals("root123", combined.cloudDiscovery.manifests[""]?.remoteID)
+        assertEquals("sub456", combined.cloudDiscovery.manifests["AlbumA"]?.remoteID)
+        assertEquals("sub456", combined.cloudDiscovery.manifests["EmptyTrackedSub"]?.remoteID)
     }
 }
