@@ -28,6 +28,8 @@ protocol CloudSourceProvider: Sendable {
     var defaultDownloadQualityID: String? { get }
 
     func canHandle(rawText: String, extractedURL: String) -> CloudMatchResult?
+    func matchesURLPattern(rawText: String, extractedURL: String) -> CloudMatchResult?
+    func canHandleAsync(rawText: String, extractedURL: String) async -> CloudMatchResult?
     func fetchCollection(sourceURL: String, cookie: String?) async throws -> CloudPlaylistResult
     func resolveStream(track: Track, root: LibraryRoot?, forceRefresh: Bool) async throws -> CloudStreamResult
     func resolveStream(
@@ -53,6 +55,14 @@ extension CloudSourceProvider {
     var defaultDownloadQualityID: String? { nil }
 
     func configureArtworkRequest(_ request: inout URLRequest) {}
+
+    func matchesURLPattern(rawText: String, extractedURL: String) -> CloudMatchResult? {
+        canHandle(rawText: rawText, extractedURL: extractedURL)
+    }
+
+    func canHandleAsync(rawText: String, extractedURL: String) async -> CloudMatchResult? {
+        canHandle(rawText: rawText, extractedURL: extractedURL)
+    }
 
     func resolveStream(
         track: Track,
@@ -385,13 +395,13 @@ final class CloudProviderRegistry: @unchecked Sendable {
         guard !exts.isEmpty else { return nil }
 
         if let raw = sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-            let extracted = CloudSourceInput.extract(from: raw, registry: self)
-            if let matched = exts.first(where: { $0.canHandle(rawText: raw, extractedURL: extracted) != nil }) {
+            let extracted = CloudSourceInput.extractFast(from: raw, registry: self)
+            if let matched = exts.first(where: { $0.matchesURLPattern(rawText: raw, extractedURL: extracted) != nil }) {
                 return matched
             }
         }
         if let trackID = trackID?.trimmingCharacters(in: .whitespacesAndNewlines), !trackID.isEmpty,
-           let matched = exts.first(where: { $0.canHandle(rawText: trackID, extractedURL: trackID) != nil }) {
+           let matched = exts.first(where: { $0.matchesURLPattern(rawText: trackID, extractedURL: trackID) != nil }) {
             return matched
         }
         return nil
@@ -432,6 +442,29 @@ final class CloudProviderRegistry: @unchecked Sendable {
         let providers = allProviders()
         for provider in providers {
             if let hit = provider.canHandle(rawText: rawText, extractedURL: extractedURL) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    /// Synchronous, non-blocking pattern match suitable for SwiftUI `body` evaluation.
+    /// Uses `matchesURLPattern` so JS extensions never execute synchronously on the main thread.
+    func matchFast(rawText: String, extractedURL: String) -> CloudMatchResult? {
+        let providers = allProviders()
+        for provider in providers {
+            if let hit = provider.matchesURLPattern(rawText: rawText, extractedURL: extractedURL) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    /// Asynchronous provider match allowing extensions to run custom `canHandle` off the main thread.
+    func matchAsync(rawText: String, extractedURL: String) async -> CloudMatchResult? {
+        let providers = allProviders()
+        for provider in providers {
+            if let hit = await provider.canHandleAsync(rawText: rawText, extractedURL: extractedURL) {
                 return hit
             }
         }

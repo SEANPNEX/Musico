@@ -73,7 +73,6 @@ struct LibraryRoot: Codable, Hashable, Identifiable, Sendable {
     var sourceURL: String? = nil
     var remoteID: String? = nil
     var cookie: String? = nil
-    var proxyURL: String? = nil
     var lastSynced: Date? = nil
     var excludedPaths: [String]? = nil
     var linkedCloudKind: Kind? = nil
@@ -122,11 +121,14 @@ struct LibraryRoot: Codable, Hashable, Identifiable, Sendable {
         return result
     }
 
+    private static let folderTrimCharacters = CharacterSet(charactersIn: "/").union(.whitespacesAndNewlines)
+
     static func normalizeFolderPath(_ path: String) -> String {
-        path
-            .replacingOccurrences(of: "\\", with: "/")
+        guard !path.isEmpty else { return "" }
+        let normalizedSlashes = path.contains("\\") ? path.replacingOccurrences(of: "\\", with: "/") : path
+        return normalizedSlashes
             .precomposedStringWithCanonicalMapping
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/").union(.whitespacesAndNewlines))
+            .trimmingCharacters(in: folderTrimCharacters)
     }
 
     static func folder(_ folderPath: String, contains relativePath: String) -> Bool {

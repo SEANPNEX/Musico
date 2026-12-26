@@ -343,6 +343,36 @@ enum CloudSourceInput {
         return stripTrailingPunctuation(from: trimmed)
     }
 
+    /// Extracts an `http(s)://` URL from pasted share text while stripping surrounding copy and
+    /// trailing punctuation, using synchronous `matchFast` so UI code never invokes JS synchronously.
+    static func extractFast(from raw: String, registry: CloudProviderRegistry = .shared) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        if let regex = try? NSRegularExpression(pattern: urlPattern, options: [.caseInsensitive]) {
+            let fullRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+            let matches = regex.matches(in: trimmed, range: fullRange)
+            var candidates: [String] = []
+            for match in matches {
+                guard let range = Range(match.range, in: trimmed) else { continue }
+                let cleaned = cleanMatchedURL(String(trimmed[range]))
+                if !cleaned.isEmpty {
+                    candidates.append(cleaned)
+                }
+            }
+            if let supported = candidates.first(where: { candidate in
+                registry.matchFast(rawText: trimmed, extractedURL: candidate) != nil
+            }) {
+                return supported
+            }
+            if let first = candidates.first {
+                return first
+            }
+        }
+
+        return stripTrailingPunctuation(from: trimmed)
+    }
+
     static func classify(_ raw: String, registry: CloudProviderRegistry = .shared) -> LibraryRoot.Kind? {
         let extracted = extract(from: raw, registry: registry)
         guard !extracted.isEmpty else { return nil }
@@ -418,6 +448,40 @@ final class LiveCloudService: CloudPlaylistFetching, CloudProviderPlaylistFetchi
         }
 
         if let match = registry.match(rawText: sourceURL, extractedURL: extracted) {
+            return (extracted, match.kind, match.remoteID, match.providerID)
+        }
+        if fallbackKind == .cloudGoogleDrive, GoogleDriveClient.isValidDriveID(extracted) {
+            return (extracted, .cloudGoogleDrive, extracted, BuiltInProviderID.googleDrive)
+        }
+        throw LibraryError.invalidCloudURL
+    }
+
+    nonisolated static func classifySourceAsync(
+        _ sourceURL: String,
+        fallbackKind: LibraryRoot.Kind? = nil,
+        preferredProviderID: String? = nil,
+        registry: CloudProviderRegistry = .shared
+    ) async throws -> (extracted: String, kind: LibraryRoot.Kind, remoteID: String?, providerID: String?) {
+        let extracted = CloudSourceInput.extractFast(from: sourceURL, registry: registry)
+        guard !extracted.isEmpty else { throw LibraryError.invalidCloudURL }
+
+        if let preferredProviderID, !preferredProviderID.isEmpty {
+            guard let provider = registry.providerForKind(fallbackKind, providerID: preferredProviderID, sourceURL: sourceURL) else {
+                if preferredProviderID.hasPrefix("ext.") || CloudProviderRegistry.isLegacyRemovedBuiltInID(preferredProviderID) {
+                    throw CloudSourceError.extensionUnavailable(name: preferredProviderID)
+                }
+                throw LibraryError.invalidCloudURL
+            }
+            if let match = await provider.canHandleAsync(rawText: sourceURL, extractedURL: extracted) {
+                return (extracted, match.kind, match.remoteID, provider.id)
+            }
+            if provider.id == BuiltInProviderID.googleDrive, GoogleDriveClient.isValidDriveID(extracted) {
+                return (extracted, .cloudGoogleDrive, extracted, BuiltInProviderID.googleDrive)
+            }
+            throw LibraryError.invalidCloudURL
+        }
+
+        if let match = await registry.matchAsync(rawText: sourceURL, extractedURL: extracted) {
             return (extracted, match.kind, match.remoteID, match.providerID)
         }
         if fallbackKind == .cloudGoogleDrive, GoogleDriveClient.isValidDriveID(extracted) {

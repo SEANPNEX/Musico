@@ -40,7 +40,7 @@ final class LibraryStore {
         var relativePath: String { pathSegments.joined(separator: "/") }
     }
 
-    struct Album: Identifiable, Hashable {
+    struct Album: Identifiable, Hashable, Sendable {
         var id: String
         var title: String
         var artist: String
@@ -48,7 +48,7 @@ final class LibraryStore {
         var artworkKey: String?
     }
 
-    private struct LibraryFile: Codable {
+    private struct LibraryFile: Codable, Sendable {
         var roots: [LibraryRoot]
         var tracks: [Track]
         var readerVersion: Int?
@@ -61,22 +61,12 @@ final class LibraryStore {
     /// Raised when tag reading improves, so songs indexed by an older build are read again.
     private static let readerVersion = 3
     @ObservationIgnored private var rereadAll = false
-    private struct PlaylistFile: Codable {
-        var playlists: [Playlist]
-        var favourites: Set<String>
-        var favouritesSortOrder: TrackSortOrder?
-        var favouritesOrder: [String]?
-    }
 
     private(set) var roots: [LibraryRoot] = []
-    private(set) var tracks: [Track] = [] { didSet { rebuildIndex() } }
+    private(set) var tracks: [Track] = []
+    private var index: LibraryIndex = .empty
+    private(set) var tracksVersion: UInt64 = 0
     private(set) var ephemeralTracks: [String: Track] = [:]
-    private(set) var albums: [Album] = []
-    private(set) var artists: [String] = []
-    private(set) var playlists: [Playlist] = []
-    private(set) var favourites: Set<String> = []
-    private(set) var favouritesSortOrder: TrackSortOrder = .custom
-    private(set) var favouritesOrder: [String] = []
     private(set) var metadataOverrides: [String: TrackMetadataOverride] = [:]
     private(set) var folderOrders: [String: FolderOrderState] = [:]
     @ObservationIgnored private var knownAppFolders: Set<String> = []
@@ -92,12 +82,24 @@ final class LibraryStore {
     /// On the Mac the built-in root is the user's Music folder, which they may not want indexed.
     @ObservationIgnored let appFolderRemovable: Bool
 
+    @ObservationIgnored let playlistStore: PlaylistStore
+    @ObservationIgnored private let cloudSync = CloudSyncCoordinator()
+    @ObservationIgnored private var libraryWriter: MainActorDebouncedWriter<LibraryFile>!
+    @ObservationIgnored private var tagWriteTask: Task<Void, Never>?
+
+    var albums: [Album] { index.albums }
+    var artists: [String] { index.artists }
+    var tracksByID: [String: Track] { index.byID }
+    var playlists: [Playlist] { playlistStore.playlists }
+    var favourites: Set<String> { playlistStore.favourites }
+    var favouritesSortOrder: TrackSortOrder { playlistStore.favouritesSortOrder }
+    var favouritesOrder: [String] { playlistStore.favouritesOrder }
+
     @ObservationIgnored var onBeforeDeletingTracks: ((Set<String>) -> Void)?
     @ObservationIgnored var onTracksRemoved: ((Set<String>) -> Void)?
     @ObservationIgnored var onTracksRemapped: (([String: String]) -> Void)?
     @ObservationIgnored var onTrackUpdated: ((Track) -> Void)?
     @ObservationIgnored var onFolderAdded: ((_ name: String, _ trackIDs: [String]) -> Void)?
-    @ObservationIgnored private var byID: [String: Track] = [:]
     @ObservationIgnored private let directory: URL
     @ObservationIgnored private let documentsURL: URL
     @ObservationIgnored private let reader: MetadataReading
@@ -106,12 +108,8 @@ final class LibraryStore {
     @ObservationIgnored private let providerRegistry: CloudProviderRegistry
     @ObservationIgnored private let extensionAvailabilityProvider: @Sendable (String) -> CloudExtensionAvailability
     @ObservationIgnored private let artworkDownloader: @Sendable (URL) async -> Data?
-    /// How many newly read songs are published (and saved) at a time during a scan.
+    /// How many newly read songs are published at a time during a scan.
     @ObservationIgnored private let scanBatchSize: Int
-    @ObservationIgnored private var rescanRequested = false
-    @ObservationIgnored private var driveCrawlTasks: [UUID: Task<Void, Never>] = [:]
-    @ObservationIgnored private var driveCrawlPriorities: [UUID: DriveCrawlPriorityState] = [:]
-    @ObservationIgnored private var onDemandDriveFolderTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private let cloudProber: CloudMetadataProber?
 
     /// The built-in root: the app's own folder in Files, or the user's Music folder on the Mac.
@@ -143,7 +141,9 @@ final class LibraryStore {
          extensionAvailability: (@Sendable (String) -> CloudExtensionAvailability)? = nil,
          artworkDownloader: (@Sendable (URL) async -> Data?)? = nil,
          cloudStreamResolver: (any CloudStreamResolving)? = nil,
-         cloudMetadataProber: CloudMetadataProber? = nil) {
+         cloudMetadataProber: CloudMetadataProber? = nil,
+         persistenceDelay: TimeInterval = Persistence.defaultDebounceDelay,
+         onLibraryDidWrite: (@Sendable (URL) -> Void)? = nil) {
         self.appFolderRemovable = appFolderRemovable
         self.scanBatchSize = max(scanBatchSize, 1)
         self.directory = directory
@@ -151,6 +151,7 @@ final class LibraryStore {
         self.reader = reader
         self.artwork = artwork
         self.cloudFetcher = cloudFetcher
+        self.playlistStore = PlaylistStore(directory: directory, persistenceDelay: persistenceDelay)
         let resolvedRegistry = providerRegistry ?? (cloudFetcher as? LiveCloudService)?.registry ?? .shared
         self.providerRegistry = resolvedRegistry
         if let cloudMetadataProber {
@@ -184,7 +185,7 @@ final class LibraryStore {
         }
         self.artworkDownloader = artworkDownloader ?? Self.defaultArtworkDownload
 
-        let file = Persistence.load(LibraryFile.self, from: libraryURL)
+        let file = Persistence.load(LibraryFile.self, from: directory.appendingPathComponent("library.json"))
         rereadAll = file != nil && file?.readerVersion != Self.readerVersion
         let savedAppRoot = file?.roots.first { $0.kind == .appFolder }
         var loadedRoots = file?.roots.filter { $0.kind != .appFolder } ?? []
@@ -218,30 +219,50 @@ final class LibraryStore {
         } else {
             knownAppFolders = Self.existingSubfolderNames(in: documentsURL)
         }
-        tracks = loadedTracks.map { applyOverride(to: $0) }
         ephemeralTracks = (file?.ephemeralTracks ?? [:]).mapValues { item in
             var copy = item
             copy.isEphemeral = true
             return copy
         }
-        rebuildIndex()
 
-        let lists = Persistence.load(PlaylistFile.self, from: playlistsURL)
-        playlists = lists?.playlists ?? []
-        favourites = lists?.favourites ?? []
-        favouritesSortOrder = lists?.favouritesSortOrder ?? .custom
-        favouritesOrder = lists?.favouritesOrder ?? []
+        self.libraryWriter = MainActorDebouncedWriter(
+            url: directory.appendingPathComponent("library.json"),
+            delay: persistenceDelay,
+            onDidWrite: onLibraryDidWrite
+        ) { [unowned self] in
+            LibraryFile(
+                roots: self.roots,
+                tracks: self.tracks,
+                readerVersion: self.rereadAll ? nil : Self.readerVersion,
+                appFolderRemoved: self.appFolderRemoved ? true : nil,
+                metadataOverrides: self.metadataOverrides.isEmpty ? nil : self.metadataOverrides,
+                folderSortOrders: self.folderOrders.isEmpty ? nil : self.folderOrders,
+                knownAppFolders: Array(self.knownAppFolders).sorted(),
+                ephemeralTracks: self.ephemeralTracks.isEmpty ? nil : self.ephemeralTracks
+            )
+        }
+
+        commitTracks(loadedTracks.map { applyOverride(to: $0) }, save: false)
+
+        cloudSync.setOnFlushProbes { [weak self] updates in
+            self?.applyEnrichedMetadataBatch(updates)
+        }
 
         if let prober = self.cloudProber {
+            let artworkCache = self.artwork
             Task { @MainActor [weak self] in
-                await prober.setOnTrackProbed { [weak self] trackID, metadata, discoveredLength in
+                await prober.setOnTrackProbed { [weak self, artworkCache] trackID, metadata, discoveredLength in
+                    let preStoredKey = await CloudSyncCoordinator.storeArtworkOffMain(metadata.artwork, artwork: artworkCache)
                     await MainActor.run {
-                        self?.applyEnrichedMetadata(
-                            metadata,
-                            to: trackID,
-                            fileSize: nil,
-                            remoteFileSize: discoveredLength,
-                            markAsEmbeddedWhenEmpty: true
+                        self?.cloudSync.enqueueProbedUpdate(
+                            CloudSyncCoordinator.PendingProbeUpdate(
+                                trackID: trackID,
+                                metadata: metadata,
+                                preStoredArtworkKey: preStoredKey,
+                                fileSize: nil,
+                                remoteFileSize: discoveredLength,
+                                markAsEmbeddedWhenEmpty: true
+                            )
                         )
                     }
                 }
@@ -250,35 +271,37 @@ final class LibraryStore {
         }
     }
 
-    private var libraryURL: URL { directory.appendingPathComponent("library.json") }
-    private var playlistsURL: URL { directory.appendingPathComponent("playlists.json") }
-
-    private func saveLibrary() {
-        try? Persistence.save(
-            LibraryFile(
-                roots: roots,
-                tracks: tracks,
-                readerVersion: rereadAll ? nil : Self.readerVersion,
-                appFolderRemoved: appFolderRemoved ? true : nil,
-                metadataOverrides: metadataOverrides.isEmpty ? nil : metadataOverrides,
-                folderSortOrders: folderOrders.isEmpty ? nil : folderOrders,
-                knownAppFolders: Array(knownAppFolders).sorted(),
-                ephemeralTracks: ephemeralTracks.isEmpty ? nil : ephemeralTracks
-            ),
-            to: libraryURL
-        )
+    func flushPendingProbes() {
+        cloudSync.flushPendingProbes()
     }
 
-    private func savePlaylists() {
-        try? Persistence.save(
-            PlaylistFile(
-                playlists: playlists,
-                favourites: favourites,
-                favouritesSortOrder: favouritesSortOrder == .custom ? nil : favouritesSortOrder,
-                favouritesOrder: favouritesOrder.isEmpty ? nil : favouritesOrder
-            ),
-            to: playlistsURL
-        )
+    func flushPersistence() {
+        cloudSync.flushPendingProbes()
+        libraryWriter.flush()
+        playlistStore.flushPersistence()
+    }
+
+    private func scheduleSaveLibrary() {
+        libraryWriter.schedule()
+    }
+
+    /// Chains local file tag writes serially so rapid edits to the same track cannot race on disk.
+    private func enqueueTagWrite(_ operation: @escaping @Sendable () async -> Void) {
+        let previous = tagWriteTask
+        tagWriteTask = Task.detached(priority: .utility) {
+            await previous?.value
+            await operation()
+        }
+    }
+
+    private func commitTracks(_ newTracks: [Track], save: Bool = true) {
+        let built = LibraryIndex.build(tracks: newTracks)
+        index = built
+        tracks = newTracks
+        tracksVersion &+= 1
+        if save {
+            scheduleSaveLibrary()
+        }
     }
 
     // MARK: Roots
@@ -341,12 +364,12 @@ final class LibraryStore {
     ) -> [any CloudSourceProvider] {
         let raw = (sourceURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return [] }
-        let extracted = CloudSourceInput.extract(from: raw, registry: providerRegistry)
+        let extracted = CloudSourceInput.extractFast(from: raw, registry: providerRegistry)
         guard !extracted.isEmpty else { return [] }
         return providerRegistry.allProviders().filter { provider in
             guard provider.supportsCollection else { return false }
             if let excludingProviderID, provider.id == excludingProviderID { return false }
-            if provider.canHandle(rawText: raw, extractedURL: extracted) != nil {
+            if provider.matchesURLPattern(rawText: raw, extractedURL: extracted) != nil {
                 return true
             }
             if provider.id == BuiltInProviderID.googleDrive, GoogleDriveClient.isValidDriveID(extracted) {
@@ -382,6 +405,7 @@ final class LibraryStore {
     func isRemovable(_ root: LibraryRoot) -> Bool { root.kind != .appFolder || appFolderRemovable }
     func rootURL(_ id: UUID) -> URL? { rootURLs[id] }
     func root(_ id: UUID) -> LibraryRoot? { roots.first { $0.id == id } }
+    func trackCount(forRoot rootID: UUID) -> Int { index.trackCount(forRoot: rootID) }
 
     private static func canonicalPath(_ url: URL) -> String {
         let raw = url.resolvingSymlinksInPath().standardizedFileURL.path
@@ -503,7 +527,7 @@ final class LibraryStore {
             }
             let removedIDs = Set(containedPickedIDs.map(\.id))
             roots.removeAll { removedIDs.contains($0.id) }
-            tracks = updatedTracks
+            commitTracks(updatedTracks, save: false)
             remapTrackIDs(trackIDMap)
         }
 
@@ -523,7 +547,7 @@ final class LibraryStore {
         )
         roots.append(root)
         rootURLs[root.id] = url
-        saveLibrary()
+        scheduleSaveLibrary()
         if notifyFolderAdded {
             onFolderAdded?(root.name, [])
         }
@@ -575,7 +599,7 @@ final class LibraryStore {
             )
             roots[index].trackedSubfolders = map
         }
-        saveLibrary()
+        scheduleSaveLibrary()
     }
 
     func registerExportedCloudFolder(
@@ -605,7 +629,7 @@ final class LibraryStore {
         let shouldMerge = mergeCloudRoot
             && cloudRoot.kind.isCloud
             && roots.contains(where: { $0.id == cloudRoot.id })
-        let cloudTracksSnapshot = shouldMerge ? tracks.filter { $0.rootID == cloudRoot.id } : []
+        let cloudTracksSnapshot = shouldMerge ? (index.tracksByRoot[cloudRoot.id] ?? []) : []
 
         let targetRootID: UUID
         let targetRelPath: String
@@ -640,7 +664,7 @@ final class LibraryStore {
                     roots[index].trackedSubfolders = map
                 }
             }
-            saveLibrary()
+            scheduleSaveLibrary()
             await rescan(skippingCloudRootID: shouldMerge ? cloudRoot.id : nil)
             targetRootID = rootID
             targetRelPath = relPath
@@ -689,16 +713,9 @@ final class LibraryStore {
 
             remapTrackIDs(trackIDMap)
 
-            driveCrawlTasks[cloudRoot.id]?.cancel()
-            driveCrawlTasks[cloudRoot.id] = nil
-            driveCrawlPriorities[cloudRoot.id] = nil
+            cloudSync.cancelDriveTasks(for: cloudRoot.id)
             cloudSyncProgress[cloudRoot.id] = nil
             knownDriveSubfolders[cloudRoot.id] = nil
-            let keyPrefix = "\(cloudRoot.id.uuidString)::"
-            for key in onDemandDriveFolderTasks.keys where key.hasPrefix(keyPrefix) {
-                onDemandDriveFolderTasks[key]?.cancel()
-                onDemandDriveFolderTasks[key] = nil
-            }
             cloudSyncErrors[cloudRoot.id] = nil
 
             let cloudOriginalIdx = roots.firstIndex(where: { $0.id == cloudRoot.id })
@@ -875,6 +892,58 @@ final class LibraryStore {
             preferredProviderID: preferredProviderID,
             registry: providerRegistry
         )
+        try applyCloudTrackingUpdate(
+            rootID: rootID,
+            normPath: normPath,
+            classified: classified,
+            cookie: cookie,
+            streamQualityID: streamQualityID,
+            downloadQualityID: downloadQualityID
+        )
+    }
+
+    func updateCloudTrackingAddressAsync(
+        rootID: UUID,
+        path: String,
+        sourceURL: String,
+        cookie: String?,
+        preferredProviderID: String? = nil,
+        streamQualityID: String? = nil,
+        downloadQualityID: String? = nil
+    ) async throws {
+        guard let index = roots.firstIndex(where: { $0.id == rootID }) else {
+            throw LibraryError.notAFolder
+        }
+        let normPath = LibraryRoot.normalizeFolderPath(path)
+        let existingTracking = cloudTracking(rootID: rootID, path: normPath)
+        let fallbackKind = existingTracking?.cloudKind ?? roots[index].effectiveCloudKind
+        let classified = try await LiveCloudService.classifySourceAsync(
+            sourceURL,
+            fallbackKind: fallbackKind,
+            preferredProviderID: preferredProviderID,
+            registry: providerRegistry
+        )
+        try applyCloudTrackingUpdate(
+            rootID: rootID,
+            normPath: normPath,
+            classified: classified,
+            cookie: cookie,
+            streamQualityID: streamQualityID,
+            downloadQualityID: downloadQualityID
+        )
+    }
+
+    private func applyCloudTrackingUpdate(
+        rootID: UUID,
+        normPath: String,
+        classified: (extracted: String, kind: LibraryRoot.Kind, remoteID: String?, providerID: String?),
+        cookie: String?,
+        streamQualityID: String?,
+        downloadQualityID: String?
+    ) throws {
+        guard let index = roots.firstIndex(where: { $0.id == rootID }) else {
+            throw LibraryError.notAFolder
+        }
         if normPath.isEmpty,
            roots[index].kind.isCloud,
            let remoteID = classified.remoteID,
@@ -930,7 +999,7 @@ final class LibraryStore {
             )
             roots[index].trackedSubfolders = map
         }
-        saveLibrary()
+        scheduleSaveLibrary()
 
         if roots[index].kind.isLocal, let rootURL = rootURLs[rootID] {
             let folderURL = normPath.isEmpty ? rootURL : rootURL.appendingPathComponent(normPath, isDirectory: true)
@@ -964,7 +1033,7 @@ final class LibraryStore {
         guard let oldRoot = root(rootID), oldRoot.kind.isCloud else {
             throw LibraryError.notAFolder
         }
-        try updateCloudTrackingAddress(
+        try await updateCloudTrackingAddressAsync(
             rootID: rootID,
             path: "",
             sourceURL: sourceURL,
@@ -981,9 +1050,7 @@ final class LibraryStore {
         let cookieChanged = oldRoot.cookie != newRoot.cookie
 
         if bindingChanged {
-            driveCrawlTasks[rootID]?.cancel()
-            driveCrawlTasks[rootID] = nil
-            driveCrawlPriorities[rootID] = nil
+            cloudSync.cancelDriveTasks(for: rootID)
             cloudSyncProgress[rootID] = nil
             knownDriveSubfolders[rootID] = nil
         }
@@ -1089,7 +1156,7 @@ final class LibraryStore {
                     roots[updatedIdx].trackedSubfolders = map
                 }
             }
-            saveLibrary()
+            scheduleSaveLibrary()
         }
         if summary.addedCount > 0 {
             await rescan()
@@ -1109,7 +1176,7 @@ final class LibraryStore {
         roots[index].bookmark = bookmark
         roots[index].name = url.lastPathComponent
         rootURLs[id] = url
-        saveLibrary()
+        scheduleSaveLibrary()
         await rescan()
     }
 
@@ -1123,12 +1190,11 @@ final class LibraryStore {
     }
 
     private func isProgressiveTreeRoot(_ root: LibraryRoot) -> Bool {
-        if let treeFetcher = cloudFetcher as? any CloudTreeProgressiveFetching,
-           let pid = root.resolvedProviderID,
-           treeFetcher.supportsProgressiveTree(for: pid) {
-            return true
+        guard let treeFetcher = cloudFetcher as? any CloudTreeProgressiveFetching,
+              let pid = root.resolvedProviderID else {
+            return false
         }
-        return root.kind == .cloudGoogleDrive && (cloudFetcher as? any GoogleDriveProgressiveFetching) != nil
+        return treeFetcher.supportsProgressiveTree(for: pid)
     }
 
     func prioritizeCloudFolder(rootID: UUID, path: String) {
@@ -1138,49 +1204,34 @@ final class LibraryStore {
             enqueueCloudProbes(forRoot: rootID, folderPath: normPath)
         }
         guard !normPath.isEmpty else { return }
-        if let priority = driveCrawlPriorities[rootID] {
+        if let priority = cloudSync.priorityState(for: rootID) {
             priority.prioritize(normPath)
             return
         }
-        guard driveCrawlTasks[rootID] == nil,
+        guard !cloudSync.hasActiveDriveCrawl(for: rootID),
               let sub = knownDriveSubfolders[rootID]?[normPath],
               !sub.isLoaded,
               let root = self.root(rootID),
-              isProgressiveTreeRoot(root) else {
+              isProgressiveTreeRoot(root),
+              let treeFetcher = cloudFetcher as? any CloudTreeProgressiveFetching else {
             return
         }
         let taskKey = Self.folderKey(rootID: rootID, path: normPath)
-        guard onDemandDriveFolderTasks[taskKey] == nil else { return }
-        let treeFetcher = cloudFetcher as? any CloudTreeProgressiveFetching
-        let legacyDriveFetcher = cloudFetcher as? any GoogleDriveProgressiveFetching
-        onDemandDriveFolderTasks[taskKey] = Task { @MainActor [weak self] in
-            defer { self?.onDemandDriveFolderTasks[taskKey] = nil }
+        guard !cloudSync.hasOnDemandTask(forKey: taskKey) else { return }
+        let task = Task { @MainActor [weak self] in
+            defer { self?.cloudSync.setOnDemandTask(nil, forKey: taskKey) }
             guard let self else { return }
             do {
-                let batch: DriveFolderBatch
-                if let treeFetcher {
-                    batch = try await treeFetcher.fetchSingleTreeFolder(
-                        providerID: root.resolvedProviderID,
-                        folderID: sub.id,
-                        resourceKey: sub.resourceKey,
-                        pathSegments: sub.pathSegments,
-                        depth: sub.depth,
-                        rootTitle: root.name,
-                        cookie: root.cookie,
-                        extraJSON: sub.extraJSON
-                    )
-                } else if let legacyDriveFetcher, root.kind == .cloudGoogleDrive {
-                    batch = try await legacyDriveFetcher.fetchGoogleDriveSingleFolder(
-                        folderID: sub.id,
-                        resourceKey: sub.resourceKey,
-                        pathSegments: sub.pathSegments,
-                        depth: sub.depth,
-                        rootTitle: root.name,
-                        cookie: root.cookie
-                    )
-                } else {
-                    return
-                }
+                let batch = try await treeFetcher.fetchSingleTreeFolder(
+                    providerID: root.resolvedProviderID,
+                    folderID: sub.id,
+                    resourceKey: sub.resourceKey,
+                    pathSegments: sub.pathSegments,
+                    depth: sub.depth,
+                    rootTitle: root.name,
+                    cookie: root.cookie,
+                    extraJSON: sub.extraJSON
+                )
                 guard !Task.isCancelled, let activeRoot = self.root(rootID) else { return }
                 self.recordDriveBatchMetadata(root: activeRoot, batch: batch)
                 if self.mergeIncrementalCloudBatch(rootID: rootID, items: batch.tracks, now: Date()) {
@@ -1190,11 +1241,12 @@ final class LibraryStore {
                 // On-demand prioritization is best-effort; full rescan will report persistent errors.
             }
         }
+        cloudSync.setOnDemandTask(task, forKey: taskKey)
     }
 
     func addCloudRoot(sourceURL: String, cookie: String? = nil, preferredProviderID: String? = nil) async throws {
         let rawInput = sourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedURL = CloudSourceInput.extract(from: rawInput, registry: providerRegistry)
+        let trimmedURL = CloudSourceInput.extractFast(from: rawInput, registry: providerRegistry)
         guard !trimmedURL.isEmpty else { throw LibraryError.invalidCloudURL }
         let trimmedCookie = cookie?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanCookie = (trimmedCookie?.isEmpty == false) ? trimmedCookie : nil
@@ -1209,9 +1261,9 @@ final class LibraryStore {
                 throw LibraryError.invalidCloudURL
             }
             targetProvider = explicit
-            let matched = explicit.canHandle(rawText: rawInput, extractedURL: trimmedURL)
+            let matched = await explicit.canHandleAsync(rawText: rawInput, extractedURL: trimmedURL)
             fetchSourceURL = (explicit.rootKind == .cloudExtension ? matched?.normalizedURL : nil) ?? trimmedURL
-        } else if let match = providerRegistry.match(rawText: rawInput, extractedURL: trimmedURL) {
+        } else if let match = await providerRegistry.matchAsync(rawText: rawInput, extractedURL: trimmedURL) {
             targetProvider = providerRegistry.provider(forID: match.providerID)
             fetchSourceURL = match.kind == .cloudExtension ? match.normalizedURL : trimmedURL
         } else {
@@ -1220,26 +1272,13 @@ final class LibraryStore {
         }
 
         let treeFetcher = cloudFetcher as? any CloudTreeProgressiveFetching
-        let legacyDriveFetcher = cloudFetcher as? any GoogleDriveProgressiveFetching
         let targetPID = targetProvider?.id ?? preferredProviderID
-        let shouldUseProgressiveTree: Bool = {
-            if let treeFetcher, let targetPID, treeFetcher.supportsProgressiveTree(for: targetPID) {
-                return true
-            }
-            return targetProvider?.rootKind == .cloudGoogleDrive && legacyDriveFetcher != nil
-        }()
+        let shouldUseProgressiveTree = (treeFetcher != nil && targetPID != nil && treeFetcher!.supportsProgressiveTree(for: targetPID!))
 
-        if shouldUseProgressiveTree {
-            let discovery: DriveFolderDiscovery
-            if let treeFetcher, let targetPID, treeFetcher.supportsProgressiveTree(for: targetPID) {
-                discovery = try await treeFetcher.discoverTreeRoot(sourceURL: fetchSourceURL, cookie: cleanCookie, providerID: targetPID)
-            } else if let legacyDriveFetcher {
-                discovery = try await legacyDriveFetcher.discoverGoogleDriveRoot(sourceURL: fetchSourceURL, cookie: cleanCookie)
-            } else {
-                throw CloudSourceError.unsupportedSource
-            }
+        if shouldUseProgressiveTree, let treeFetcher, let targetPID {
+            let discovery = try await treeFetcher.discoverTreeRoot(sourceURL: fetchSourceURL, cookie: cleanCookie, providerID: targetPID)
 
-            let resolvedPID = discovery.providerID ?? targetPID ?? discovery.kind.builtInProviderID
+            let resolvedPID = discovery.providerID ?? targetPID
             guard !isDuplicateCloudRoot(kind: discovery.kind, providerID: resolvedPID, remoteID: discovery.rootID) else {
                 throw LibraryError.duplicateRoot
             }
@@ -1255,7 +1294,6 @@ final class LibraryStore {
                     sourceURL: trimmedURL,
                     remoteID: single.remoteID,
                     cookie: cleanCookie,
-                    proxyURL: nil,
                     lastSynced: now,
                     providerID: singlePID
                 )
@@ -1291,7 +1329,6 @@ final class LibraryStore {
                 sourceURL: trimmedURL,
                 remoteID: discovery.rootID,
                 cookie: cleanCookie,
-                proxyURL: nil,
                 lastSynced: now,
                 providerID: resolvedPID
             )
@@ -1313,14 +1350,14 @@ final class LibraryStore {
 
             if !discovery.initialBatch.discoveredSubfolders.isEmpty {
                 let priorityState = DriveCrawlPriorityState()
-                driveCrawlPriorities[root.id] = priorityState
+                cloudSync.setPriorityState(priorityState, for: root.id)
                 cloudSyncProgress[root.id] = CloudSyncProgress(
                     foldersDone: 1,
                     foldersTotal: 1 + (knownDriveSubfolders[root.id]?.count ?? 0),
                     tracksLoaded: initialTracks.count
                 )
                 let rootID = root.id
-                driveCrawlTasks[rootID] = Task { @MainActor [weak self] in
+                let task = Task { @MainActor [weak self] in
                     guard let self else { return }
                     await self.runDriveCrawl(
                         rootID: rootID,
@@ -1328,12 +1365,12 @@ final class LibraryStore {
                         discovery: discovery,
                         cookie: cleanCookie,
                         treeFetcher: treeFetcher,
-                        legacyDriveFetcher: legacyDriveFetcher,
                         priorityState: priorityState,
                         pruneDeletedOnSuccess: false,
                         notifyFolderQueueOnComplete: true
                     )
                 }
+                cloudSync.setDriveCrawlTask(task, for: rootID)
             }
             return
         }
@@ -1368,7 +1405,6 @@ final class LibraryStore {
             sourceURL: trimmedURL,
             remoteID: fetched.remoteID,
             cookie: cleanCookie,
-            proxyURL: nil,
             lastSynced: now,
             providerID: resolvedPID
         )
@@ -1389,16 +1425,9 @@ final class LibraryStore {
 
     func removeRoot(_ id: UUID) {
         guard let index = roots.firstIndex(where: { $0.id == id }) else { return }
-        driveCrawlTasks[id]?.cancel()
-        driveCrawlTasks[id] = nil
-        driveCrawlPriorities[id] = nil
+        cloudSync.cancelDriveTasks(for: id)
         cloudSyncProgress[id] = nil
         knownDriveSubfolders[id] = nil
-        let keyPrefix = "\(id.uuidString)::"
-        for key in onDemandDriveFolderTasks.keys where key.hasPrefix(keyPrefix) {
-            onDemandDriveFolderTasks[key]?.cancel()
-            onDemandDriveFolderTasks[key] = nil
-        }
 
         if roots[index].kind == .appFolder {
             guard appFolderRemovable else { return }
@@ -1409,10 +1438,10 @@ final class LibraryStore {
         rootURLs[id] = nil
         cloudSyncErrors[id] = nil
         roots.remove(at: index)
-        let removed = Set(tracks.filter { $0.rootID == id }.map(\.id))
-        tracks.removeAll { $0.rootID == id }
+        let removed = Set((self.index.tracksByRoot[id] ?? []).map(\.id))
+        let remaining = tracks.filter { $0.rootID != id }
+        commitTracks(remaining, save: true)
         forget(removed)
-        saveLibrary()
     }
 
     /// Excludes a subfolder from the library without deleting files on disk.
@@ -1429,14 +1458,13 @@ final class LibraryStore {
             roots[index].excludedPaths = next
         }
 
-        let removed = Set(tracks.filter {
-            $0.rootID == rootID && LibraryRoot.folder(norm, contains: $0.relativePath)
-        }.map(\.id))
+        let removed = Set(tracks(under: rootID, path: norm).map(\.id))
         if !removed.isEmpty {
-            tracks.removeAll { removed.contains($0.id) }
+            let remaining = tracks.filter { !removed.contains($0.id) }
+            commitTracks(remaining, save: false)
             forget(removed)
         }
-        saveLibrary()
+        scheduleSaveLibrary()
         if !removed.isEmpty {
             let keys = Set(tracks.compactMap(\.artworkKey))
             let artwork = self.artwork
@@ -1479,7 +1507,7 @@ final class LibraryStore {
 
     /// Removes a single song from the library by excluding its relative path so rescans will not re-add it.
     func removeTrackFromLibrary(_ trackID: String) {
-        guard let track = byID[trackID] else { return }
+        guard let track = index.byID[trackID] else { return }
         let normRel = LibraryRoot.normalizeFolderPath(track.relativePath)
         if !normRel.isEmpty, let rootIndex = roots.firstIndex(where: { $0.id == track.rootID }) {
             let current = roots[rootIndex].normalizedExcludedPaths.map(LibraryRoot.normalizeFolderPath).filter { !$0.isEmpty }
@@ -1491,9 +1519,9 @@ final class LibraryStore {
                 roots[rootIndex].excludedPaths = next
             }
         }
-        tracks.removeAll { $0.id == trackID }
+        let remaining = tracks.filter { $0.id != trackID }
+        commitTracks(remaining, save: true)
         forget([trackID])
-        saveLibrary()
         let keys = Set(tracks.compactMap(\.artworkKey))
         let artwork = self.artwork
         Task.detached(priority: .utility) { artwork.prune(keeping: keys) }
@@ -1514,7 +1542,7 @@ final class LibraryStore {
 
     /// Deletes a local non-ephemeral track's file from disk (Trash with iOS fallback) and removes it from the library.
     func deleteTrackFile(_ trackID: String) throws {
-        guard let track = byID[trackID], !track.isCloud, !track.isEphemeral else {
+        guard let track = index.byID[trackID], !track.isCloud, !track.isEphemeral else {
             throw LibraryError.cannotDeleteCloudItem
         }
         guard let fileURL = url(for: track), FileManager.default.fileExists(atPath: fileURL.path) else {
@@ -1523,9 +1551,9 @@ final class LibraryStore {
         onBeforeDeletingTracks?([trackID])
         try Self.trashOrRemoveItem(at: fileURL)
 
-        tracks.removeAll { $0.id == trackID }
+        let remaining = tracks.filter { $0.id != trackID }
+        commitTracks(remaining, save: true)
         forget([trackID])
-        saveLibrary()
         let keys = Set(tracks.compactMap(\.artworkKey))
         let artwork = self.artwork
         Task.detached(priority: .utility) { artwork.prune(keeping: keys) }
@@ -1554,41 +1582,32 @@ final class LibraryStore {
 
         let removedIDs: Set<String>
         if normPath.isEmpty {
-            removedIDs = Set(tracks.filter { $0.rootID == rootID }.map(\.id))
+            removedIDs = Set((index.tracksByRoot[rootID] ?? []).map(\.id))
         } else {
-            removedIDs = Set(tracks.filter {
-                $0.rootID == rootID && LibraryRoot.folder(normPath, contains: $0.relativePath)
-            }.map(\.id))
+            removedIDs = Set(tracks(under: rootID, path: normPath).map(\.id))
         }
 
         onBeforeDeletingTracks?(removedIDs)
         try Self.trashOrRemoveItem(at: targetURL)
 
+        let remainingTracks: [Track]
         if normPath.isEmpty {
-            driveCrawlTasks[rootID]?.cancel()
-            driveCrawlTasks[rootID] = nil
-            driveCrawlPriorities[rootID] = nil
+            cloudSync.cancelDriveTasks(for: rootID)
             cloudSyncProgress[rootID] = nil
             knownDriveSubfolders[rootID] = nil
             let keyPrefix = "\(rootID.uuidString)::"
-            for key in onDemandDriveFolderTasks.keys where key.hasPrefix(keyPrefix) {
-                onDemandDriveFolderTasks[key]?.cancel()
-                onDemandDriveFolderTasks[key] = nil
-            }
             if targetRoot.kind == .picked {
                 rootURLs[rootID]?.stopAccessingSecurityScopedResource()
             }
             rootURLs[rootID] = nil
             cloudSyncErrors[rootID] = nil
             roots.remove(at: rootIndex)
-            tracks.removeAll { $0.rootID == rootID }
+            remainingTracks = tracks.filter { $0.rootID != rootID }
             for key in folderOrders.keys where key.hasPrefix(keyPrefix) {
                 folderOrders.removeValue(forKey: key)
             }
         } else {
-            if !removedIDs.isEmpty {
-                tracks.removeAll { removedIDs.contains($0.id) }
-            }
+            remainingTracks = removedIDs.isEmpty ? tracks : tracks.filter { !removedIDs.contains($0.id) }
             if rootID == LibraryRoot.appFolderID && !normPath.contains("/") {
                 knownAppFolders.remove(normPath)
             }
@@ -1608,8 +1627,8 @@ final class LibraryStore {
             }
         }
 
+        commitTracks(remainingTracks, save: true)
         forget(removedIDs)
-        saveLibrary()
         let keys = Set(tracks.compactMap(\.artworkKey))
         let artwork = self.artwork
         Task.detached(priority: .utility) { artwork.prune(keeping: keys) }
@@ -1620,7 +1639,7 @@ final class LibraryStore {
         guard let index = roots.firstIndex(where: { $0.id == rootID }),
               !roots[index].normalizedExcludedPaths.isEmpty else { return }
         roots[index].excludedPaths = nil
-        saveLibrary()
+        scheduleSaveLibrary()
         await rescan()
     }
 
@@ -1630,7 +1649,7 @@ final class LibraryStore {
         appFolderRemoved = false
         roots.insert(Self.appFolderRoot, at: 0)
         rootURLs[LibraryRoot.appFolderID] = documentsURL
-        saveLibrary()
+        scheduleSaveLibrary()
         onFolderAdded?(Self.appFolderName, [])
         await rescan()
         onFolderAdded?(Self.appFolderName, tracks(under: LibraryRoot.appFolderID, path: "").map(\.id))
@@ -1644,27 +1663,25 @@ final class LibraryStore {
         await rescan(skippingCloudRootID: nil)
     }
 
-    private func rescan(skippingCloudRootID: UUID?) async {
-        if isScanning {
-            rescanRequested = true
-            while isScanning { try? await Task.sleep(nanoseconds: 50_000_000) }
-            return
-        }
-        isScanning = true
-        repeat {
-            rescanRequested = false
-            await scanOnce(skippingCloudRootID: skippingCloudRootID)
-        } while rescanRequested
-        isScanning = false
+    func rescan(skippingCloudRootID: UUID?) async {
+        await cloudSync.runRescan(
+            skippingCloudRootID: skippingCloudRootID,
+            onScanningChanged: { [weak self] scanning in
+                self?.isScanning = scanning
+            },
+            scanOnce: { [weak self] skipIDs in
+                await self?.scanOnce(skippingCloudRootIDs: skipIDs)
+            }
+        )
     }
 
     private func sortedByTitle(_ list: [Track]) -> [Track] {
         list.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
 
-    private func scanOnce(skippingCloudRootID: UUID? = nil) async {
+    private func scanOnce(skippingCloudRootIDs: Set<UUID> = []) async {
         scanProgress = (0, 0)
-        if skippingCloudRootID == nil, let cloudProber {
+        if skippingCloudRootIDs.isEmpty, let cloudProber {
             await cloudProber.clearSessionFailures()
         }
 
@@ -1683,20 +1700,20 @@ final class LibraryStore {
         var kept = tracks.filter { track in
             rootURLs[track.rootID] == nil && self.root(track.rootID)?.kind.isCloud != true
         }
-        var pending: [(root: LibraryRoot, url: URL, file: ScannedFile, old: Track?)] = []
+        let snapshottedRootIDs = Set(roots.map(\.id))
+        var pending: [LocalLibraryScanner.PendingItem] = []
         var removed = Set<String>()
         var cloudChanged = false
         var manifestChanged = false
         var progressiveDriveRoots: [LibraryRoot] = []
         let treeFetcher = cloudFetcher as? any CloudTreeProgressiveFetching
-        let progressiveDriveFetcher = cloudFetcher as? any GoogleDriveProgressiveFetching
         let providerAwareFetcher = cloudFetcher as? any CloudProviderPlaylistFetching
         let reread = rereadAll
         let syncNow = Date()
 
         for root in roots {
-            let existingTracks = tracks.filter { $0.rootID == root.id }
-            if let skippingCloudRootID, root.id == skippingCloudRootID {
+            let existingTracks = index.tracksByRoot[root.id] ?? []
+            if skippingCloudRootIDs.contains(root.id) {
                 kept.append(contentsOf: existingTracks)
                 continue
             }
@@ -1755,23 +1772,21 @@ final class LibraryStore {
             }
 
             guard let rootURL = rootURLs[root.id] else { continue }
-            let (scanned, manifests) = await Task.detached(priority: .userInitiated) {
-                (FolderScanner.scan(root: rootURL), FolderScanner.scanCloudManifests(root: rootURL))
-            }.value
+            let scannedRoot = await LocalLibraryScanner.scanRoot(rootURL)
             // A folder that cannot be listed, or a cloud/external folder that suddenly lists nothing,
             // is treated as temporarily unreadable: keep what we know rather than purge playlists.
-            guard let files = scanned, !(files.isEmpty && !existingTracks.isEmpty && root.kind == .picked) else {
+            guard let scannedRoot, !(scannedRoot.files.isEmpty && !existingTracks.isEmpty && root.kind == .picked) else {
                 kept.append(contentsOf: existingTracks)
                 continue
             }
             if let rootIndex = roots.firstIndex(where: { $0.id == root.id }),
-               reconcileLocalManifests(rootAt: rootIndex, rootURL: rootURL, manifests: manifests) {
+               reconcileLocalManifests(rootAt: rootIndex, rootURL: rootURL, manifests: scannedRoot.manifests) {
                 manifestChanged = true
             }
             let activeRoot = roots.first { $0.id == root.id } ?? root
             let existing = Dictionary(existingTracks.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
             var seen = Set<String>()
-            for file in files {
+            for file in scannedRoot.files {
                 if activeRoot.isExcluded(file.relativePath) { continue }
                 if file.isPlaceholder {
                     // Not downloaded from iCloud: keep a song we already know, ignore one we cannot read yet.
@@ -1783,7 +1798,7 @@ final class LibraryStore {
                    abs(old.modified.timeIntervalSince(file.modified)) < 0.001 {
                     kept.append(old)
                 } else {
-                    pending.append((activeRoot, rootURL, file, existing[file.relativePath]))
+                    pending.append(LocalLibraryScanner.PendingItem(root: activeRoot, rootURL: rootURL, file: file, old: existing[file.relativePath]))
                 }
             }
             removed.formUnion(existing.filter { !seen.contains($0.key) }.map(\.value.id))
@@ -1791,23 +1806,48 @@ final class LibraryStore {
 
         scanProgress = (0, pending.count)
         let now = Date()
-        let reader = self.reader
-        let artwork = self.artwork
-        for (index, item) in pending.enumerated() {
-            let url = FolderScanner.url(root: item.url, relativePath: item.file.relativePath)
-            // Tag reading and cover resizing both happen off the main actor.
-            let (metadata, artworkKey) = await Task.detached(priority: .userInitiated) { () -> (TrackMetadata, String?) in
-                let metadata = await reader.read(url)
-                return (metadata, metadata.artwork.flatMap { artwork.store($0) })
-            }.value
-            kept.append(makeTrack(root: item.root, file: item.file, metadata: metadata, artworkKey: artworkKey,
-                                  dateAdded: item.old?.dateAdded ?? now))
-            scanProgress = (index + 1, pending.count)
-            if (index + 1) % scanBatchSize == 0, index + 1 < pending.count {
-                // Publish progress: songs read so far plus the old records of changed files not reached yet.
-                let notReached = pending[(index + 1)...].compactMap(\.old)
-                publish(kept + notReached)
+        let baseKept = kept
+        let readOutputs = await LocalLibraryScanner.readPending(
+            pending,
+            reader: reader,
+            artwork: artwork,
+            batchSize: scanBatchSize,
+            onProgress: { [weak self] done, total in
+                self?.scanProgress = (done, total)
+            },
+            onBatch: { [weak self] completedSoFar, completedIndices in
+                guard let self else { return }
+                let readTracks = completedSoFar.map { output in
+                    self.makeTrack(
+                        root: output.root,
+                        file: output.file,
+                        metadata: output.metadata,
+                        artworkKey: output.artworkKey,
+                        dateAdded: output.oldDateAdded ?? now
+                    )
+                }
+                let notReached = pending.enumerated().compactMap { idx, item in
+                    completedIndices.contains(idx) ? nil : item.old
+                }
+                let concurrentlyAdded = self.tracks.filter { !snapshottedRootIDs.contains($0.rootID) }
+                self.publish(baseKept + readTracks + notReached + concurrentlyAdded, saveToDisk: false)
             }
+        )
+
+        for output in readOutputs {
+            kept.append(makeTrack(
+                root: output.root,
+                file: output.file,
+                metadata: output.metadata,
+                artworkKey: output.artworkKey,
+                dateAdded: output.oldDateAdded ?? now
+            ))
+        }
+
+        // Preserve tracks from any root added concurrently during this scan.
+        let concurrentlyAdded = tracks.filter { !snapshottedRootIDs.contains($0.rootID) }
+        if !concurrentlyAdded.isEmpty {
+            kept.append(contentsOf: concurrentlyAdded)
         }
 
         // A root or subfolder removed while we were reading must not come back as orphans.
@@ -1816,15 +1856,16 @@ final class LibraryStore {
             guard let activeRoot = rootsByID[track.rootID] else { return false }
             return !activeRoot.isExcluded(track.relativePath)
         }
-        removed = removed.filter { id in !final.contains { $0.id == id } }
+        removed.subtract(Set(final.map(\.id)))
         if reread { rereadAll = false }
         if !pending.isEmpty || !removed.isEmpty || final.count != tracks.count || cloudChanged {
-            publish(final)
+            publish(final, saveToDisk: true)
             forget(removed)
             let keys = Set(tracks.compactMap(\.artworkKey))
+            let artwork = self.artwork
             await Task.detached(priority: .utility) { artwork.prune(keeping: keys) }.value
         } else if reread || manifestChanged {
-            saveLibrary()
+            scheduleSaveLibrary()
         }
 
         if let appRoot = rootsByID[LibraryRoot.appFolderID], rootURLs[LibraryRoot.appFolderID] != nil {
@@ -1834,7 +1875,7 @@ final class LibraryStore {
                 .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             if !newlyDiscovered.isEmpty {
                 knownAppFolders.formUnion(newlyDiscovered)
-                saveLibrary()
+                scheduleSaveLibrary()
                 for folderName in newlyDiscovered {
                     let ids = tracks(under: LibraryRoot.appFolderID, path: folderName).map(\.id)
                     onFolderAdded?(folderName, ids)
@@ -1842,13 +1883,12 @@ final class LibraryStore {
             }
         }
 
-        if treeFetcher != nil || progressiveDriveFetcher != nil {
+        if let treeFetcher {
             for driveRoot in progressiveDriveRoots {
                 guard roots.contains(where: { $0.id == driveRoot.id }) else { continue }
                 await rescanProgressiveDriveRoot(
                     driveRoot,
                     treeFetcher: treeFetcher,
-                    legacyDriveFetcher: progressiveDriveFetcher,
                     syncNow: syncNow
                 )
             }
@@ -1952,25 +1992,19 @@ final class LibraryStore {
 
     private func rescanProgressiveDriveRoot(
         _ rootSnapshot: LibraryRoot,
-        treeFetcher: (any CloudTreeProgressiveFetching)?,
-        legacyDriveFetcher: (any GoogleDriveProgressiveFetching)?,
+        treeFetcher: any CloudTreeProgressiveFetching,
         syncNow: Date
     ) async {
-        driveCrawlTasks[rootSnapshot.id]?.cancel()
-        driveCrawlTasks[rootSnapshot.id] = nil
-        driveCrawlPriorities[rootSnapshot.id] = nil
+        cloudSync.cancelDriveTasks(for: rootSnapshot.id)
         cloudSyncProgress[rootSnapshot.id] = nil
 
         let source = rootSnapshot.sourceURL ?? rootSnapshot.remoteID ?? ""
         do {
-            let discovery: DriveFolderDiscovery
-            if let treeFetcher, let pid = rootSnapshot.resolvedProviderID, treeFetcher.supportsProgressiveTree(for: pid) {
-                discovery = try await treeFetcher.discoverTreeRoot(sourceURL: source, cookie: rootSnapshot.cookie, providerID: pid)
-            } else if let legacyDriveFetcher, rootSnapshot.kind == .cloudGoogleDrive {
-                discovery = try await legacyDriveFetcher.discoverGoogleDriveRoot(sourceURL: source, cookie: rootSnapshot.cookie)
-            } else {
+            guard let pid = rootSnapshot.resolvedProviderID,
+                  treeFetcher.supportsProgressiveTree(for: pid) else {
                 return
             }
+            let discovery = try await treeFetcher.discoverTreeRoot(sourceURL: source, cookie: rootSnapshot.cookie, providerID: pid)
             guard let rootIndex = roots.firstIndex(where: { $0.id == rootSnapshot.id }) else { return }
             cloudSyncErrors[rootSnapshot.id] = nil
             if roots[rootIndex].name.isEmpty, !discovery.rootTitle.isEmpty {
@@ -1980,7 +2014,7 @@ final class LibraryStore {
             if let single = discovery.singleFileResult {
                 roots[rootIndex].lastSynced = syncNow
                 knownDriveSubfolders[rootSnapshot.id] = nil
-                let existingTracks = tracks.filter { $0.rootID == rootSnapshot.id }
+                let existingTracks = index.tracksByRoot[rootSnapshot.id] ?? []
                 let existing = Dictionary(existingTracks.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
                 let (merged, didChange, migratedIDs) = Self.mergeCloudTracks(
                     root: roots[rootIndex],
@@ -1997,7 +2031,7 @@ final class LibraryStore {
                     publish(otherTracks + merged)
                     forget(dropped)
                 } else {
-                    saveLibrary()
+                    scheduleSaveLibrary()
                 }
                 return
             }
@@ -2017,11 +2051,11 @@ final class LibraryStore {
             }
 
             let priorityState = DriveCrawlPriorityState()
-            driveCrawlPriorities[rootSnapshot.id] = priorityState
+            cloudSync.setPriorityState(priorityState, for: rootSnapshot.id)
             cloudSyncProgress[rootSnapshot.id] = CloudSyncProgress(
                 foldersDone: 1,
                 foldersTotal: 1 + (knownDriveSubfolders[rootSnapshot.id]?.count ?? 0),
-                tracksLoaded: tracks.lazy.filter { $0.rootID == rootSnapshot.id }.count
+                tracksLoaded: trackCount(forRoot: rootSnapshot.id)
             )
             let rootID = rootSnapshot.id
             let providerID = discovery.providerID ?? rootSnapshot.resolvedProviderID
@@ -2033,13 +2067,12 @@ final class LibraryStore {
                     discovery: discovery,
                     cookie: rootSnapshot.cookie,
                     treeFetcher: treeFetcher,
-                    legacyDriveFetcher: legacyDriveFetcher,
                     priorityState: priorityState,
                     pruneDeletedOnSuccess: true,
                     notifyFolderQueueOnComplete: false
                 )
             }
-            driveCrawlTasks[rootID] = task
+            cloudSync.setDriveCrawlTask(task, for: rootID)
             await task.value
         } catch is CancellationError {
             cloudSyncProgress[rootSnapshot.id] = nil
@@ -2054,15 +2087,15 @@ final class LibraryStore {
         providerID: String?,
         discovery: DriveFolderDiscovery,
         cookie: String?,
-        treeFetcher: (any CloudTreeProgressiveFetching)?,
-        legacyDriveFetcher: (any GoogleDriveProgressiveFetching)?,
+        treeFetcher: any CloudTreeProgressiveFetching,
         priorityState: DriveCrawlPriorityState,
         pruneDeletedOnSuccess: Bool,
         notifyFolderQueueOnComplete: Bool
     ) async {
         defer {
-            driveCrawlTasks[rootID] = nil
-            driveCrawlPriorities[rootID] = nil
+            cloudSync.clearPendingDriveBatch(for: rootID)
+            cloudSync.setDriveCrawlTask(nil, for: rootID)
+            cloudSync.setPriorityState(nil, for: rootID)
             cloudSyncProgress[rootID] = nil
         }
 
@@ -2076,7 +2109,7 @@ final class LibraryStore {
             }
         }
 
-        let initialCount = tracks.lazy.filter { $0.rootID == rootID }.count
+        let initialCount = trackCount(forRoot: rootID)
         let tracker = DriveCrawlTracker(initialPaths: discovery.initialBatch.tracks.map(\.relativePath))
 
         do {
@@ -2088,9 +2121,17 @@ final class LibraryStore {
                     for item in batch.tracks {
                         tracker.crawledPaths.insert(item.relativePath)
                     }
-                    _ = store.mergeIncrementalCloudBatch(rootID: rootID, items: batch.tracks, now: Date())
+                    store.cloudSync.enqueueDriveBatch(
+                        rootID: rootID,
+                        folderPath: batch.folderPath,
+                        items: batch.tracks,
+                        priorityState: priorityState
+                    ) { [weak store] coalescedItems in
+                        guard let store else { return }
+                        _ = store.mergeIncrementalCloudBatch(rootID: rootID, items: coalescedItems, now: Date())
+                    }
                     let totalFolders = max(tracker.foldersDone, 1 + (store.knownDriveSubfolders[rootID]?.count ?? 0))
-                    let loadedCount = store.tracks.lazy.filter { $0.rootID == rootID }.count
+                    let loadedCount = max(store.trackCount(forRoot: rootID), tracker.crawledPaths.count)
                     store.cloudSyncProgress[rootID] = CloudSyncProgress(
                         foldersDone: tracker.foldersDone,
                         foldersTotal: totalFolders,
@@ -2099,24 +2140,17 @@ final class LibraryStore {
                 }
             }
 
-            let summary: DriveCrawlSummary
-            if let treeFetcher {
-                summary = try await treeFetcher.crawlTree(
-                    discovery: discovery,
-                    providerID: providerID,
-                    cookie: cookie,
-                    priorityState: priorityState,
-                    onBatch: batchHandler
-                )
-            } else if let legacyDriveFetcher {
-                summary = try await legacyDriveFetcher.crawlGoogleDriveTree(
-                    discovery: discovery,
-                    cookie: cookie,
-                    priorityState: priorityState,
-                    onBatch: batchHandler
-                )
-            } else {
-                return
+            let summary = try await treeFetcher.crawlTree(
+                discovery: discovery,
+                providerID: providerID,
+                cookie: cookie,
+                priorityState: priorityState,
+                onBatch: batchHandler
+            )
+
+            // Flush any buffered subfolder tracks before completing or pruning.
+            cloudSync.flushDriveBatch(for: rootID) { [weak self] coalescedItems in
+                _ = self?.mergeIncrementalCloudBatch(rootID: rootID, items: coalescedItems, now: Date())
             }
 
             guard !Task.isCancelled, let rootIndex = roots.firstIndex(where: { $0.id == rootID }) else { return }
@@ -2126,19 +2160,24 @@ final class LibraryStore {
                 if pruneDeletedOnSuccess {
                     pruneTracks(forRoot: rootID, keepingPaths: tracker.crawledPaths)
                 } else {
-                    saveLibrary()
+                    scheduleSaveLibrary()
                 }
             } else {
-                saveLibrary()
+                scheduleSaveLibrary()
             }
 
-            let finalCount = tracks.lazy.filter { $0.rootID == rootID }.count
+            let finalCount = trackCount(forRoot: rootID)
             if notifyFolderQueueOnComplete, finalCount > initialCount {
                 onFolderAdded?(roots[rootIndex].name, tracks(under: rootID, path: "").map(\.id))
             }
             await populateMissingCloudArtwork(forRoot: rootID)
         } catch {
-            // Cancelled or failed mid-crawl: keep tracks discovered so far without pruning.
+            // Failed mid-crawl (not cancelled): flush any already-fetched subfolder tracks before defer clears the buffer.
+            if !Task.isCancelled {
+                cloudSync.flushDriveBatch(for: rootID) { [weak self] coalescedItems in
+                    _ = self?.mergeIncrementalCloudBatch(rootID: rootID, items: coalescedItems, now: Date())
+                }
+            }
         }
     }
 
@@ -2174,7 +2213,7 @@ final class LibraryStore {
     @discardableResult
     private func mergeIncrementalCloudBatch(rootID: UUID, items: [CloudTrackInfo], now: Date) -> Bool {
         guard !items.isEmpty, let activeRoot = self.root(rootID) else { return false }
-        let existingRootTracks = tracks.filter { $0.rootID == rootID }
+        let existingRootTracks = index.tracksByRoot[rootID] ?? []
         let existingByPath = Dictionary(existingRootTracks.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
         let (mergedBatch, changed, migratedIDs, consumedOldIDs) = Self.mergeCloudTracksDetailed(
             root: activeRoot,
@@ -2193,10 +2232,10 @@ final class LibraryStore {
     }
 
     private func pruneTracks(forRoot rootID: UUID, keepingPaths: Set<String>) {
-        let rootTracks = tracks.filter { $0.rootID == rootID }
+        let rootTracks = index.tracksByRoot[rootID] ?? []
         let droppedIDs = Set(rootTracks.filter { !keepingPaths.contains($0.relativePath) }.map(\.id))
         guard !droppedIDs.isEmpty else {
-            saveLibrary()
+            scheduleSaveLibrary()
             return
         }
         let remaining = tracks.filter { !droppedIDs.contains($0.id) }
@@ -2209,28 +2248,8 @@ final class LibraryStore {
 
     private func remapTrackIDs(_ map: [String: String]) {
         guard !map.isEmpty else { return }
-        var playlistsChanged = false
+        playlistStore.remapTracks(map)
         var libraryChanged = false
-        for idx in playlists.indices {
-            let updated = playlists[idx].trackIDs.map { map[$0] ?? $0 }
-            if updated != playlists[idx].trackIDs {
-                playlists[idx].trackIDs = updated
-                playlistsChanged = true
-            }
-        }
-        var newFavs = Set<String>()
-        for id in favourites {
-            newFavs.insert(map[id] ?? id)
-        }
-        if newFavs != favourites {
-            favourites = newFavs
-            playlistsChanged = true
-        }
-        let newFavOrder = favouritesOrder.map { map[$0] ?? $0 }
-        if newFavOrder != favouritesOrder {
-            favouritesOrder = newFavOrder
-            playlistsChanged = true
-        }
         for (oldID, newID) in map where oldID != newID {
             if var ov = metadataOverrides.removeValue(forKey: oldID), metadataOverrides[newID] == nil {
                 if ov.artist == "Google Drive" {
@@ -2251,19 +2270,17 @@ final class LibraryStore {
                 }
             }
         }
-        if playlistsChanged { savePlaylists() }
-        if libraryChanged { saveLibrary() }
+        if libraryChanged { scheduleSaveLibrary() }
         onTracksRemapped?(map)
     }
 
-    private func publish(_ list: [Track]) {
+    private func publish(_ list: [Track], saveToDisk: Bool = true) {
         let rootsByID = Dictionary(uniqueKeysWithValues: roots.map { ($0.id, $0) })
         let filtered = list.filter { track in
             guard let activeRoot = rootsByID[track.rootID] else { return false }
             return !activeRoot.isExcluded(track.relativePath)
         }.map { applyOverride(to: $0) }
-        tracks = sortedByTitle(filtered)
-        saveLibrary()
+        commitTracks(sortedByTitle(filtered), save: saveToDisk)
     }
 
     private func applyOverride(to track: Track) -> Track {
@@ -2472,11 +2489,11 @@ final class LibraryStore {
     }
 
     private func populateMissingCloudArtwork(forRoot rootID: UUID?) async {
-        let targets = tracks.filter { track in
+        let candidateTracks = rootID.flatMap { index.tracksByRoot[$0] } ?? tracks
+        let targets = candidateTracks.filter { track in
             track.isCloud
                 && track.artworkKey == nil
                 && track.remoteArtworkURL != nil
-                && (rootID == nil || track.rootID == rootID)
         }
         guard !targets.isEmpty else { return }
 
@@ -2544,38 +2561,18 @@ final class LibraryStore {
     /// Removes vanished tracks from playlists and favourites and tells the player.
     private func forget(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }
-        for index in playlists.indices { playlists[index].trackIDs.removeAll { ids.contains($0) } }
-        favourites.subtract(ids)
-        favouritesOrder.removeAll { ids.contains($0) }
+        playlistStore.forgetTracks(ids)
         for id in ids { metadataOverrides.removeValue(forKey: id) }
         for key in folderOrders.keys {
             folderOrders[key]?.customTrackIDs.removeAll { ids.contains($0) }
         }
-        savePlaylists()
         onTracksRemoved?(ids)
     }
 
     // MARK: Lookup
 
-    private func rebuildIndex() {
-        byID = Dictionary(tracks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var groups: [String: [Track]] = [:]
-        for track in tracks { groups["\(track.albumArtist)\u{1F}\(track.album)", default: []].append(track) }
-        albums = groups.map { key, members in
-            let sorted = members.sorted {
-                ($0.discNumber ?? 1, $0.trackNumber ?? Int.max, $0.title) < ($1.discNumber ?? 1, $1.trackNumber ?? Int.max, $1.title)
-            }
-            return Album(id: key, title: sorted[0].album, artist: sorted[0].albumArtist, trackIDs: sorted.map(\.id),
-                         artworkKey: sorted.lazy.compactMap(\.artworkKey).first)
-        }.sorted {
-            let order = $0.title.localizedStandardCompare($1.title)
-            return order == .orderedSame ? $0.artist < $1.artist : order == .orderedAscending
-        }
-        artists = Set(tracks.map(\.artist)).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-    }
-
-    func track(_ id: String) -> Track? { byID[id] ?? ephemeralTracks[id] }
-    func tracks(_ ids: [String]) -> [Track] { ids.compactMap { byID[$0] } }
+    func track(_ id: String) -> Track? { index.byID[id] ?? ephemeralTracks[id] }
+    func tracks(_ ids: [String]) -> [Track] { ids.compactMap { index.byID[$0] } }
 
     func registerEphemeralTracks(_ items: [Track]) {
         guard !items.isEmpty else { return }
@@ -2590,7 +2587,7 @@ final class LibraryStore {
             }
         }
         if changed {
-            saveLibrary()
+            scheduleSaveLibrary()
         }
     }
 
@@ -2601,7 +2598,7 @@ final class LibraryStore {
         for key in staleKeys {
             ephemeralTracks.removeValue(forKey: key)
         }
-        saveLibrary()
+        scheduleSaveLibrary()
     }
 
     var defaultLocalSaveDirectory: URL { documentsURL }
@@ -2669,10 +2666,12 @@ final class LibraryStore {
     }
 
     func albums(byArtist artist: String) -> [Album] {
-        albums.filter { album in album.artist == artist || album.trackIDs.contains { byID[$0]?.artist == artist } }
+        index.albums(byArtist: artist)
     }
 
-    func tracks(byArtist artist: String) -> [Track] { tracks.filter { $0.artist == artist } }
+    func tracks(byArtist artist: String) -> [Track] {
+        index.tracks(byArtist: artist)
+    }
 
     // MARK: Metadata editing & search
 
@@ -2685,8 +2684,8 @@ final class LibraryStore {
         genre: String,
         artworkData: Data? = nil
     ) -> Track? {
-        guard let index = tracks.firstIndex(where: { $0.id == id }) else { return nil }
-        let existing = tracks[index]
+        guard let trackIndex = tracks.firstIndex(where: { $0.id == id }) else { return nil }
+        let existing = tracks[trackIndex]
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanAlbum = album.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2718,8 +2717,9 @@ final class LibraryStore {
             updated.artworkKey = newArtworkKey
         }
         updated.metadataOrigin = .userOverride
-        tracks[index] = updated
-        saveLibrary()
+        var updatedTracks = tracks
+        updatedTracks[trackIndex] = updated
+        commitTracks(updatedTracks, save: true)
         onTrackUpdated?(updated)
 
         if !updated.isCloud, let fileURL = url(for: updated) {
@@ -2730,7 +2730,7 @@ final class LibraryStore {
                 genre: cleanGenre,
                 artworkData: artworkData
             )
-            Task.detached(priority: .utility) { [weak self] in
+            enqueueTagWrite { [weak self] in
                 let wrote = await AudioTagWriter.write(payload, to: fileURL)
                 if wrote,
                    let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
@@ -2769,8 +2769,8 @@ final class LibraryStore {
         var pendingFileWrites: [(id: String, url: URL)] = []
 
         for id in uniqueIDs {
-            guard let index = indexByID[id] else { continue }
-            let existing = updatedTracks[index]
+            guard let trackIndex = indexByID[id] else { continue }
+            let existing = updatedTracks[trackIndex]
             guard !existing.isEphemeral else { continue }
 
             var override = metadataOverrides[id] ?? TrackMetadataOverride()
@@ -2786,7 +2786,7 @@ final class LibraryStore {
             }
             updated.metadataOrigin = .userOverride
             metadataOverrides[id] = override
-            updatedTracks[index] = updated
+            updatedTracks[trackIndex] = updated
             changedTracks.append(updated)
 
             if !updated.isCloud, let fileURL = url(for: updated) {
@@ -2795,8 +2795,7 @@ final class LibraryStore {
         }
 
         guard !changedTracks.isEmpty else { return 0 }
-        tracks = updatedTracks
-        saveLibrary()
+        commitTracks(updatedTracks, save: true)
         for track in changedTracks {
             onTrackUpdated?(track)
         }
@@ -2810,7 +2809,7 @@ final class LibraryStore {
                 artworkData: nil,
                 albumArtist: resolvedArtist
             )
-            Task.detached(priority: .utility) { [weak self] in
+            enqueueTagWrite { [weak self] in
                 var statsUpdates: [(id: String, size: Int64, modified: Date)] = []
                 for item in pendingFileWrites {
                     let wrote = await AudioTagWriter.write(payload, to: item.url)
@@ -2834,8 +2833,7 @@ final class LibraryStore {
                         }
                     }
                     if touched {
-                        self.tracks = current
-                        self.saveLibrary()
+                        self.commitTracks(current, save: true)
                     }
                 }
             }
@@ -2866,9 +2864,9 @@ final class LibraryStore {
     private func enqueueCloudProbes(forRoot rootID: UUID? = nil, folderPath: String? = nil) {
         guard let cloudProber else { return }
         let normFolder = folderPath.map { LibraryRoot.normalizeFolderPath($0) }
+        let candidateTracks = rootID.flatMap { index.tracksByRoot[$0] } ?? tracks
         var items: [(track: Track, root: LibraryRoot?)] = []
-        for track in tracks where isFileEmbeddedCloudTrack(track) && track.effectiveMetadataOrigin == .filenameFallback {
-            if let rootID, track.rootID != rootID { continue }
+        for track in candidateTracks where isFileEmbeddedCloudTrack(track) && track.effectiveMetadataOrigin == .filenameFallback {
             if let normFolder, LibraryRoot.normalizeFolderPath(track.folderPath) != normFolder { continue }
             items.append((track, root(track.rootID)))
         }
@@ -2881,122 +2879,161 @@ final class LibraryStore {
     /// Enriches a cached `fileEmbedded` cloud track from the downloaded audio file's embedded tags and artwork,
     /// without overwriting any user-authored `TrackMetadataOverride`.
     func enrichCachedCloudTrack(_ trackID: String, cachedURL: URL) async {
-        guard let initial = tracks.first(where: { $0.id == trackID }),
+        guard let initial = index.byID[trackID],
               isFileEmbeddedCloudTrack(initial),
               FileManager.default.fileExists(atPath: cachedURL.path) else {
             return
         }
 
-        let meta = await reader.read(cachedURL)
-        let fileAttrs = try? FileManager.default.attributesOfItem(atPath: cachedURL.path)
-        let cachedSize = (fileAttrs?[.size] as? NSNumber)?.int64Value ?? 0
-        applyEnrichedMetadata(
-            meta,
-            to: trackID,
-            fileSize: cachedSize > 0 ? cachedSize : nil,
-            remoteFileSize: cachedSize > 0 ? cachedSize : nil,
-            markAsEmbeddedWhenEmpty: true
-        )
+        let reader = self.reader
+        let artwork = self.artwork
+        let hasOverrideArtwork = metadataOverrides[trackID]?.artworkKey != nil
+        let (meta, cachedSize, preStoredKey) = await Task.detached(priority: .utility) { () -> (TrackMetadata, Int64, String?) in
+            let meta = await reader.read(cachedURL)
+            let fileAttrs = try? FileManager.default.attributesOfItem(atPath: cachedURL.path)
+            let size = (fileAttrs?[.size] as? NSNumber)?.int64Value ?? 0
+            let key: String?
+            if !hasOverrideArtwork, let artData = meta.artwork, !artData.isEmpty {
+                key = artwork.store(artData)
+            } else {
+                key = nil
+            }
+            return (meta, size, key)
+        }.value
+
+        applyEnrichedMetadataBatch([
+            CloudSyncCoordinator.PendingProbeUpdate(
+                trackID: trackID,
+                metadata: meta,
+                preStoredArtworkKey: preStoredKey,
+                fileSize: cachedSize > 0 ? cachedSize : nil,
+                remoteFileSize: cachedSize > 0 ? cachedSize : nil,
+                markAsEmbeddedWhenEmpty: true
+            )
+        ])
     }
 
     /// Enriches a `fileEmbedded` cloud track from chunk 0 (initial 2 MB) during progressive streaming.
     func enrichCloudTrackFromInitialData(_ trackID: String, data: Data) async {
         guard !data.isEmpty,
-              let initial = tracks.first(where: { $0.id == trackID }),
+              let initial = index.byID[trackID],
               isFileEmbeddedCloudTrack(initial) else {
             return
         }
-        let meta = await AudioHeaderParser.parse(data: data)
+        let artwork = self.artwork
+        let hasOverrideArtwork = metadataOverrides[trackID]?.artworkKey != nil
+        let (meta, preStoredKey) = await Task.detached(priority: .utility) { () -> (TrackMetadata, String?) in
+            let meta = await AudioHeaderParser.parse(data: data)
+            guard CloudMetadataProber.hasUsefulMetadata(meta) else { return (meta, nil) }
+            let key: String?
+            if !hasOverrideArtwork, let artData = meta.artwork, !artData.isEmpty {
+                key = artwork.store(artData)
+            } else {
+                key = nil
+            }
+            return (meta, key)
+        }.value
         guard CloudMetadataProber.hasUsefulMetadata(meta) else { return }
-        applyEnrichedMetadata(
-            meta,
-            to: trackID,
-            fileSize: nil,
-            remoteFileSize: nil,
-            markAsEmbeddedWhenEmpty: false
-        )
+
+        applyEnrichedMetadataBatch([
+            CloudSyncCoordinator.PendingProbeUpdate(
+                trackID: trackID,
+                metadata: meta,
+                preStoredArtworkKey: preStoredKey,
+                fileSize: nil,
+                remoteFileSize: nil,
+                markAsEmbeddedWhenEmpty: false
+            )
+        ])
     }
 
-    private func applyEnrichedMetadata(
-        _ meta: TrackMetadata,
-        to trackID: String,
-        fileSize: Int64?,
-        remoteFileSize: Int64?,
-        markAsEmbeddedWhenEmpty: Bool
-    ) {
-        guard let index = tracks.firstIndex(where: { $0.id == trackID }) else { return }
-        let current = tracks[index]
-        guard isFileEmbeddedCloudTrack(current) else { return }
-        let ov = metadataOverrides[trackID]
-        var updated = current
+    private func applyEnrichedMetadataBatch(_ updates: [CloudSyncCoordinator.PendingProbeUpdate]) {
+        guard !updates.isEmpty else { return }
+        var updatedTracks = tracks
+        let indexByID = Dictionary(updatedTracks.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        var changedTracks: [Track] = []
 
-        if ov?.title == nil, let title = meta.title, !title.isEmpty {
-            updated.title = title
-        }
-        if ov?.artist == nil, let artist = meta.artist, !artist.isEmpty {
-            updated.artist = artist
-            if let albumArtist = meta.albumArtist, !albumArtist.isEmpty {
+        for item in updates {
+            guard let trackIndex = indexByID[item.trackID] else { continue }
+            let current = updatedTracks[trackIndex]
+            guard isFileEmbeddedCloudTrack(current) else { continue }
+            let ov = metadataOverrides[item.trackID]
+            let meta = item.metadata
+            var updated = current
+
+            if ov?.title == nil, let title = meta.title, !title.isEmpty {
+                updated.title = title
+            }
+            if ov?.artist == nil, let artist = meta.artist, !artist.isEmpty {
+                updated.artist = artist
+                if let albumArtist = meta.albumArtist, !albumArtist.isEmpty {
+                    updated.albumArtist = albumArtist
+                } else {
+                    updated.albumArtist = artist
+                }
+            } else if ov?.artist == nil, let albumArtist = meta.albumArtist, !albumArtist.isEmpty {
                 updated.albumArtist = albumArtist
-            } else {
-                updated.albumArtist = artist
             }
-        } else if ov?.artist == nil, let albumArtist = meta.albumArtist, !albumArtist.isEmpty {
-            updated.albumArtist = albumArtist
-        }
-        if ov?.album == nil, let album = meta.album, !album.isEmpty {
-            updated.album = album
-        }
-        if ov?.genre == nil, let genre = meta.genre, !genre.isEmpty {
-            updated.genre = genre
-        }
-        if let trackNumber = meta.trackNumber, trackNumber > 0 {
-            updated.trackNumber = trackNumber
-        }
-        if let discNumber = meta.discNumber, discNumber > 0 {
-            updated.discNumber = discNumber
-        }
-        if meta.duration > 0 {
-            updated.duration = meta.duration
-        }
-        if meta.lyrics != nil {
-            updated.hasEmbeddedLyrics = true
-        }
-        if let fileSize, fileSize > 0 {
-            updated.fileSize = fileSize
-        }
-        if let remoteFileSize, remoteFileSize > 0, updated.remoteFileSize == nil {
-            updated.remoteFileSize = remoteFileSize
-        }
-        if ov?.artworkKey == nil,
-           let artData = meta.artwork,
-           !artData.isEmpty,
-           let storedKey = artwork.store(artData) {
-            updated.artworkKey = storedKey
-        }
+            if ov?.album == nil, let album = meta.album, !album.isEmpty {
+                updated.album = album
+            }
+            if ov?.genre == nil, let genre = meta.genre, !genre.isEmpty {
+                updated.genre = genre
+            }
+            if let trackNumber = meta.trackNumber, trackNumber > 0 {
+                updated.trackNumber = trackNumber
+            }
+            if let discNumber = meta.discNumber, discNumber > 0 {
+                updated.discNumber = discNumber
+            }
+            if meta.duration > 0 {
+                updated.duration = meta.duration
+            }
+            if meta.lyrics != nil {
+                updated.hasEmbeddedLyrics = true
+            }
+            if let fileSize = item.fileSize, fileSize > 0 {
+                updated.fileSize = fileSize
+            }
+            if let remoteFileSize = item.remoteFileSize, remoteFileSize > 0, updated.remoteFileSize == nil {
+                updated.remoteFileSize = remoteFileSize
+            }
+            if ov?.artworkKey == nil, let storedKey = item.preStoredArtworkKey {
+                updated.artworkKey = storedKey
+            }
 
-        if CloudMetadataProber.hasUsefulMetadata(meta) || markAsEmbeddedWhenEmpty {
-            if let ov, !ov.isEmpty {
-                updated.metadataOrigin = .userOverride
-            } else {
-                updated.metadataOrigin = .embeddedTags
+            if CloudMetadataProber.hasUsefulMetadata(meta) || item.markAsEmbeddedWhenEmpty {
+                if let ov, !ov.isEmpty {
+                    updated.metadataOrigin = .userOverride
+                } else {
+                    updated.metadataOrigin = .embeddedTags
+                }
+            }
+
+            if updated != current {
+                updatedTracks[trackIndex] = updated
+                changedTracks.append(updated)
             }
         }
 
-        guard updated != current else { return }
-        tracks[index] = updated
-        saveLibrary()
-        onTrackUpdated?(updated)
+        guard !changedTracks.isEmpty else { return }
+        commitTracks(updatedTracks, save: true)
+        for track in changedTracks {
+            onTrackUpdated?(track)
+        }
     }
 
     private func syncFileStatsAfterTagWrite(id: String, fileSize: Int64, modified: Date) {
-        guard let index = tracks.firstIndex(where: { $0.id == id }) else { return }
-        tracks[index].fileSize = fileSize
-        tracks[index].modified = modified
-        saveLibrary()
+        guard let trackIndex = tracks.firstIndex(where: { $0.id == id }) else { return }
+        var updatedTracks = tracks
+        updatedTracks[trackIndex].fileSize = fileSize
+        updatedTracks[trackIndex].modified = modified
+        commitTracks(updatedTracks, save: true)
     }
 
-    private func usesFlatCloudListing(root: LibraryRoot, rootTracks: [Track]) -> Bool {
+    private func usesFlatCloudListing(root: LibraryRoot) -> Bool {
         guard root.kind.isCloud else { return false }
+        let rootTracks = index.tracksByRoot[root.id] ?? []
         switch root.kind {
         case .cloudExtension:
             if let provider = provider(for: root), provider.supportsTree {
@@ -3026,51 +3063,25 @@ final class LibraryStore {
 
     /// Direct children of a folder: subfolder names, then the songs in it.
     func folderContents(root: UUID, path: String) -> (folders: [String], tracks: [Track]) {
-        let normPath = LibraryRoot.normalizeFolderPath(path)
         let rootObj = self.root(root)
-        let rootTracks = tracks.filter { $0.rootID == root }
-        if normPath.isEmpty, let rootObj, usesFlatCloudListing(root: rootObj, rootTracks: rootTracks) {
-            let direct = rootTracks
-                .sorted { $0.fileName.localizedStandardCompare($1.fileName) == .orderedAscending }
-            return ([], direct)
-        }
-        let prefix = normPath.isEmpty ? "" : normPath + "/"
-        var folders = Set<String>()
-        var direct: [Track] = []
-        for track in rootTracks where track.relativePath.hasPrefix(prefix) {
-            let rest = track.relativePath.dropFirst(prefix.count)
-            if let slash = rest.firstIndex(of: "/") {
-                folders.insert(String(rest[..<slash]))
-            } else {
-                direct.append(track)
-            }
-        }
-        if let known = knownDriveSubfolders[root] {
-            for sub in known.values where sub.relativePath.hasPrefix(prefix) {
-                if let rootObj, rootObj.isExcluded(sub.relativePath) { continue }
-                let rest = sub.relativePath.dropFirst(prefix.count)
-                guard !rest.isEmpty else { continue }
-                if let slash = rest.firstIndex(of: "/") {
-                    folders.insert(String(rest[..<slash]))
-                } else {
-                    folders.insert(String(rest))
-                }
-            }
-        }
-        return (folders.sorted { $0.localizedStandardCompare($1) == .orderedAscending },
-                direct.sorted { $0.fileName.localizedStandardCompare($1.fileName) == .orderedAscending })
+        let isFlat = rootObj.map { usesFlatCloudListing(root: $0) } ?? false
+        return index.folderContents(
+            rootID: root,
+            path: path,
+            knownSubfolders: knownDriveSubfolders[root],
+            root: rootObj,
+            isFlatCloud: isFlat
+        )
     }
 
     /// Every song in a folder and its subfolders, in path order.
     func tracks(under root: UUID, path: String) -> [Track] {
-        let prefix = path.isEmpty ? "" : path + "/"
-        return tracks.filter { $0.rootID == root && $0.relativePath.hasPrefix(prefix) }
-            .sorted { $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending }
+        index.tracks(under: root, path: path)
     }
 
     // MARK: Folder sorting & custom reordering
 
-    static func folderKey(rootID: UUID, path: String) -> String {
+    nonisolated static func folderKey(rootID: UUID, path: String) -> String {
         "\(rootID.uuidString)::\(LibraryRoot.normalizeFolderPath(path))"
     }
 
@@ -3083,47 +3094,37 @@ final class LibraryStore {
         var state = folderOrders[key] ?? FolderOrderState()
         state.sortOrder = order
         folderOrders[key] = state
-        saveLibrary()
+        scheduleSaveLibrary()
     }
 
     func orderedFolderTracks(root: UUID, path: String, history: PlayHistoryStore? = nil) -> [Track] {
-        let direct = folderContents(root: root, path: path).tracks
-        let key = Self.folderKey(rootID: root, path: path)
-        let state = folderOrders[key] ?? FolderOrderState()
-        switch state.sortOrder {
-        case .custom:
-            guard !state.customTrackIDs.isEmpty else { return direct }
-            let byTrackID = Dictionary(direct.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            var ordered: [Track] = []
-            var seen = Set<String>()
-            for id in state.customTrackIDs {
-                if let track = byTrackID[id], seen.insert(id).inserted {
-                    ordered.append(track)
-                }
-            }
-            for track in direct where !seen.contains(track.id) {
-                ordered.append(track)
-            }
-            return ordered
-        default:
-            return TrackSorter.sort(
-                direct,
-                by: state.sortOrder,
-                playCount: { history?.count(for: $0) ?? 0 },
-                lastPlayed: { history?.lastPlayed(for: $0) }
-            )
-        }
+        let rootObj = self.root(root)
+        let isFlat = rootObj.map { usesFlatCloudListing(root: $0) } ?? false
+        return index.orderedFolderTracks(
+            rootID: root,
+            path: path,
+            folderOrders: folderOrders,
+            knownSubfolders: knownDriveSubfolders[root],
+            root: rootObj,
+            isFlatCloud: isFlat,
+            playCount: { history?.count(for: $0) ?? 0 },
+            lastPlayed: { history?.lastPlayed(for: $0) }
+        )
     }
 
     func orderedTracks(under root: UUID, path: String, history: PlayHistoryStore? = nil) -> [Track] {
-        let direct = orderedFolderTracks(root: root, path: path, history: history)
-        let subfolders = folderContents(root: root, path: path).folders
-        var result = direct
-        for child in subfolders {
-            let childPath = path.isEmpty ? child : "\(path)/\(child)"
-            result.append(contentsOf: orderedTracks(under: root, path: childPath, history: history))
-        }
-        return result
+        let rootObj = self.root(root)
+        let isFlat = rootObj.map { usesFlatCloudListing(root: $0) } ?? false
+        return index.orderedTracks(
+            under: root,
+            path: path,
+            folderOrders: folderOrders,
+            knownSubfolders: knownDriveSubfolders[root],
+            root: rootObj,
+            isFlatCloud: isFlat,
+            playCount: { history?.count(for: $0) ?? 0 },
+            lastPlayed: { history?.lastPlayed(for: $0) }
+        )
     }
 
     func moveFolderTracks(root: UUID, path: String, currentTrackIDs: [String], from source: IndexSet, to destination: Int) {
@@ -3131,158 +3132,65 @@ final class LibraryStore {
         reordered.move(fromOffsets: source, toOffset: destination)
         let key = Self.folderKey(rootID: root, path: path)
         folderOrders[key] = FolderOrderState(sortOrder: .custom, customTrackIDs: reordered)
-        saveLibrary()
+        scheduleSaveLibrary()
     }
 
     func search(_ query: String, field: SearchField = .keyword) -> [Track] {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return [] }
-        switch field {
-        case .keyword:
-            return tracks.filter {
-                $0.title.localizedStandardContains(needle)
-                    || $0.artist.localizedStandardContains(needle)
-                    || $0.album.localizedStandardContains(needle)
-                    || $0.displayGenre.localizedStandardContains(needle)
-            }
-        case .artist:
-            return tracks.filter {
-                $0.artist.compare(needle, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
-            }
-        case .album:
-            return tracks.filter {
-                $0.album.compare(needle, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
-            }
-        case .genre:
-            return tracks.filter {
-                $0.displayGenre.compare(needle, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
-            }
-        }
+        index.search(query, field: field, in: tracks)
     }
 
-    // MARK: Favourites and playlists
+    // MARK: Favourites and playlists (forwarded to PlaylistStore)
 
-    func isFavourite(_ id: String) -> Bool { favourites.contains(id) }
+    func isFavourite(_ id: String) -> Bool {
+        playlistStore.isFavourite(id)
+    }
 
     func toggleFavourite(_ id: String) {
-        if favourites.contains(id) {
-            favourites.remove(id)
-            favouritesOrder.removeAll { $0 == id }
-        } else {
-            favourites.insert(id)
-            if !favouritesOrder.contains(id) {
-                favouritesOrder.append(id)
-            }
-        }
-        savePlaylists()
+        playlistStore.toggleFavourite(id)
     }
 
     func orderedFavourites(history: PlayHistoryStore? = nil) -> [Track] {
-        let favTracks = tracks.filter { favourites.contains($0.id) }
-        switch favouritesSortOrder {
-        case .custom:
-            guard !favouritesOrder.isEmpty else { return favTracks }
-            let map = Dictionary(favTracks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            var ordered: [Track] = []
-            var seen = Set<String>()
-            for id in favouritesOrder {
-                if let t = map[id], seen.insert(id).inserted { ordered.append(t) }
-            }
-            for t in favTracks where !seen.contains(t.id) { ordered.append(t) }
-            return ordered
-        default:
-            return TrackSorter.sort(
-                favTracks,
-                by: favouritesSortOrder,
-                playCount: { history?.count(for: $0) ?? 0 },
-                lastPlayed: { history?.lastPlayed(for: $0) }
-            )
-        }
+        playlistStore.orderedFavourites(tracksByID: index.byID, history: history)
     }
 
     func sortFavourites(by order: TrackSortOrder, history: PlayHistoryStore? = nil) {
-        if order != .custom {
-            favouritesOrder = orderedFavourites(history: nil).map(\.id)
-        }
-        favouritesSortOrder = order
-        if order != .custom {
-            favouritesOrder = TrackSorter.sort(
-                tracks.filter { favourites.contains($0.id) },
-                by: order,
-                playCount: { history?.count(for: $0) ?? 0 },
-                lastPlayed: { history?.lastPlayed(for: $0) }
-            ).map(\.id)
-        }
-        savePlaylists()
+        playlistStore.sortFavourites(by: order, tracksByID: index.byID, history: history)
     }
 
     func moveFavourites(currentTrackIDs: [String], from source: IndexSet, to destination: Int) {
-        var reordered = currentTrackIDs
-        reordered.move(fromOffsets: source, toOffset: destination)
-        favouritesOrder = reordered
-        favouritesSortOrder = .custom
-        savePlaylists()
+        playlistStore.moveFavourites(currentTrackIDs: currentTrackIDs, from: source, to: destination)
     }
 
     @discardableResult
     func createPlaylist(name: String) -> UUID {
-        let playlist = Playlist(id: UUID(), name: name, trackIDs: [])
-        playlists.append(playlist)
-        savePlaylists()
-        return playlist.id
+        playlistStore.createPlaylist(name: name)
     }
 
-    private func updatePlaylist(_ id: UUID, _ body: (inout Playlist) -> Void) {
-        guard let index = playlists.firstIndex(where: { $0.id == id }) else { return }
-        body(&playlists[index])
-        savePlaylists()
+    func renamePlaylist(_ id: UUID, to name: String) {
+        playlistStore.renamePlaylist(id, to: name)
     }
-
-    func renamePlaylist(_ id: UUID, to name: String) { updatePlaylist(id) { $0.name = name } }
 
     func deletePlaylist(_ id: UUID) {
-        playlists.removeAll { $0.id == id }
-        savePlaylists()
+        playlistStore.deletePlaylist(id)
     }
 
-    func add(_ ids: [String], toPlaylist id: UUID) { updatePlaylist(id) { $0.trackIDs.append(contentsOf: ids) } }
+    func add(_ ids: [String], toPlaylist id: UUID) {
+        playlistStore.add(ids, toPlaylist: id)
+    }
 
     func removeFromPlaylist(_ id: UUID, at offsets: IndexSet) {
-        updatePlaylist(id) { playlist in
-            for index in offsets.reversed() where playlist.trackIDs.indices.contains(index) { playlist.trackIDs.remove(at: index) }
-        }
+        playlistStore.removeFromPlaylist(id, at: offsets)
     }
 
     func restorePlaylistTracks(_ id: UUID, trackIDs: [String]) {
-        updatePlaylist(id) { playlist in
-            playlist.trackIDs = trackIDs
-        }
+        playlistStore.restorePlaylistTracks(id, trackIDs: trackIDs)
     }
 
     func sortPlaylist(_ id: UUID, by order: TrackSortOrder, history: PlayHistoryStore? = nil) {
-        updatePlaylist(id) { playlist in
-            if order != .custom {
-                let orderIndices = TrackSorter.sortedIndexOrder(
-                    for: playlist.trackIDs,
-                    tracksByID: byID,
-                    by: order,
-                    playCount: { history?.count(for: $0) ?? 0 },
-                    lastPlayed: { history?.lastPlayed(for: $0) }
-                )
-                playlist.trackIDs = orderIndices.map { playlist.trackIDs[$0] }
-            }
-            playlist.sortOrder = order
-        }
+        playlistStore.sortPlaylist(id, by: order, tracksByID: index.byID, history: history)
     }
 
     func movePlaylistTracks(_ id: UUID, from source: IndexSet, to destination: Int) {
-        updatePlaylist(id) { playlist in
-            let moved = source.filter { playlist.trackIDs.indices.contains($0) }.map { playlist.trackIDs[$0] }
-            var remaining = playlist.trackIDs.enumerated().filter { !source.contains($0.offset) }.map(\.element)
-            let insertAt = destination - source.filter { $0 < destination }.count
-            remaining.insert(contentsOf: moved, at: min(max(insertAt, 0), remaining.count))
-            playlist.trackIDs = remaining
-            playlist.sortOrder = .custom
-        }
+        playlistStore.movePlaylistTracks(id, from: source, to: destination)
     }
 }

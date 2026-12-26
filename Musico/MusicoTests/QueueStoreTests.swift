@@ -55,6 +55,7 @@ final class QueueStoreTests: XCTestCase {
         let second = store.addQueue(name: "Two")
         store.setActive(second)
         store.updateActive { $0.replace(with: ["a", "b"], startAt: 1); $0.position = 12 }
+        store.flushPersistence()
         let reloaded = QueueStore(directory: dir)
         XCTAssertEqual(reloaded.queues, store.queues)
         XCTAssertEqual(reloaded.activeID, second)
@@ -150,6 +151,7 @@ final class QueueStoreTests: XCTestCase {
         XCTAssertEqual(store.active.position, 42)
         XCTAssertEqual(store.queues.first { $0.id == second }?.trackIDs, ["l2", "l1"])
 
+        store.flushPersistence()
         let reloaded = QueueStore(directory: dir)
         XCTAssertEqual(reloaded.active.trackIDs, ["l1", "l2", "keep"])
         XCTAssertEqual(reloaded.queues.first { $0.id == second }?.trackIDs, ["l2", "l1"])
@@ -191,6 +193,7 @@ final class QueueStoreTests: XCTestCase {
         XCTAssertEqual(store.active.position, 42)
 
         // Persisted across reload.
+        store.flushPersistence()
         let reloaded = QueueStore(directory: dir)
         XCTAssertEqual(reloaded.queues.map(\.id), [first, second, third])
         XCTAssertEqual(reloaded.activeID, second)

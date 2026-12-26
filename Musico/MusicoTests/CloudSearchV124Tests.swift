@@ -648,6 +648,8 @@ final class CloudSearchV124Tests: XCTestCase {
         XCTAssertTrue(history.neverPlayed([eph1, eph2]).isEmpty)
 
         // Ephemeral track in active queue survives LibraryStore + QueueStore reload
+        library.flushPersistence()
+        player.flushPersistence()
         player.shutdown()
         let reloadedLib = LibraryStore(
             directory: stateDir,

@@ -56,7 +56,7 @@ struct DeletedQueueEntry: Sendable, Equatable {
 /// lock-screen controls, Now Playing info, sleep timer.
 @MainActor @Observable
 final class PlayerController {
-    private struct PlayerSettingsFile: Codable {
+    private struct PlayerSettingsFile: Codable, Sendable {
         var enabled: Bool = false
         var preamp: Float = 0
         var gains: [Float] = Array(repeating: 0, count: EQSettings.frequencies.count)
@@ -121,6 +121,8 @@ final class PlayerController {
     @ObservationIgnored private var markedRecent = false
     @ObservationIgnored private let engine: AudioEngine
     @ObservationIgnored private let settingsURL: URL
+    @ObservationIgnored private var settingsWriter: MainActorDebouncedWriter<PlayerSettingsFile>!
+    @ObservationIgnored private var nowPlayingArtworkTask: Task<Void, Never>?
     /// Whether the engine currently holds `currentTrack`'s file.
     @ObservationIgnored private var isLoaded = false
     @ObservationIgnored private var cloudLoadTask: Task<Void, Never>?
@@ -151,7 +153,8 @@ final class PlayerController {
     static let maxStreamRecoveryAttempts = 2
 
     init(library: LibraryStore, queues: QueueStore, history: PlayHistoryStore, engine: AudioEngine, settingsURL: URL,
-         cloudAudio: CloudAudioCache = .shared) {
+         cloudAudio: CloudAudioCache = .shared,
+         persistenceDelay: TimeInterval = Persistence.defaultDebounceDelay) {
         self.library = library
         self.queues = queues
         self.history = history
@@ -175,6 +178,19 @@ final class PlayerController {
             volume = 1.0
             preMuteVolume = 1.0
             isMuted = false
+        }
+        self.settingsWriter = MainActorDebouncedWriter(
+            url: settingsURL,
+            delay: persistenceDelay
+        ) { [unowned self] in
+            PlayerSettingsFile(
+                enabled: self.eq.enabled,
+                preamp: self.eq.preamp,
+                gains: self.eq.gains,
+                presetName: self.eq.presetName,
+                volume: self.volume,
+                isMuted: self.isMuted
+            )
         }
         engine.apply(eq)
         applyEffectiveVolume()
@@ -218,7 +234,10 @@ final class PlayerController {
 
     /// Detaches from the system. The app keeps one controller for its lifetime; tests create many.
     func shutdown() {
+        settingsWriter.flush()
         cancelCloudLoad()
+        nowPlayingArtworkTask?.cancel()
+        nowPlayingArtworkTask = nil
         ticker?.invalidate()
         ticker = nil
         sleepTask?.cancel()
@@ -854,6 +873,8 @@ final class PlayerController {
     private func clearPlayback() {
         wantsPlayback = false
         cancelCloudLoad()
+        nowPlayingArtworkTask?.cancel()
+        nowPlayingArtworkTask = nil
         engine.unload()
         isLoaded = false
         currentStreamExpiresAt = nil
@@ -891,13 +912,10 @@ final class PlayerController {
 
     func playInNamedQueue(_ ids: [String], name: String, startAt: Int = 0, shuffle: Bool? = nil) {
         guard !ids.isEmpty else { return }
-        persistPosition()
-        let queueID = queues.createOrReplaceQueue(named: name, trackIDs: ids, startAt: startAt)
-        queues.setActive(queueID)
-        if let shuffle {
-            var rng = SystemRandomNumberGenerator()
-            queues.updateActive { $0.setShuffle(shuffle, using: &rng) }
+        if isLoaded {
+            queues.setActivePosition(engine.currentTime)
         }
+        _ = queues.activateOrCreateNamedQueue(name: name, trackIDs: ids, startAt: startAt, shuffle: shuffle)
         errorMessage = nil
         startCurrent(autoplay: true)
     }
@@ -1275,7 +1293,7 @@ final class PlayerController {
     func sortQueue(_ queueID: UUID? = nil, by order: TrackSortOrder) {
         let target = queueID ?? queues.viewedQueueID
         guard let queue = queues.queues.first(where: { $0.id == target }) else { return }
-        var map = Dictionary(library.tracks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var map = library.tracksByID
         for id in queue.trackIDs where map[id] == nil {
             if let track = library.track(id) {
                 map[id] = track
@@ -1314,15 +1332,17 @@ final class PlayerController {
     }
 
     private func persistSettings() {
-        let file = PlayerSettingsFile(
-            enabled: eq.enabled,
-            preamp: eq.preamp,
-            gains: eq.gains,
-            presetName: eq.presetName,
-            volume: volume,
-            isMuted: isMuted
-        )
-        try? Persistence.save(file, to: settingsURL)
+        settingsWriter.schedule()
+    }
+
+    /// Commits live playback position and synchronously flushes queues, history, and player settings.
+    func flushPersistence() {
+        if isLoaded {
+            queues.setActivePosition(engine.currentTime)
+        }
+        queues.flushPersistence()
+        history.flushPersistence()
+        settingsWriter.flush()
     }
 
     func clearQueue(_ id: UUID? = nil) {
@@ -1428,7 +1448,7 @@ final class PlayerController {
         }
     }
 
-    private func tick() {
+    func tick() {
         guard isPlaying else { return }
         if !isBuffering && !engine.isPlaying {
             let pos = bestCurrentPosition()
@@ -1439,10 +1459,17 @@ final class PlayerController {
             return
         }
         currentTime = engine.currentTime
-        noteListening(Self.tickInterval)
+        if !isBuffering {
+            noteListening(Self.tickInterval)
+        }
         tickCount += 1
         // Every 5 s in memory, every 30 s to disk; pausing and backgrounding flush immediately.
         if tickCount % 20 == 0 { persistPosition(flush: tickCount % 120 == 0) }
+    }
+
+    /// Internal test seam for verifying buffering-excluded listening stats deterministically.
+    func setBufferingForTesting(_ buffering: Bool) {
+        isBuffering = buffering
     }
 
     func reconcileOnForeground() {
@@ -1553,6 +1580,8 @@ final class PlayerController {
     }
 
     private func updateNowPlaying() {
+        nowPlayingArtworkTask?.cancel()
+        nowPlayingArtworkTask = nil
         guard let track = currentTrack else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             return
@@ -1565,8 +1594,24 @@ final class PlayerController {
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
         ]
-        if let key = track.artworkKey, let image = library.artwork.image(forKey: key) {
-            info[MPMediaItemPropertyArtwork] = Self.makeArtwork(image)
+        if let key = track.artworkKey {
+            if let cached = library.artwork.cachedImage(forKey: key) {
+                info[MPMediaItemPropertyArtwork] = Self.makeArtwork(cached)
+            } else {
+                let artworkCache = library.artwork
+                nowPlayingArtworkTask = Task.detached(priority: .utility) { [weak self] in
+                    guard let image = artworkCache.image(forKey: key), !Task.isCancelled else { return }
+                    let mediaArtwork = Self.makeArtwork(image)
+                    await MainActor.run { [weak self] in
+                        guard let self,
+                              !Task.isCancelled,
+                              self.currentTrack?.artworkKey == key else { return }
+                        var latest = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+                        latest[MPMediaItemPropertyArtwork] = mediaArtwork
+                        MPNowPlayingInfoCenter.default().nowPlayingInfo = latest
+                    }
+                }
+            }
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }

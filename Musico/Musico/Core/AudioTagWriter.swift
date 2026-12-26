@@ -233,7 +233,7 @@ enum AudioTagWriter {
         out.append(audioFrames)
 
         return atomicReplace(url: url, with: out) { tempURL in
-            FLACTags.read(tempURL) != nil
+            AudioHeaderParser.detectFormat(url: tempURL) == .flac
         }
     }
 

@@ -39,6 +39,7 @@ final class PlayHistoryStoreTests: XCTestCase {
 
         store.markStarted(all[0].id, at: now + 60)
         XCTAssertEqual(store.count(for: all[0].id), 1)
+        store.flushPersistence()
         XCTAssertEqual(PlayHistoryStore(directory: dir).lastPlayed(for: all[0].id), now + 60)
     }
 
@@ -88,6 +89,7 @@ final class PlayHistoryStoreTests: XCTestCase {
         XCTAssertEqual(store.count(for: "x"), 0)
         XCTAssertEqual(store.count(for: "y"), 1)
         XCTAssertEqual(store.totalPlays, 2)
+        store.flushPersistence()
         XCTAssertEqual(PlayHistoryStore(directory: dir).count(for: "x"), 0)
     }
 
@@ -207,6 +209,7 @@ final class PlayHistoryStoreTests: XCTestCase {
         XCTAssertEqual(store.totalPlays, expectedTotalPlays)
         XCTAssertEqual(store.totalSeconds, expectedTotalSeconds, accuracy: 0.001)
 
+        store.flushPersistence()
         let reloaded = PlayHistoryStore(directory: dir)
         XCTAssertEqual(reloaded.count(for: "local1"), 3)
         XCTAssertEqual(reloaded.lastPlayed(for: "local1"), newest)

@@ -1,7 +1,5 @@
 import SwiftUI
-#if targetEnvironment(macCatalyst)
 import UIKit
-#endif
 
 /// Owns the long-lived stores for the running app.
 @MainActor
@@ -51,6 +49,12 @@ final class AppModel {
         updateManager = UpdateManager()
         UIScrollView.appearance().delaysContentTouches = false
         #endif
+    }
+
+    func flushPersistence() {
+        library.flushPersistence()
+        player.flushPersistence()
+        extensions.flushHostStorage()
     }
 }
 
@@ -104,10 +108,13 @@ struct MusicoApp: App {
                 .task {
                     await model.extensions.checkForUpdatesIfNeeded()
                 }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
+                    model.flushPersistence()
+                }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
-                model.player.persistPosition()
+                model.flushPersistence()
             } else {
                 model.player.reconcileOnForeground()
             }

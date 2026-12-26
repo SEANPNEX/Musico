@@ -13,13 +13,129 @@ struct TrackMetadata: Sendable {
     var lyrics: String?
 }
 
-protocol MetadataReading: Sendable {
-    func read(_ url: URL) async -> TrackMetadata
+/// Thread-safe directory cache mapping each scanned directory to `<stem> -> <artwork URL>`,
+/// so scanning a folder with many tracks reads the directory listing only once.
+final class SiblingArtworkCache: @unchecked Sendable {
+    private static let extensionPriority: [String: Int] = [
+        "jpg": 0,
+        "jpeg": 1,
+        "png": 2,
+        "webp": 3,
+    ]
+
+    private let lock = NSLock()
+    private var entriesByDirectory: [URL: [String: URL]] = [:]
+    private var _directoryScanCount = 0
+
+    var directoryScanCount: Int {
+        lock.withLock { _directoryScanCount }
+    }
+
+    func artworkURL(for audioURL: URL) -> URL? {
+        let dir = audioURL.deletingLastPathComponent().standardizedFileURL
+        let stem = audioURL.deletingPathExtension().lastPathComponent
+        guard !stem.isEmpty else { return nil }
+
+        if let cached = lock.withLock({ entriesByDirectory[dir] }) {
+            return cached[stem]
+        }
+
+        let scanned = Self.scanDirectory(dir)
+        let resolved = lock.withLock { () -> [String: URL] in
+            if let existing = entriesByDirectory[dir] {
+                return existing
+            }
+            _directoryScanCount += 1
+            entriesByDirectory[dir] = scanned
+            return scanned
+        }
+        return resolved[stem]
+    }
+
+    private static func scanDirectory(_ dir: URL) -> [String: URL] {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return [:]
+        }
+        var bestByStem: [String: (priority: Int, url: URL)] = [:]
+        for entry in entries {
+            let ext = entry.pathExtension.lowercased()
+            guard let priority = extensionPriority[ext] else { continue }
+            let stem = entry.deletingPathExtension().lastPathComponent
+            guard !stem.isEmpty else { continue }
+            if let existing = bestByStem[stem], existing.priority <= priority {
+                continue
+            }
+            bestByStem[stem] = (priority, entry)
+        }
+        return bestByStem.mapValues(\.url)
+    }
 }
 
-/// Reads tags with AVFoundation (ID3, iTunes/MP4 atoms, Vorbis comments where the system exposes them).
+protocol MetadataReading: Sendable {
+    func read(_ url: URL) async -> TrackMetadata
+    func read(_ url: URL, siblingCache: SiblingArtworkCache?) async -> TrackMetadata
+}
+
+extension MetadataReading {
+    func read(_ url: URL, siblingCache: SiblingArtworkCache?) async -> TrackMetadata {
+        await read(url)
+    }
+}
+
+/// Reads tags with AVFoundation (ID3, iTunes/MP4 atoms) and `AudioHeaderParser`
+/// (container-header-first for FLAC/OGG/OPUS and fallback for AVFoundation formats).
 struct MetadataReader: MetadataReading {
+    private static let containerHeaderFirstExtensions: Set<String> = ["flac", "ogg", "opus"]
+
     func read(_ url: URL) async -> TrackMetadata {
+        await read(url, siblingCache: nil)
+    }
+
+    func read(_ url: URL, siblingCache: SiblingArtworkCache?) async -> TrackMetadata {
+        let ext = url.pathExtension.lowercased()
+        var result: TrackMetadata
+
+        if Self.containerHeaderFirstExtensions.contains(ext) {
+            result = await AudioHeaderParser.parse(url: url)
+            if result.duration <= 0 {
+                let asset = AVURLAsset(url: url)
+                if let duration = try? await asset.load(.duration) {
+                    let seconds = CMTimeGetSeconds(duration)
+                    if seconds.isFinite, seconds > 0 {
+                        result.duration = seconds
+                    }
+                }
+            }
+        } else {
+            result = await Self.readWithAVFoundation(url: url)
+            if result.duration <= 0 || (result.title == nil && result.artist == nil && result.album == nil) {
+                let parsed = await AudioHeaderParser.parse(url: url)
+                result.title = result.title ?? parsed.title
+                result.artist = result.artist ?? parsed.artist
+                result.album = result.album ?? parsed.album
+                result.albumArtist = result.albumArtist ?? parsed.albumArtist
+                result.genre = result.genre ?? parsed.genre
+                result.trackNumber = result.trackNumber ?? parsed.trackNumber
+                result.discNumber = result.discNumber ?? parsed.discNumber
+                if result.duration <= 0, parsed.duration > 0 {
+                    result.duration = parsed.duration
+                }
+                result.artwork = result.artwork ?? parsed.artwork
+                result.lyrics = result.lyrics ?? parsed.lyrics
+            }
+        }
+
+        if result.artwork == nil {
+            result.artwork = Self.loadSiblingArtwork(for: url, siblingCache: siblingCache)
+        }
+        return result
+    }
+
+    private static func readWithAVFoundation(url: URL) async -> TrackMetadata {
         let asset = AVURLAsset(url: url)
         var result = TrackMetadata(duration: 0)
         if let duration = try? await asset.load(.duration) {
@@ -62,58 +178,22 @@ struct MetadataReader: MetadataReading {
             result.genre = await commonString(.commonIdentifierType).flatMap { Self.cleanGenre($0) }
         }
         if result.lyrics == nil { result.lyrics = Self.clean(try? await asset.load(.lyrics)) }
-        let detectedFormat = AudioHeaderParser.detectFormat(url: url)
-        if detectedFormat == .flac, let flac = FLACTags.read(url) {
-            func text(_ keys: String...) -> String? { keys.lazy.compactMap { Self.clean(flac.comments[$0]) }.first }
-            func number(_ key: String) -> Int? {
-                guard let value = Int((flac.comments[key] ?? "").prefix { $0.isNumber }), value > 0 else { return nil }
-                return value
-            }
-            result.title = result.title ?? text("TITLE")
-            result.artist = result.artist ?? text("ARTIST")
-            result.album = result.album ?? text("ALBUM")
-            result.albumArtist = result.albumArtist ?? text("ALBUMARTIST", "ALBUM ARTIST")
-            result.genre = result.genre ?? text("GENRE")
-            result.trackNumber = result.trackNumber ?? number("TRACKNUMBER")
-            result.discNumber = result.discNumber ?? number("DISCNUMBER")
-            result.lyrics = result.lyrics ?? text("LYRICS", "UNSYNCEDLYRICS")
-            result.artwork = result.artwork ?? flac.picture
-        }
-        if detectedFormat != nil,
-           (result.title == nil
-            || result.artist == nil
-            || result.album == nil
-            || result.albumArtist == nil
-            || result.genre == nil
-            || result.trackNumber == nil
-            || result.discNumber == nil
-            || result.duration <= 0
-            || result.artwork == nil
-            || result.lyrics == nil) {
-            let parsed = await AudioHeaderParser.parse(url: url)
-            result.title = result.title ?? parsed.title
-            result.artist = result.artist ?? parsed.artist
-            result.album = result.album ?? parsed.album
-            result.albumArtist = result.albumArtist ?? parsed.albumArtist
-            result.genre = result.genre ?? parsed.genre
-            result.trackNumber = result.trackNumber ?? parsed.trackNumber
-            result.discNumber = result.discNumber ?? parsed.discNumber
-            if result.duration <= 0, parsed.duration > 0 {
-                result.duration = parsed.duration
-            }
-            result.artwork = result.artwork ?? parsed.artwork
-            result.lyrics = result.lyrics ?? parsed.lyrics
-        }
-        if result.artwork == nil {
-            result.artwork = Self.loadSiblingArtwork(for: url)
-        }
         return result
     }
 
     private static let siblingArtworkExtensions = ["jpg", "jpeg", "png", "webp"]
 
     /// Loads `<stem>.jpg` / `<stem>.jpeg` / `<stem>.png` / `<stem>.webp` next to an audio file when embedded art is absent.
-    static func loadSiblingArtwork(for audioURL: URL) -> Data? {
+    static func loadSiblingArtwork(for audioURL: URL, siblingCache: SiblingArtworkCache? = nil) -> Data? {
+        if let siblingCache {
+            guard let artURL = siblingCache.artworkURL(for: audioURL),
+                  let data = try? Data(contentsOf: artURL),
+                  !data.isEmpty else {
+                return nil
+            }
+            return data
+        }
+
         let dir = audioURL.deletingLastPathComponent()
         let stem = audioURL.deletingPathExtension().lastPathComponent
         guard !stem.isEmpty else { return nil }

@@ -63,7 +63,6 @@ final class CloudSourcesTests: XCTestCase {
         XCTAssertNil(root.sourceURL)
         XCTAssertNil(root.remoteID)
         XCTAssertNil(root.cookie)
-        XCTAssertNil(root.proxyURL)
         XCTAssertNil(root.lastSynced)
 
         let trackJSON = """

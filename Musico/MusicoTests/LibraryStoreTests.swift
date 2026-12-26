@@ -73,7 +73,9 @@ final class LibraryStoreTests: XCTestCase {
     /// A library saved by an older build is re-read once, so tags the old reader missed show up.
     func testLibraryFromOlderReaderIsRereadOnce() async throws {
         touch("a.flac")
-        await makeStore().rescan()
+        let initial = makeStore()
+        await initial.rescan()
+        initial.flushPersistence()
         XCTAssertEqual(reader.calls, 1)
 
         let url = state.appendingPathComponent("library.json")
@@ -85,6 +87,7 @@ final class LibraryStoreTests: XCTestCase {
         let upgraded = makeStore()
         let id = try XCTUnwrap(upgraded.tracks.first?.id)
         await upgraded.rescan()
+        upgraded.flushPersistence()
         XCTAssertEqual(reader.calls, 2)
         XCTAssertEqual(upgraded.tracks.map(\.title), ["Now Read"])
         XCTAssertEqual(upgraded.tracks.first?.id, id)
@@ -201,6 +204,7 @@ final class LibraryStoreTests: XCTestCase {
         first.toggleFavourite(id)
         let playlist = first.createPlaylist(name: "Mix")
         first.add([id, id], toPlaylist: playlist)
+        first.flushPersistence()
 
         let second = makeStore()
         XCTAssertEqual(second.tracks, first.tracks)
@@ -220,6 +224,7 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(store.tracks.map(\.relativePath), ["p.mp3"])
         do { try await store.addRoot(url: picked); XCTFail("expected duplicate error") } catch {}
         XCTAssertEqual(store.roots.count, 2)
+        store.flushPersistence()
 
         let reloaded = makeStore()
         XCTAssertNotNil(reloaded.url(for: reloaded.tracks[0]))
@@ -261,6 +266,7 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertTrue(store.tracks.isEmpty)
         XCTAssertEqual(removed, [id])
         XCTAssertTrue(store.appFolderRemoved)
+        store.flushPersistence()
 
         let relaunched = makeMacStore()
         await relaunched.rescan()
@@ -282,6 +288,7 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(store.roots.first?.id, LibraryRoot.appFolderID)
         XCTAssertFalse(store.appFolderRemoved)
         XCTAssertEqual(Set(store.tracks.map(\.relativePath)), ["p.mp3", "mine.mp3"])
+        store.flushPersistence()
         XCTAssertFalse(makeMacStore().appFolderRemoved)
     }
 
@@ -298,6 +305,7 @@ final class LibraryStoreTests: XCTestCase {
         touch("p.mp3", in: picked)
         let store = makeStore()
         try await store.addRoot(url: picked)
+        store.flushPersistence()
         try FileManager.default.removeItem(at: picked)
 
         let reloaded = makeStore()
@@ -309,31 +317,32 @@ final class LibraryStoreTests: XCTestCase {
 
     func testRemovingRootDuringScanLeavesNoOrphans() async throws {
         let picked = makeTempDir()
-        for i in 0..<6 { touch("p\(i).mp3", in: picked) }
+        for i in 0..<12 { touch("p\(i).mp3", in: picked) }
         let store = makeStore()
-        reader.delayNanos = 40_000_000
+        reader.delayNanos = 80_000_000
         let adding = Task { try await store.addRoot(url: picked) }
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertTrue(store.isScanning)
         store.removeRoot(store.roots[1].id)
         try await adding.value
+        store.flushPersistence()
         XCTAssertEqual(store.tracks, [])
         XCTAssertEqual(makeStore().tracks, [])
     }
 
     func testAddRootWhileScanningStillScansTheNewRoot() async throws {
-        for i in 0..<4 { touch("d\(i).mp3") }
+        for i in 0..<12 { touch("d\(i).mp3") }
         let picked = makeTempDir()
         touch("p.mp3", in: picked)
         let store = makeStore()
-        reader.delayNanos = 40_000_000
+        reader.delayNanos = 80_000_000
         let first = Task { await store.rescan() }
-        try await Task.sleep(nanoseconds: 60_000_000)
+        try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertTrue(store.isScanning)
         try await store.addRoot(url: picked)
         await first.value
         XCTAssertTrue(store.tracks.contains { $0.relativePath == "p.mp3" })
-        XCTAssertEqual(store.tracks.count, 5)
+        XCTAssertEqual(store.tracks.count, 13)
         XCTAssertFalse(store.isScanning)
     }
 
@@ -370,25 +379,27 @@ final class LibraryStoreTests: XCTestCase {
         touch("a.mp3")
         let store = makeStore()
         await store.rescan()
+        store.flushPersistence()
         let file = state.appendingPathComponent("library.json")
         let past = Date(timeIntervalSince1970: 1_000_000)
         try FileManager.default.setAttributes([.modificationDate: past], ofItemAtPath: file.path)
         await store.rescan()
+        store.flushPersistence()
         let modified = try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date
         XCTAssertEqual(modified, past)
     }
 
     func testScanPublishesTracksInBatchesBeforeItFinishes() async throws {
-        for i in 0..<6 { touch("s\(i).mp3") }
-        let store = makeStore(batch: 2)
-        reader.delayNanos = 50_000_000
+        for i in 0..<12 { touch("s\(i).mp3") }
+        let store = makeStore(batch: 4)
+        reader.delayNanos = 80_000_000
         let scan = Task { await store.rescan() }
-        try await Task.sleep(nanoseconds: 190_000_000)
+        try await Task.sleep(nanoseconds: 120_000_000)
         XCTAssertTrue(store.isScanning)
-        XCTAssertGreaterThanOrEqual(store.tracks.count, 2)
-        XCTAssertLessThan(store.tracks.count, 6)
+        XCTAssertGreaterThanOrEqual(store.tracks.count, 4)
+        XCTAssertLessThan(store.tracks.count, 12)
         await scan.value
-        XCTAssertEqual(store.tracks.count, 6)
+        XCTAssertEqual(store.tracks.count, 12)
     }
 
     func testRealReaderReadsFixtureDuration() async throws {
@@ -482,6 +493,7 @@ final class LibraryStoreTests: XCTestCase {
         let playlistID = store.createPlaylist(name: "Fav Cloud")
         store.add([song1.id], toPlaylist: playlistID)
         store.toggleFavourite(song1.id)
+        store.flushPersistence()
 
         // Relaunch: cloud root and tracks persist, and offline sync error keeps tracks/playlists intact.
         fetcher.result = .failure(CloudSourceError.networkError("Offline"))
@@ -584,6 +596,7 @@ final class LibraryStoreTests: XCTestCase {
         // Rescan & fresh store reload keep "A" excluded.
         await store.rescan()
         XCTAssertEqual(Set(store.tracks.map(\.relativePath)), ["AB/sibling.mp3", "root.mp3"])
+        store.flushPersistence()
 
         let reloaded = makeStore()
         await reloaded.rescan()
@@ -1593,6 +1606,7 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(diskMp3Meta.artwork, origMp3Art)
 
         // 4. Persistence reload preserves overrides for both local and cloud tracks.
+        store.flushPersistence()
         let reloaded = LibraryStore(
             directory: state,
             documentsURL: docs,

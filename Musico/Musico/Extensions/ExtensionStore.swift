@@ -312,6 +312,10 @@ final class ExtensionStore {
         }
     }
 
+    // MARK: - Lifecycle
+
+    nonisolated func flushHostStorage() {}
+
     // MARK: - Lookup & Availability
 
     func `extension`(forID id: String) -> InstalledExtension? {

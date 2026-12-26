@@ -34,7 +34,23 @@ final class PersistenceTests: XCTestCase {
         try Data("{".utf8).write(to: url)
         XCTAssertNil(Persistence.load([Track].self, from: url))
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("x.json.corrupt").path))
+        let entries = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        let backups = entries.filter { $0.hasPrefix("x.json.") && $0.hasSuffix(".corrupt") }
+        XCTAssertEqual(backups.count, 1)
+    }
+
+    func testRepeatedCorruptLoadsRotateWithTimestampsAndCapAtFive() throws {
+        let dir = makeTempDir()
+        let url = dir.appendingPathComponent("state.json")
+        for i in 0..<8 {
+            try Data("{corrupt-\(i)".utf8).write(to: url)
+            XCTAssertNil(Persistence.load([Track].self, from: url))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        }
+        let entries = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        let backups = entries.filter { $0.hasPrefix("state.json.") && $0.hasSuffix(".corrupt") }
+        XCTAssertEqual(backups.count, Persistence.maxCorruptBackupsPerFile)
+        XCTAssertEqual(Set(backups).count, Persistence.maxCorruptBackupsPerFile)
     }
 
     func testTrackIDIsStable() {

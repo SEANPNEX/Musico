@@ -77,6 +77,7 @@ final class FeaturesV115Tests: XCTestCase {
         XCTAssertEqual(afterRescan.artworkKey, updated.artworkKey)
 
         // Recreate LibraryStore from disk (simulated app restart).
+        store.flushPersistence()
         let reloaded = makeLibrary()
         let afterRestart = try XCTUnwrap(reloaded.track(track.id))
         XCTAssertEqual(afterRestart.title, "Edited Title")
@@ -277,6 +278,7 @@ final class FeaturesV115Tests: XCTestCase {
         XCTAssertEqual(queues.active.currentIndex, 2)
         XCTAssertEqual(queues.active.sortOrder, .custom)
 
+        queues.flushPersistence()
         let reloadedQueues = QueueStore(directory: state)
         XCTAssertEqual(reloadedQueues.active.trackIDs, [c.id, b.id, a.id])
         XCTAssertEqual(reloadedQueues.active.currentIndex, 2)
@@ -311,6 +313,7 @@ final class FeaturesV115Tests: XCTestCase {
         XCTAssertEqual(store.folderSortOrder(root: LibraryRoot.appFolderID, path: "Mix"), .custom)
         XCTAssertEqual(store.orderedFolderTracks(root: LibraryRoot.appFolderID, path: "Mix", history: history).map(\.id), [zeta.id, beta.id, alpha.id])
 
+        store.flushPersistence()
         let reloaded = makeLibrary()
         XCTAssertEqual(reloaded.folderSortOrder(root: LibraryRoot.appFolderID, path: "Mix"), .custom)
         XCTAssertEqual(reloaded.orderedFolderTracks(root: LibraryRoot.appFolderID, path: "Mix", history: history).map(\.id), [zeta.id, beta.id, alpha.id])
@@ -326,6 +329,7 @@ final class FeaturesV115Tests: XCTestCase {
         XCTAssertEqual(store.playlists.first { $0.id == pid }?.trackIDs, [beta.id, zeta.id, alpha.id])
         XCTAssertEqual(store.playlists.first { $0.id == pid }?.sortOrder, .custom)
 
+        store.flushPersistence()
         let reloadedPlaylists = makeLibrary()
         XCTAssertEqual(reloadedPlaylists.playlists.first { $0.id == pid }?.trackIDs, [beta.id, zeta.id, alpha.id])
         XCTAssertEqual(reloadedPlaylists.playlists.first { $0.id == pid }?.sortOrder, .custom)

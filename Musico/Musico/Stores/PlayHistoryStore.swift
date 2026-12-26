@@ -4,12 +4,12 @@ import Observation
 /// How often and how recently each song was played, for the Stats tab.
 @MainActor @Observable
 final class PlayHistoryStore {
-    struct Entry: Codable, Equatable {
+    struct Entry: Codable, Equatable, Sendable {
         var count: Int
         var lastPlayed: Date
     }
 
-    private struct HistoryFile: Codable {
+    private struct HistoryFile: Codable, Sendable {
         var entries: [String: Entry]
         var totalPlays: Int
         var totalSeconds: TimeInterval
@@ -22,48 +22,76 @@ final class PlayHistoryStore {
     /// All plays ever counted, including songs that have since left the library.
     private(set) var totalPlays: Int
     private(set) var totalSeconds: TimeInterval
-    @ObservationIgnored private let fileURL: URL
+    @ObservationIgnored private var hasUnsavedListeningTime = false
+    @ObservationIgnored private var writer: MainActorDebouncedWriter<HistoryFile>!
 
     nonisolated static func isEphemeralTrackID(_ id: String) -> Bool {
         id.hasPrefix(Track.ephemeralIDPrefix)
     }
 
-    init(directory: URL) {
-        fileURL = directory.appendingPathComponent("history.json")
+    init(
+        directory: URL,
+        persistenceDelay: TimeInterval = Persistence.defaultDebounceDelay,
+        onDidWrite: (@Sendable (URL) -> Void)? = nil
+    ) {
+        let fileURL = directory.appendingPathComponent("history.json")
         let file = Persistence.load(HistoryFile.self, from: fileURL)
         entries = (file?.entries ?? [:]).filter { !Self.isEphemeralTrackID($0.key) }
         totalPlays = file?.totalPlays ?? 0
         totalSeconds = file?.totalSeconds ?? 0
+
+        self.writer = MainActorDebouncedWriter(
+            url: fileURL,
+            delay: persistenceDelay,
+            onDidWrite: onDidWrite
+        ) { [unowned self] in
+            HistoryFile(entries: self.entries, totalPlays: self.totalPlays, totalSeconds: self.totalSeconds)
+        }
     }
 
+    /// Synchronously flushes `history.json` to disk, including accumulated in-memory listening time.
     func save() {
-        try? Persistence.save(HistoryFile(entries: entries, totalPlays: totalPlays, totalSeconds: totalSeconds), to: fileURL)
+        hasUnsavedListeningTime = false
+        writer.flush(force: true)
+    }
+
+    /// Synchronously flushes pending debounced changes and accumulated in-memory listening time.
+    func flushPersistence() {
+        let needsForce = hasUnsavedListeningTime
+        hasUnsavedListeningTime = false
+        writer.flush(force: needsForce)
+    }
+
+    private func scheduleSave() {
+        hasUnsavedListeningTime = false
+        writer.schedule()
     }
 
     func recordPlay(_ id: String, at date: Date = Date()) {
         guard !Self.isEphemeralTrackID(id) else { return }
         entries[id] = Entry(count: (entries[id]?.count ?? 0) + 1, lastPlayed: date)
         totalPlays += 1
-        save()
+        scheduleSave()
     }
 
     /// Notes that a song has started playing: it becomes "recently played" without gaining a play.
     func markStarted(_ id: String, at date: Date = Date()) {
         guard !Self.isEphemeralTrackID(id) else { return }
         entries[id] = Entry(count: entries[id]?.count ?? 0, lastPlayed: date)
-        save()
+        scheduleSave()
     }
 
-    /// Adds listening time in memory; callers flush with `save()`.
+    /// Adds listening time in memory; callers flush with `save()` or `flushPersistence()`.
     func addListening(_ seconds: TimeInterval) {
         guard seconds > 0 else { return }
         totalSeconds += seconds
+        hasUnsavedListeningTime = true
     }
 
     func removeTracks(_ ids: Set<String>) {
         guard ids.contains(where: { entries[$0] != nil }) else { return }
         for id in ids { entries[id] = nil }
-        save()
+        scheduleSave()
     }
 
     func remapTracks(_ map: [String: String]) {
@@ -89,7 +117,7 @@ final class PlayHistoryStore {
             }
         }
         if changed {
-            save()
+            scheduleSave()
         }
     }
 
