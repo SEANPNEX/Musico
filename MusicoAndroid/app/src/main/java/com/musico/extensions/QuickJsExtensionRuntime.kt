@@ -21,11 +21,15 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -222,7 +226,7 @@ class QuickJsExtensionRuntime(
 
         val raw = executeScript(
             timeoutMs = shortTimeoutMs,
-            setupBridge = {},
+            setupBridge = { _, _ -> },
             script = wrapped,
             sourceFileName = "inspect-single-file.js",
         )
@@ -293,7 +297,7 @@ class QuickJsExtensionRuntime(
 
         val raw = executeScript(
             timeoutMs = shortTimeoutMs,
-            setupBridge = {},
+            setupBridge = { _, _ -> },
             script = wrapped,
             sourceFileName = "${manifest.id}:verify.js",
         )
@@ -922,7 +926,9 @@ class QuickJsExtensionRuntime(
 
         return executeScript(
             timeoutMs = timeoutMs,
-            setupBridge = { qjs -> bindHostBridge(qjs, extension.manifest) },
+            setupBridge = { qjs, deadlineNanos ->
+                bindHostBridge(qjs, extension.manifest, deadlineNanos, timeoutMs)
+            },
             script = script,
             sourceFileName = "${extension.id}:$hookName.js",
             expectAsyncCallback = isAsync,
@@ -932,32 +938,61 @@ class QuickJsExtensionRuntime(
     private fun effectiveAllowedHosts(manifest: ExtensionManifest): List<String> =
         manifest.effectiveAllowedHosts { key -> host.getSetting(manifest.id, key) }
 
-    private fun bindHostBridge(qjs: QuickJs, manifest: ExtensionManifest) {
+    private fun bindHostBridge(
+        qjs: QuickJs,
+        manifest: ExtensionManifest,
+        deadlineNanos: Long,
+        timeoutMs: Long,
+    ) {
         val extId = manifest.id
         val allowedHosts = effectiveAllowedHosts(manifest)
+        fun checkDeadline() {
+            if (System.nanoTime() > deadlineNanos) {
+                throw CloudSourceException(
+                    CloudErrorCode.EXTENSION_RUNTIME_ERROR,
+                    "Extension execution timed out after ${timeoutMs}ms",
+                )
+            }
+        }
 
         qjs.define("__musicoBridge") {
             asyncFunction(
                 "httpRequest",
                 AsyncFunctionBinding { args ->
-                    executeHttpRequest(args.firstOrNull()?.toString() ?: "{}", allowedHosts)
+                    checkDeadline()
+                    executeHttpRequest(
+                        rawReqJson = args.firstOrNull()?.toString() ?: "{}",
+                        allowedHosts = allowedHosts,
+                        deadlineNanos = deadlineNanos,
+                        invocationTimeoutMs = timeoutMs,
+                    )
                 },
             )
             function(
                 "md5",
-                FunctionBinding { args -> digestHex("MD5", args.firstOrNull()?.toString().orEmpty()) },
+                FunctionBinding { args ->
+                    checkDeadline()
+                    digestHex("MD5", args.firstOrNull()?.toString().orEmpty())
+                },
             )
             function(
                 "sha1",
-                FunctionBinding { args -> digestHex("SHA-1", args.firstOrNull()?.toString().orEmpty()) },
+                FunctionBinding { args ->
+                    checkDeadline()
+                    digestHex("SHA-1", args.firstOrNull()?.toString().orEmpty())
+                },
             )
             function(
                 "sha256",
-                FunctionBinding { args -> digestHex("SHA-256", args.firstOrNull()?.toString().orEmpty()) },
+                FunctionBinding { args ->
+                    checkDeadline()
+                    digestHex("SHA-256", args.firstOrNull()?.toString().orEmpty())
+                },
             )
             function(
                 "hmacSha256",
                 FunctionBinding { args ->
+                    checkDeadline()
                     val key = args.getOrNull(0)?.toString().orEmpty()
                     val msg = args.getOrNull(1)?.toString().orEmpty()
                     hmacSha256Hex(key, msg)
@@ -966,12 +1001,14 @@ class QuickJsExtensionRuntime(
             function(
                 "base64Encode",
                 FunctionBinding { args ->
+                    checkDeadline()
                     Base64.getEncoder().encodeToString(args.firstOrNull()?.toString().orEmpty().toByteArray(Charsets.UTF_8))
                 },
             )
             function(
                 "base64Decode",
                 FunctionBinding { args ->
+                    checkDeadline()
                     val encoded = args.firstOrNull()?.toString().orEmpty().trim()
                     String(Base64.getDecoder().decode(encoded), Charsets.UTF_8)
                 },
@@ -979,6 +1016,7 @@ class QuickJsExtensionRuntime(
             function(
                 "kvGet",
                 FunctionBinding { args ->
+                    checkDeadline()
                     val key = args.firstOrNull()?.toString().orEmpty()
                     host.getKv(extId, key)
                 },
@@ -986,6 +1024,7 @@ class QuickJsExtensionRuntime(
             function(
                 "kvSet",
                 FunctionBinding { args ->
+                    checkDeadline()
                     val key = args.getOrNull(0)?.toString().orEmpty()
                     val value = args.getOrNull(1)?.toString().orEmpty()
                     val ttlMs = (args.getOrNull(2) as? Number)?.toLong()?.takeIf { it > 0L }
@@ -996,6 +1035,7 @@ class QuickJsExtensionRuntime(
             function(
                 "kvRemove",
                 FunctionBinding { args ->
+                    checkDeadline()
                     val key = args.firstOrNull()?.toString().orEmpty()
                     host.removeKv(extId, key)
                     null
@@ -1004,6 +1044,7 @@ class QuickJsExtensionRuntime(
             function(
                 "settingsGetJson",
                 FunctionBinding { args ->
+                    checkDeadline()
                     val key = args.firstOrNull()?.toString().orEmpty()
                     val elem = host.getSetting(extId, key)
                     json.encodeToString(elem ?: JsonNull)
@@ -1012,6 +1053,7 @@ class QuickJsExtensionRuntime(
             function(
                 "log",
                 FunctionBinding { args ->
+                    checkDeadline()
                     val level = args.getOrNull(0)?.toString().orEmpty().ifBlank { "info" }
                     val message = args.getOrNull(1)?.toString().orEmpty()
                     host.appendLog(extId, level, message)
@@ -1021,8 +1063,20 @@ class QuickJsExtensionRuntime(
         }
     }
 
-    private suspend fun executeHttpRequest(rawReqJson: String, allowedHosts: List<String>): String {
+    private suspend fun executeHttpRequest(
+        rawReqJson: String,
+        allowedHosts: List<String>,
+        deadlineNanos: Long,
+        invocationTimeoutMs: Long,
+    ): String {
         return try {
+            val remainingBeforeMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+            if (remainingBeforeMs <= 0L) {
+                throw CloudSourceException(
+                    CloudErrorCode.EXTENSION_RUNTIME_ERROR,
+                    "Extension execution timed out after ${invocationTimeoutMs}ms",
+                )
+            }
             val reqObj = json.parseToJsonElement(rawReqJson).jsonObject
             val url = reqObj["url"]?.jsonPrimitive?.contentOrNull.orEmpty()
             HostAllowlistMatcher.assertAllowed(url, allowedHosts)
@@ -1041,7 +1095,11 @@ class QuickJsExtensionRuntime(
                 else -> bodyElem.toString()
             }
             val followRedirects = reqObj["followRedirects"]?.jsonPrimitive?.booleanOrNull ?: true
-            val timeoutMs = reqObj["timeoutMs"]?.jsonPrimitive?.intOrNull ?: 15_000
+            val requestedTimeoutMs = reqObj["timeoutMs"]?.jsonPrimitive?.intOrNull ?: 15_000
+            val boundedTimeoutMs = minOf(
+                requestedTimeoutMs.coerceAtLeast(100),
+                remainingBeforeMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt(),
+            )
             val returnBytes = reqObj["returnBytes"]?.jsonPrimitive?.booleanOrNull ?: false
 
             val resp = httpClient.request(
@@ -1051,13 +1109,19 @@ class QuickJsExtensionRuntime(
                     headers = headers,
                     body = body,
                     followRedirects = followRedirects,
-                    timeoutMs = timeoutMs,
+                    timeoutMs = boundedTimeoutMs,
                     returnBytes = returnBytes,
                 ),
                 urlValidator = { hopUrl ->
                     HostAllowlistMatcher.assertAllowed(hopUrl, allowedHosts)
                 },
             )
+            if (System.nanoTime() > deadlineNanos) {
+                throw CloudSourceException(
+                    CloudErrorCode.EXTENSION_RUNTIME_ERROR,
+                    "Extension execution timed out after ${invocationTimeoutMs}ms",
+                )
+            }
 
             json.encodeToString(
                 buildJsonObject {
@@ -1114,69 +1178,162 @@ class QuickJsExtensionRuntime(
     @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun executeScript(
         timeoutMs: Long,
-        setupBridge: (QuickJs) -> Unit,
+        setupBridge: (QuickJs, Long) -> Unit,
         script: String,
         sourceFileName: String,
         expectAsyncCallback: Boolean = false,
-    ): String = vmLifecycleMutex.withLock {
-        val qjs = QuickJs.create(daemonDispatcher)
-        qjs.memoryLimit = MEMORY_LIMIT_BYTES
-        qjs.maxStackSize = MAX_STACK_SIZE_BYTES
-        val resultDeferred = CompletableDeferred<String>()
-        if (expectAsyncCallback) {
-            qjs.defineBinding(
-                "__musicoComplete",
-                FunctionBinding<Unit> { args ->
-                    resultDeferred.complete(args.firstOrNull()?.toString() ?: "")
-                    Unit
-                },
-            )
-        }
-        setupBridge(qjs)
-        val evalJob = runtimeScope.async {
-            try {
-                qjs.evaluate<Any?>(script, sourceFileName, false)
-            } finally {
-                runCatching { qjs.close() }
-            }
-        }
-        return@withLock try {
-            withTimeout(timeoutMs) {
-                val direct = evalJob.await()
-                if (expectAsyncCallback) {
-                    resultDeferred.await()
-                } else {
-                    direct?.toString() ?: ""
+    ): String {
+        drainPendingClosesIfOverLimit()
+        return vmConcurrencySemaphore.withPermit {
+            val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1L))
+            val qjs = synchronized(nativeLifecycleLock) {
+                if (activeEvalCount == 0 && pendingCloseVms.isNotEmpty()) {
+                    drainPendingClosesLocked()
+                }
+                activeEvalCount += 1
+                try {
+                    QuickJs.create(vmDispatcher).apply {
+                        memoryLimit = MEMORY_LIMIT_BYTES
+                        maxStackSize = MAX_STACK_SIZE_BYTES
+                    }
+                } catch (t: Throwable) {
+                    activeEvalCount = (activeEvalCount - 1).coerceAtLeast(0)
+                    throw t
                 }
             }
-        } catch (timeout: TimeoutCancellationException) {
-            evalJob.cancel()
-            resultDeferred.cancel()
-            withContext(NonCancellable) {
-                withTimeoutOrNull(50L) { evalJob.join() }
+            val resultDeferred = CompletableDeferred<String>()
+            try {
+                if (expectAsyncCallback) {
+                    qjs.defineBinding(
+                        "__musicoComplete",
+                        FunctionBinding<Unit> { args ->
+                            resultDeferred.complete(args.firstOrNull()?.toString() ?: "")
+                            Unit
+                        },
+                    )
+                }
+                setupBridge(qjs, deadlineNanos)
+            } catch (t: Throwable) {
+                synchronized(nativeLifecycleLock) {
+                    activeEvalCount = (activeEvalCount - 1).coerceAtLeast(0)
+                    pendingCloseVms.addLast(qjs)
+                    if (activeEvalCount == 0) {
+                        drainPendingClosesLocked()
+                    }
+                }
+                throw t
             }
-            throw CloudSourceException(
-                CloudErrorCode.EXTENSION_RUNTIME_ERROR,
-                "Extension execution timed out after ${timeoutMs}ms",
-                timeout,
-            )
-        } catch (cancel: CancellationException) {
-            evalJob.cancel()
-            resultDeferred.cancel()
-            withContext(NonCancellable) {
-                withTimeoutOrNull(50L) { evalJob.join() }
+            var jobCompleted = false
+            var wasQuarantined = false
+            var countedOut = false
+            var enqueuedForClose = false
+            val evalJob = runtimeScope.async {
+                try {
+                    qjs.evaluate<Any?>(script, sourceFileName, false)
+                } finally {
+                    // QuickJs.close() both busy-spins on jsMutex.tryLock() AND (in quickjs-kt:1.0.0-alpha13)
+                    // unconditionally calls native clear_java_vm_cache() + clear_jni_refs_cache() in
+                    // releaseGlobals(), which wipes process-global JavaVM* and JNI class refs for any
+                    // concurrently executing QuickJs instance. Enqueue qjs for close ONLY here after
+                    // evaluate() unwinds, and drain closes only when activeEvalCount reaches 0.
+                    synchronized(nativeLifecycleLock) {
+                        if (!countedOut) {
+                            countedOut = true
+                            activeEvalCount = (activeEvalCount - 1).coerceAtLeast(0)
+                        }
+                        if (!enqueuedForClose) {
+                            enqueuedForClose = true
+                            pendingCloseVms.addLast(qjs)
+                        }
+                        if (activeEvalCount == 0) {
+                            drainPendingClosesLocked()
+                        }
+                    }
+                    synchronized(poolLock) {
+                        jobCompleted = true
+                        if (wasQuarantined) {
+                            wasQuarantined = false
+                            releaseQuarantineSlotLocked()
+                        }
+                    }
+                }
             }
-            throw cancel
-        } catch (err: QuickJsException) {
-            if (expectAsyncCallback && resultDeferred.isCompleted) {
-                return@withLock resultDeferred.getCompleted()
+            suspend fun cleanupInterruptedEval() {
+                evalJob.cancel()
+                resultDeferred.cancel()
+                withContext(NonCancellable) {
+                    withTimeoutOrNull(50L) { evalJob.join() }
+                }
+                if (evalJob.isCompleted) {
+                    // evalJob completed (either its finally ran, OR it was cancelled before starting
+                    // so finally never executed). Never quarantine a completed job; ensure qjs is
+                    // accounted for and enqueued for close once.
+                    synchronized(nativeLifecycleLock) {
+                        if (!countedOut) {
+                            countedOut = true
+                            activeEvalCount = (activeEvalCount - 1).coerceAtLeast(0)
+                        }
+                        if (!enqueuedForClose) {
+                            enqueuedForClose = true
+                            pendingCloseVms.addLast(qjs)
+                        }
+                        if (activeEvalCount == 0) {
+                            drainPendingClosesLocked()
+                        }
+                    }
+                } else {
+                    val isWedged = synchronized(poolLock) {
+                        if (!jobCompleted && !wasQuarantined) {
+                            wasQuarantined = true
+                            acquireQuarantineSlotLocked()
+                            true
+                        } else {
+                            !jobCompleted
+                        }
+                    }
+                    if (isWedged) {
+                        synchronized(nativeLifecycleLock) {
+                            if (!countedOut) {
+                                countedOut = true
+                                activeEvalCount = (activeEvalCount - 1).coerceAtLeast(0)
+                                if (activeEvalCount == 0 && pendingCloseVms.isNotEmpty()) {
+                                    drainPendingClosesLocked()
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            resultDeferred.cancel()
-            throw CloudSourceException(
-                CloudErrorCode.EXTENSION_RUNTIME_ERROR,
-                err.message ?: "Extension JS runtime error",
-                err,
-            )
+            try {
+                withTimeout(timeoutMs) {
+                    val direct = evalJob.await()
+                    if (expectAsyncCallback) {
+                        resultDeferred.await()
+                    } else {
+                        direct?.toString() ?: ""
+                    }
+                }
+            } catch (timeout: TimeoutCancellationException) {
+                cleanupInterruptedEval()
+                throw CloudSourceException(
+                    CloudErrorCode.EXTENSION_RUNTIME_ERROR,
+                    "Extension execution timed out after ${timeoutMs}ms",
+                    timeout,
+                )
+            } catch (cancel: CancellationException) {
+                cleanupInterruptedEval()
+                throw cancel
+            } catch (err: QuickJsException) {
+                if (expectAsyncCallback && resultDeferred.isCompleted) {
+                    return@withPermit resultDeferred.getCompleted()
+                }
+                resultDeferred.cancel()
+                throw CloudSourceException(
+                    CloudErrorCode.EXTENSION_RUNTIME_ERROR,
+                    err.message ?: "Extension JS runtime error",
+                    err,
+                )
+            }
         }
     }
 
@@ -1269,14 +1426,88 @@ class QuickJsExtensionRuntime(
         const val DEFAULT_SHORT_TIMEOUT_MS = 15_000L
         const val DEFAULT_LONG_TIMEOUT_MS = 60_000L
         const val DEFAULT_SEARCH_LIMIT = 20
+        internal const val MAX_CONCURRENT_VMS = 4
+        internal const val MAX_QUARANTINE_THREADS = 4
+        private const val MAX_PENDING_CLOSES = 8
+        private const val POOL_KEEP_ALIVE_SECONDS = 30L
         private const val HEX_CHARS = "0123456789abcdef"
         private val threadCounter = AtomicInteger(1)
-        private val daemonDispatcher = Executors.newCachedThreadPool { runnable ->
+        private val poolLock = Any()
+        private var quarantinedThreads = 0
+        private val nativeLifecycleLock = Any()
+        private var activeEvalCount = 0
+        private val pendingCloseVms = ArrayDeque<QuickJs>()
+        private val drainMutex = Mutex()
+        private val vmExecutor = ThreadPoolExecutor(
+            MAX_CONCURRENT_VMS,
+            MAX_CONCURRENT_VMS,
+            POOL_KEEP_ALIVE_SECONDS,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue(),
+        ) { runnable ->
             Thread(runnable, "musico-quickjs-${threadCounter.getAndIncrement()}").apply {
                 isDaemon = true
             }
-        }.asCoroutineDispatcher()
-        private val vmLifecycleMutex = Mutex()
-        private val runtimeScope = CoroutineScope(SupervisorJob() + daemonDispatcher)
+        }.apply {
+            allowCoreThreadTimeOut(true)
+        }
+        private val vmDispatcher = vmExecutor.asCoroutineDispatcher()
+        private val vmConcurrencySemaphore = Semaphore(MAX_CONCURRENT_VMS)
+        private val runtimeScope = CoroutineScope(SupervisorJob() + vmDispatcher)
+
+        private suspend fun drainPendingClosesIfOverLimit() {
+            val needsDrain = synchronized(nativeLifecycleLock) { pendingCloseVms.size >= MAX_PENDING_CLOSES }
+            if (!needsDrain) return
+            drainMutex.withLock {
+                val stillNeedsDrain = synchronized(nativeLifecycleLock) { pendingCloseVms.size >= MAX_PENDING_CLOSES }
+                if (!stillNeedsDrain) return@withLock
+                // Lock order: drainMutex -> vmConcurrencySemaphore -> nativeLifecycleLock.
+                // Acquiring all permits waits for active healthy VMs to finish so close() never
+                // clears the global JNI JavaVM cache while another VM is executing.
+                var acquired = 0
+                try {
+                    while (acquired < MAX_CONCURRENT_VMS) {
+                        vmConcurrencySemaphore.acquire()
+                        acquired += 1
+                    }
+                    synchronized(nativeLifecycleLock) {
+                        if (activeEvalCount == 0) {
+                            drainPendingClosesLocked()
+                        }
+                    }
+                } finally {
+                    repeat(acquired) { vmConcurrencySemaphore.release() }
+                }
+            }
+        }
+
+        private fun drainPendingClosesLocked() {
+            while (pendingCloseVms.isNotEmpty()) {
+                val vm = pendingCloseVms.removeFirst()
+                runCatching { vm.close() }
+            }
+        }
+
+        private fun acquireQuarantineSlotLocked() {
+            quarantinedThreads += 1
+            val target = MAX_CONCURRENT_VMS + quarantinedThreads.coerceAtMost(MAX_QUARANTINE_THREADS)
+            if (target > vmExecutor.maximumPoolSize) {
+                vmExecutor.maximumPoolSize = target
+            }
+            if (target > vmExecutor.corePoolSize) {
+                vmExecutor.corePoolSize = target
+            }
+        }
+
+        private fun releaseQuarantineSlotLocked() {
+            quarantinedThreads = (quarantinedThreads - 1).coerceAtLeast(0)
+            val target = MAX_CONCURRENT_VMS + quarantinedThreads.coerceAtMost(MAX_QUARANTINE_THREADS)
+            if (target < vmExecutor.corePoolSize) {
+                vmExecutor.corePoolSize = target
+            }
+            if (target < vmExecutor.maximumPoolSize) {
+                vmExecutor.maximumPoolSize = target
+            }
+        }
     }
 }

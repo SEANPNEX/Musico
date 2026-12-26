@@ -374,7 +374,7 @@ class GoogleDriveClient(
 
         val visitedFolders = mutableSetOf(rootFolderId)
         val pendingQueue = ArrayList<DriveFolderNode>()
-        val knownFolderPaths = LinkedHashSet<String>()
+        val initialFolderPaths = LinkedHashSet<String>()
         val collectedTracks = ArrayList<CloudTrackMetadata>(rootResult.tracks)
 
         if (MAX_FOLDER_DEPTH > 0) {
@@ -382,7 +382,9 @@ class GoogleDriveClient(
                 if (visitedFolders.size >= MAX_FOLDERS) break
                 if (visitedFolders.add(sub.folderId)) {
                     pendingQueue.add(sub)
-                    knownFolderPaths.add(sub.folderPath)
+                    if (sub.folderPath.isNotEmpty()) {
+                        initialFolderPaths.add(sub.folderPath)
+                    }
                 }
             }
         }
@@ -393,7 +395,7 @@ class GoogleDriveClient(
                 rootRemoteId = rootFolderId,
                 rootTitle = rootTitle,
                 batchTracks = rootResult.tracks,
-                knownFolderPaths = knownFolderPaths.toSet(),
+                knownFolderPaths = initialFolderPaths,
                 progress = DriveCrawlProgress(
                     rootTitle = rootTitle,
                     completedFolders = 1,
@@ -432,7 +434,7 @@ class GoogleDriveClient(
             }
             try {
                 coroutineScope {
-                    val workerCount = minOf(MAX_CONCURRENT_WORKERS, pendingQueue.size.coerceAtLeast(1))
+                    val workerCount = MAX_CONCURRENT_WORKERS
                     repeat(workerCount) {
                         launch {
                             while (true) {
@@ -481,12 +483,15 @@ class GoogleDriveClient(
                                     val batchTracks = fetched?.tracks.orEmpty()
                                     collectedTracks.addAll(batchTracks)
 
+                                    val newlyDiscoveredPaths = LinkedHashSet<String>()
                                     if (fetched != null && node.depth < MAX_FOLDER_DEPTH) {
                                         for (child in fetched.subfolders) {
                                             if (visitedFolders.size >= MAX_FOLDERS) break
                                             if (visitedFolders.add(child.folderId)) {
                                                 pendingQueue.add(child)
-                                                knownFolderPaths.add(child.folderPath)
+                                                if (child.folderPath.isNotEmpty()) {
+                                                    newlyDiscoveredPaths.add(child.folderPath)
+                                                }
                                                 wakeWorkers += 1
                                             }
                                         }
@@ -502,7 +507,7 @@ class GoogleDriveClient(
                                                 rootRemoteId = rootFolderId,
                                                 rootTitle = rootTitle,
                                                 batchTracks = batchTracks,
-                                                knownFolderPaths = knownFolderPaths.toSet(),
+                                                knownFolderPaths = newlyDiscoveredPaths,
                                                 progress = DriveCrawlProgress(
                                                     rootTitle = rootTitle,
                                                     completedFolders = completedFolders,
@@ -774,10 +779,15 @@ class GoogleDriveClient(
     private suspend fun getWithRetry(
         url: String,
         headers: Map<String, String>,
+        maxBytes: Int? = null,
     ): CloudHttpResponse {
         var attempt = 0
         while (true) {
-            val resp = httpClient.get(url, headers = headers, followRedirects = true)
+            val resp = if (maxBytes != null) {
+                httpClient.getRange(url, headers = headers, maxBytes = maxBytes)
+            } else {
+                httpClient.get(url, headers = headers, followRedirects = true)
+            }
             val shouldRetry = resp.statusCode == 429 || resp.statusCode in 500..599
             if (!shouldRetry || attempt >= MAX_HTTP_RETRIES) {
                 return resp
@@ -880,7 +890,7 @@ class GoogleDriveClient(
             val probeHeaders = headers + ("Range" to "bytes=0-0")
             val probeUrl = buildUserContentDownloadUrl(fileId, resourceKey)
             val probeResp = runCatching {
-                httpClient.get(probeUrl, headers = probeHeaders, followRedirects = true)
+                httpClient.getRange(probeUrl, headers = probeHeaders, maxBytes = RANGE_PROBE_MAX_BYTES)
             }.getOrNull()
             if (probeResp != null) {
                 if (isAuthOrNotFound(probeResp)) {
@@ -995,7 +1005,7 @@ class GoogleDriveClient(
         var lastError: Throwable? = null
         for (candidateUrl in candidates) {
             val resp = try {
-                httpClient.get(candidateUrl, headers = probeHeaders, followRedirects = true)
+                httpClient.getRange(candidateUrl, headers = probeHeaders, maxBytes = RANGE_PROBE_MAX_BYTES)
             } catch (err: IOException) {
                 lastError = err
                 continue
@@ -1362,6 +1372,7 @@ class GoogleDriveClient(
         resourceKey: String?,
         targetIdForRk: String?,
         extraHeaders: Map<String, String> = emptyMap(),
+        maxBytes: Int? = null,
     ): Pair<CloudHttpResponse, String>? {
         val provider = oauthTokenProvider ?: return null
         val firstToken = provider(false)?.takeIf { it.isNotBlank() } ?: return null
@@ -1379,12 +1390,12 @@ class GoogleDriveClient(
         }
 
         var activeToken = firstToken
-        var resp = getWithRetry(url, headers = buildAuthHeaders(activeToken))
+        var resp = getWithRetry(url, headers = buildAuthHeaders(activeToken), maxBytes = maxBytes)
         if (resp.statusCode == 401) {
             val refreshed = provider(true)?.takeIf { it.isNotBlank() }
             if (refreshed != null) {
                 activeToken = refreshed
-                resp = getWithRetry(url, headers = buildAuthHeaders(activeToken))
+                resp = getWithRetry(url, headers = buildAuthHeaders(activeToken), maxBytes = maxBytes)
             }
         }
         return resp to activeToken
@@ -1467,6 +1478,7 @@ class GoogleDriveClient(
             resourceKey = decoded.resourceKey,
             targetIdForRk = decoded.fileId,
             extraHeaders = mapOf("Range" to "bytes=0-0"),
+            maxBytes = RANGE_PROBE_MAX_BYTES,
         ) ?: return null
 
         if (resp.statusCode == 403 || resp.statusCode == 404) return null
@@ -1509,7 +1521,8 @@ class GoogleDriveClient(
         private const val MAX_FOLDERS = 2000
         private const val MAX_API_PAGES = 100
         private const val IVD_TRUNCATION_THRESHOLD = 50
-        private const val MAX_CONCURRENT_WORKERS = 4
+        internal const val MAX_CONCURRENT_WORKERS = 4
+        internal const val RANGE_PROBE_MAX_BYTES = 256 * 1024
         private const val MAX_HTTP_RETRIES = 3
         internal const val FALLBACK_ARTIST = "Unknown Artist"
         private const val DEFAULT_STREAM_TTL_MS = 60L * 60L * 1000L

@@ -849,7 +849,7 @@ class CloudExporter(
             ?: trackedSubInfo?.cookie?.trim()?.takeIf { it.isNotEmpty() }
             ?: (if (rootMatchesTarget) root.cookie?.trim()?.takeIf { it.isNotEmpty() } else null)
 
-        val urlClassified = providerRegistry.classifyUrl(rawSource)
+        val urlClassified = providerRegistry.classifyUrlAsync(rawSource)
         val kindHint = urlClassified?.provider?.rootKind
             ?: inferCloudKindFromUrl(rawSource)
             ?: overrideCloudKind
@@ -1512,8 +1512,8 @@ class CloudExporter(
         return current
     }
 
-    private fun inferCloudKindFromUrl(rawUrl: String): RootKind? =
-        providerRegistry.classifyUrl(rawUrl)?.provider?.rootKind
+    private suspend fun inferCloudKindFromUrl(rawUrl: String): RootKind? =
+        providerRegistry.classifyUrlAsync(rawUrl)?.provider?.rootKind
 
     private fun downloadHeadersFor(track: Track, stream: ResolvedStream): Map<String, String> =
         providerRegistry.providerForTrack(track, null)?.downloadHeaders(stream) ?: stream.headers

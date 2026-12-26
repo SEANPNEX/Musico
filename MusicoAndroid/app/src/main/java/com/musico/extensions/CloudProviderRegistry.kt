@@ -98,6 +98,8 @@ interface CloudSourceProvider {
 
     fun canHandle(rawInput: String): CloudUrlMatch?
 
+    suspend fun canHandleAsync(rawInput: String): CloudUrlMatch? = canHandle(rawInput)
+
     fun matchesUrlPatternFast(rawInput: String): Boolean = canHandle(rawInput) != null
 
     suspend fun fetchCollection(sourceUrl: String, cookie: String? = null): CloudPlaylistResult
@@ -371,6 +373,41 @@ class CloudProviderRegistry(
 
         for (extProvider in activeExtensionProviders()) {
             val match = extProvider.canHandle(rawInput)
+            if (match != null) {
+                return ClassifiedCloudUrl(
+                    provider = extProvider,
+                    normalizedUrl = match.normalizedUrl,
+                    remoteId = match.remoteId,
+                    kind = match.kind,
+                )
+            }
+        }
+        return null
+    }
+
+    suspend fun classifyUrlAsync(rawInput: String, providerIdHint: String? = null): ClassifiedCloudUrl? {
+        val clean = extractCloudSourceInput(rawInput)
+        if (clean.isEmpty()) return null
+
+        if (!providerIdHint.isNullOrBlank()) {
+            val provider = providerForId(providerIdHint)
+                ?: throw CloudSourceException(
+                    CloudErrorCode.EXTENSION_UNAVAILABLE,
+                    "Cloud provider unavailable: $providerIdHint",
+                )
+            val match = provider.canHandleAsync(rawInput) ?: return null
+            return ClassifiedCloudUrl(
+                provider = provider,
+                normalizedUrl = match.normalizedUrl,
+                remoteId = match.remoteId,
+                kind = match.kind,
+            )
+        }
+
+        classifyBuiltin(clean)?.let { return it }
+
+        for (extProvider in activeExtensionProviders()) {
+            val match = extProvider.canHandleAsync(rawInput)
             if (match != null) {
                 return ClassifiedCloudUrl(
                     provider = extProvider,

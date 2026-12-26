@@ -1,5 +1,6 @@
 package com.musico.extensions
 
+import android.os.Looper
 import com.musico.cloud.CloudErrorCode
 import com.musico.cloud.CloudPlaylistResult
 import com.musico.cloud.CloudQualityOption
@@ -24,6 +25,7 @@ import kotlinx.serialization.json.JsonObject
 class JsExtensionCloudProvider(
     val extension: InstalledExtension,
     private val runtime: QuickJsExtensionRuntime,
+    private val isMainThread: () -> Boolean = ::isAndroidMainLooper,
 ) : CloudSourceProvider {
 
     private data class FolderCrawlNode(
@@ -69,16 +71,18 @@ class JsExtensionCloudProvider(
         }
     }
 
-    override fun canHandle(rawInput: String): CloudUrlMatch? {
-        if (!matchesUrlPatternFast(rawInput)) return null
+    private fun extractMatchedCandidate(rawInput: String): String {
         val candidates = extractCloudSourceInputs(rawInput)
-        val extracted = candidates.firstOrNull { cand ->
+        return candidates.firstOrNull { cand ->
             compiledPatterns.any { it.containsMatchIn(cand) }
         } ?: candidates.firstOrNull() ?: rawInput.trim()
+    }
+
+    override suspend fun canHandleAsync(rawInput: String): CloudUrlMatch? {
+        if (!matchesUrlPatternFast(rawInput)) return null
+        val extracted = extractMatchedCandidate(rawInput)
         val result = runCatching {
-            runBlocking(Dispatchers.IO) {
-                runtime.canHandle(extension, rawText = rawInput.trim(), extractedUrl = extracted)
-            }
+            runtime.canHandle(extension, rawText = rawInput.trim(), extractedUrl = extracted)
         }.getOrNull() ?: return null
         if (!result.matched) return null
         return CloudUrlMatch(
@@ -86,6 +90,18 @@ class JsExtensionCloudProvider(
             remoteId = result.remoteId?.trim()?.takeIf { it.isNotEmpty() },
             kind = result.kind?.trim()?.takeIf { it.isNotEmpty() },
         )
+    }
+
+    override fun canHandle(rawInput: String): CloudUrlMatch? {
+        if (!matchesUrlPatternFast(rawInput)) return null
+        // Never block the Android Main Looper with runBlocking into QuickJS; callers on Main
+        // must use previewProvider() / matchesUrlPatternFast() or canHandleAsync().
+        if (isMainThread()) return null
+        return runCatching {
+            runBlocking(Dispatchers.IO) {
+                canHandleAsync(rawInput)
+            }
+        }.getOrNull()
     }
 
     override suspend fun fetchCollection(sourceUrl: String, cookie: String?): CloudPlaylistResult {
@@ -184,7 +200,7 @@ class JsExtensionCloudProvider(
 
         val visitedFolders = mutableSetOf<String>()
         val pendingQueue = ArrayList<FolderCrawlNode>()
-        val knownFolderPaths = LinkedHashSet<String>()
+        val initialFolderPaths = LinkedHashSet<String>()
         val collectedTracks = ArrayList<CloudTrackMetadata>(rootTracks)
 
         for (sub in rootSubfolders) {
@@ -194,7 +210,7 @@ class JsExtensionCloudProvider(
             if (visitedFolders.add(visitKey)) {
                 pendingQueue.add(node)
                 if (node.folderPath.isNotEmpty()) {
-                    knownFolderPaths.add(node.folderPath)
+                    initialFolderPaths.add(node.folderPath)
                 }
             }
         }
@@ -205,7 +221,7 @@ class JsExtensionCloudProvider(
                 rootRemoteId = remoteId,
                 rootTitle = title,
                 batchTracks = rootTracks,
-                knownFolderPaths = knownFolderPaths.toSet(),
+                knownFolderPaths = initialFolderPaths,
                 completedFolders = 1,
                 totalDiscoveredFolders = 1 + pendingQueue.size,
                 tracksSoFar = collectedTracks.size,
@@ -234,7 +250,7 @@ class JsExtensionCloudProvider(
         var completedFolders = 1
 
         coroutineScope {
-            val workerCount = minOf(MAX_CONCURRENT_WORKERS, pendingQueue.size.coerceAtLeast(1))
+            val workerCount = MAX_CONCURRENT_WORKERS
             repeat(workerCount) {
                 launch {
                     while (true) {
@@ -276,6 +292,7 @@ class JsExtensionCloudProvider(
                             val batchTracks = folderResult?.first.orEmpty()
                             collectedTracks.addAll(batchTracks)
 
+                            val newlyDiscoveredPaths = LinkedHashSet<String>()
                             val discoveredChildren = folderResult?.second.orEmpty()
                             if (node.depth < MAX_FOLDER_DEPTH) {
                                 for (child in discoveredChildren) {
@@ -289,7 +306,7 @@ class JsExtensionCloudProvider(
                                     if (visitedFolders.add(visitKey)) {
                                         pendingQueue.add(childNode)
                                         if (childNode.folderPath.isNotEmpty()) {
-                                            knownFolderPaths.add(childNode.folderPath)
+                                            newlyDiscoveredPaths.add(childNode.folderPath)
                                         }
                                         wakeWorkers += 1
                                     }
@@ -305,7 +322,7 @@ class JsExtensionCloudProvider(
                                     rootRemoteId = remoteId,
                                     rootTitle = title,
                                     batchTracks = batchTracks,
-                                    knownFolderPaths = knownFolderPaths.toSet(),
+                                    knownFolderPaths = newlyDiscoveredPaths,
                                     completedFolders = completedFolders,
                                     totalDiscoveredFolders = 1 + visitedFolders.size,
                                     tracksSoFar = collectedTracks.size,
@@ -499,6 +516,11 @@ class JsExtensionCloudProvider(
         private const val MAX_PAGES = 100
         private const val MAX_FOLDER_DEPTH = 12
         private const val MAX_FOLDERS = 2000
-        private const val MAX_CONCURRENT_WORKERS = 1
+        internal const val MAX_CONCURRENT_WORKERS = 4
+
+        private fun isAndroidMainLooper(): Boolean = runCatching {
+            val mainLooper = Looper.getMainLooper()
+            mainLooper != null && mainLooper.thread === Thread.currentThread()
+        }.getOrDefault(false)
     }
 }

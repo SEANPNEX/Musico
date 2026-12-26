@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="sharedpref" path="musico_gdrive_oauth.xml" />
+    <exclude domain="file" path="musico/library.json" />
+    <exclude domain="file" path="musico/extensions" />
+    <exclude domain="file" path="musico/artwork" />
+</full-backup-content>

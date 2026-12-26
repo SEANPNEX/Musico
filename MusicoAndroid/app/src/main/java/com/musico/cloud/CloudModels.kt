@@ -242,9 +242,14 @@ internal fun stripSensitiveHeadersIfCrossHost(
     nextUrl: String,
     headers: MutableMap<String, String>,
 ) {
-    val prevHost = runCatching { URL(previousUrl).host.lowercase() }.getOrNull()
-    val nextHost = runCatching { URL(nextUrl).host.lowercase() }.getOrNull()
-    if (prevHost != null && nextHost != null && prevHost != nextHost) {
+    val prev = runCatching { URL(previousUrl) }.getOrNull()
+    val next = runCatching { URL(nextUrl) }.getOrNull()
+    val prevHost = prev?.host?.lowercase()
+    val nextHost = next?.host?.lowercase()
+    val isCrossHost = prevHost != null && nextHost != null && prevHost != nextHost
+    val isSchemeDowngrade = prev?.protocol.equals("https", ignoreCase = true) &&
+        !next?.protocol.equals("https", ignoreCase = true)
+    if (isCrossHost || isSchemeDowngrade) {
         val iterator = headers.keys.iterator()
         while (iterator.hasNext()) {
             val key = iterator.next()
@@ -296,6 +301,7 @@ class UrlConnectionCloudHttpClient(
             headers = headers,
             body = null,
             followRedirects = followRedirects,
+            maxBodyBytes = CLOUD_HTTP_MAX_BODY_BYTES + 1,
         )
     }
 
@@ -373,7 +379,9 @@ class UrlConnectionCloudHttpClient(
                 val code = conn.responseCode
                 if (isRedirectStatus(code)) {
                     val location = conn.getHeaderField("Location") ?: return@withContext code
-                    currentUrl = URL(URL(currentUrl), location).toString()
+                    val nextUrl = URL(URL(currentUrl), location).toString()
+                    stripSensitiveHeadersIfCrossHost(currentUrl, nextUrl, probeHeaders)
+                    currentUrl = nextUrl
                     continue
                 }
                 return@withContext code
@@ -392,9 +400,9 @@ class UrlConnectionCloudHttpClient(
         followRedirects: Boolean,
         maxRedirects: Int = MAX_REDIRECTS - 1,
         timeoutOverrideMs: Int? = null,
-        maxBodyBytes: Int? = null,
+        maxBodyBytes: Int? = CLOUD_HTTP_MAX_BODY_BYTES + 1,
         urlValidator: ((String) -> Unit)? = null,
-        stripSensitiveHeadersOnCrossHostRedirect: Boolean = false,
+        stripSensitiveHeadersOnCrossHostRedirect: Boolean = true,
         defaultJsonContentType: Boolean = true,
     ): CloudHttpResponse {
         var currentUrl = initialUrl
