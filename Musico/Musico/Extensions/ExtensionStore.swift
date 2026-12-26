@@ -3,19 +3,30 @@ import Observation
 import SwiftUI
 
 /// Thread-safe per-extension persistence backing `ctx.kv`, `ctx.settings`, and `ctx.log`.
+/// Debounces `kv.json` and `logs.json` writes via `SerialDebouncedWriter` on `Persistence.writerQueue`.
 final class ExtensionHostStorage: ExtensionRuntimeHostDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private let baseDirectory: URL
+    private let persistenceDelay: TimeInterval
+    private let onDidWrite: (@Sendable (URL) -> Void)?
     private var kvByExt: [String: [String: ExtensionKVEntry]] = [:]
     private var settingsByExt: [String: [String: ExtensionSettingValue]] = [:]
     private var cookiesByExt: [String: String] = [:]
     private var streamQualityByExt: [String: String] = [:]
     private var downloadQualityByExt: [String: String] = [:]
     private var logsByExt: [String: [ExtensionLogEntry]] = [:]
+    private var kvWritersByExt: [String: SerialDebouncedWriter<[String: ExtensionKVEntry]>] = [:]
+    private var logWritersByExt: [String: SerialDebouncedWriter<[ExtensionLogEntry]>] = [:]
     var onLogsChanged: (@Sendable (String) -> Void)?
 
-    init(baseDirectory: URL) {
+    init(
+        baseDirectory: URL,
+        persistenceDelay: TimeInterval = Persistence.defaultDebounceDelay,
+        onDidWrite: (@Sendable (URL) -> Void)? = nil
+    ) {
         self.baseDirectory = baseDirectory
+        self.persistenceDelay = persistenceDelay
+        self.onDidWrite = onDidWrite
     }
 
     func loadExtension(
@@ -107,7 +118,11 @@ final class ExtensionHostStorage: ExtensionRuntimeHostDelegate, @unchecked Senda
             streamQualityByExt.removeValue(forKey: id)
             downloadQualityByExt.removeValue(forKey: id)
             logsByExt.removeValue(forKey: id)
+            kvWritersByExt.removeValue(forKey: id)
+            logWritersByExt.removeValue(forKey: id)
         }
+        // Drain any already-executing write on writerQueue before the caller deletes `extDir`.
+        Persistence.writerQueue.sync {}
     }
 
     func logs(for extensionID: String) -> [ExtensionLogEntry] {
@@ -115,29 +130,27 @@ final class ExtensionHostStorage: ExtensionRuntimeHostDelegate, @unchecked Senda
     }
 
     func clearLogs(for extensionID: String) {
-        lock.withLock {
+        let writer: SerialDebouncedWriter<[ExtensionLogEntry]> = lock.withLock {
             logsByExt[extensionID] = []
+            return logWriterLocked(for: extensionID)
         }
-        let logsURL = baseDirectory.appendingPathComponent(extensionID, isDirectory: true).appendingPathComponent("logs.json")
-        try? Persistence.save([ExtensionLogEntry](), to: logsURL)
+        writer.flush(force: true)
         onLogsChanged?(extensionID)
     }
 
     func kvGet(extensionID: String, key: String) -> String? {
-        var didExpire = false
+        var expiredWriter: SerialDebouncedWriter<[String: ExtensionKVEntry]>?
         let result: String? = lock.withLock {
             guard let entry = kvByExt[extensionID]?[key] else { return nil }
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             if let exp = entry.expiresAtMs, nowMs >= exp {
                 kvByExt[extensionID]?.removeValue(forKey: key)
-                didExpire = true
+                expiredWriter = kvWriterLocked(for: extensionID)
                 return nil
             }
             return entry.value
         }
-        if didExpire {
-            saveKV(for: extensionID)
-        }
+        expiredWriter?.schedule()
         return result
     }
 
@@ -146,19 +159,21 @@ final class ExtensionHostStorage: ExtensionRuntimeHostDelegate, @unchecked Senda
             guard let ttlSeconds, ttlSeconds.isFinite, ttlSeconds > 0 else { return nil }
             return Int64(Date().timeIntervalSince1970 * 1000 + ttlSeconds * 1000)
         }()
-        lock.withLock {
+        let writer: SerialDebouncedWriter<[String: ExtensionKVEntry]> = lock.withLock {
             var map = kvByExt[extensionID] ?? [:]
             map[key] = ExtensionKVEntry(value: value, expiresAtMs: expiresAtMs)
             kvByExt[extensionID] = map
+            return kvWriterLocked(for: extensionID)
         }
-        saveKV(for: extensionID)
+        writer.schedule()
     }
 
     func kvRemove(extensionID: String, key: String) {
-        lock.withLock {
+        let writer: SerialDebouncedWriter<[String: ExtensionKVEntry]> = lock.withLock {
             _ = kvByExt[extensionID]?.removeValue(forKey: key)
+            return kvWriterLocked(for: extensionID)
         }
-        saveKV(for: extensionID)
+        writer.schedule()
     }
 
     func settingValue(extensionID: String, key: String) -> ExtensionSettingValue? {
@@ -171,24 +186,66 @@ final class ExtensionHostStorage: ExtensionRuntimeHostDelegate, @unchecked Senda
             level: level,
             message: message
         )
-        let snapshot: [ExtensionLogEntry] = lock.withLock {
+        let writer: SerialDebouncedWriter<[ExtensionLogEntry]> = lock.withLock {
             var list = logsByExt[extensionID] ?? []
             list.append(entry)
             if list.count > 200 {
                 list.removeFirst(list.count - 200)
             }
             logsByExt[extensionID] = list
-            return list
+            return logWriterLocked(for: extensionID)
         }
-        let logsURL = baseDirectory.appendingPathComponent(extensionID, isDirectory: true).appendingPathComponent("logs.json")
-        try? Persistence.save(snapshot, to: logsURL)
+        writer.schedule()
         onLogsChanged?(extensionID)
     }
 
-    private func saveKV(for extensionID: String) {
-        let snapshot = lock.withLock { kvByExt[extensionID] ?? [:] }
-        let kvURL = baseDirectory.appendingPathComponent(extensionID, isDirectory: true).appendingPathComponent("kv.json")
-        try? Persistence.save(snapshot, to: kvURL)
+    /// Synchronously drains all pending `kv.json` and `logs.json` debounced writers to disk.
+    func flush() {
+        let (kvWriters, logWriters) = lock.withLock {
+            (Array(kvWritersByExt.values), Array(logWritersByExt.values))
+        }
+        for writer in kvWriters {
+            writer.flush()
+        }
+        for writer in logWriters {
+            writer.flush()
+        }
+    }
+
+    private func kvWriterLocked(for extensionID: String) -> SerialDebouncedWriter<[String: ExtensionKVEntry]> {
+        if let existing = kvWritersByExt[extensionID] {
+            return existing
+        }
+        let kvURL = baseDirectory
+            .appendingPathComponent(extensionID, isDirectory: true)
+            .appendingPathComponent("kv.json")
+        let writer = SerialDebouncedWriter<[String: ExtensionKVEntry]>(
+            url: kvURL,
+            delay: persistenceDelay,
+            onDidWrite: onDidWrite
+        ) { [weak self] in
+            self?.lock.withLock { self?.kvByExt[extensionID] ?? [:] } ?? [:]
+        }
+        kvWritersByExt[extensionID] = writer
+        return writer
+    }
+
+    private func logWriterLocked(for extensionID: String) -> SerialDebouncedWriter<[ExtensionLogEntry]> {
+        if let existing = logWritersByExt[extensionID] {
+            return existing
+        }
+        let logsURL = baseDirectory
+            .appendingPathComponent(extensionID, isDirectory: true)
+            .appendingPathComponent("logs.json")
+        let writer = SerialDebouncedWriter<[ExtensionLogEntry]>(
+            url: logsURL,
+            delay: persistenceDelay,
+            onDidWrite: onDidWrite
+        ) { [weak self] in
+            self?.lock.withLock { self?.logsByExt[extensionID] ?? [] } ?? []
+        }
+        logWritersByExt[extensionID] = writer
+        return writer
     }
 }
 
@@ -264,7 +321,7 @@ final class ExtensionStore {
     nonisolated init(
         baseDirectory: URL = ExtensionStore.defaultBaseDirectory,
         registry: CloudProviderRegistry = .shared,
-        transport: any CloudHTTPTransport = URLSessionCloudTransport(),
+        transport: any CloudHTTPTransport = URLSessionCloudTransport.ephemeral(),
         defaults: UserDefaults = .standard,
         shortTimeoutMs: Int = JSExtensionRuntime.defaultShortTimeoutMs,
         longTimeoutMs: Int = JSExtensionRuntime.defaultLongTimeoutMs
@@ -314,7 +371,9 @@ final class ExtensionStore {
 
     // MARK: - Lifecycle
 
-    nonisolated func flushHostStorage() {}
+    nonisolated func flushHostStorage() {
+        hostStorage.flush()
+    }
 
     // MARK: - Lookup & Availability
 
@@ -458,7 +517,10 @@ final class ExtensionStore {
 
             let response: HTTPResponseData
             do {
-                response = try await transport.rawRequest(request)
+                response = try await transport.rawRequest(
+                    request,
+                    maxBytes: ExtensionArchiveReader.maxArchiveBytes + 1
+                )
             } catch {
                 throw ExtensionImportError.downloadFailed(error.localizedDescription)
             }

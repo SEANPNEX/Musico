@@ -132,8 +132,104 @@ actor CloudAudioCache {
     }()
 
     private static let supportedExtensions = ["m4a", "mp4", "flac", "mp3", "aac", "wav", "ogg", "opus", "webm", "aif", "aiff", "alac", "caf"]
-    private static let streamBufferBytes = 65_536
+    private static let supportedExtensionsSet = Set(supportedExtensions)
     private static let maxConcurrentChunks = 4
+
+    /// Lock-protected O(1) index of cached audio files keyed by `Track.safeCacheStem(for:)`.
+    /// Lazily scanned once from disk and updated on store, move, remove, and LRU eviction so
+    /// synchronous UI queries (`hasCachedFileSync`) never hit `FileManager.contentsOfDirectory`.
+    private final class CachedStemIndex: @unchecked Sendable {
+        private let lock = NSLock()
+        private let directory: URL
+        private var didInitialScan = false
+        private var cachedFilesByStem: [String: Set<String>] = [:]
+        private var stemByFileName: [String: String] = [:]
+
+        init(directory: URL) {
+            self.directory = directory
+        }
+
+        func hasCachedFile(forStem stem: String) -> Bool {
+            lock.withLock {
+                ensureScannedLocked()
+                guard let files = cachedFilesByStem[stem] else { return false }
+                return !files.isEmpty
+            }
+        }
+
+        func record(stem: String, fileName: String) {
+            lock.withLock {
+                ensureScannedLocked()
+                insertLocked(stem: stem, fileName: fileName)
+            }
+        }
+
+        /// Removes all indexed filenames for `stem` and returns them so the caller can unlink them.
+        func removeAll(forStem stem: String) -> Set<String> {
+            lock.withLock {
+                ensureScannedLocked()
+                guard let removed = cachedFilesByStem.removeValue(forKey: stem) else {
+                    return []
+                }
+                for name in removed {
+                    stemByFileName.removeValue(forKey: name)
+                }
+                return removed
+            }
+        }
+
+        func removeFile(named fileName: String) {
+            lock.withLock {
+                ensureScannedLocked()
+                let stem = stemByFileName.removeValue(forKey: fileName) ?? Self.stem(fromFileName: fileName)
+                guard let stem, var files = cachedFilesByStem[stem] else { return }
+                files.remove(fileName)
+                if files.isEmpty {
+                    cachedFilesByStem.removeValue(forKey: stem)
+                } else {
+                    cachedFilesByStem[stem] = files
+                }
+            }
+        }
+
+        private func ensureScannedLocked() {
+            guard !didInitialScan else { return }
+            didInitialScan = true
+            guard let urls = try? FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) else {
+                return
+            }
+            for url in urls {
+                let name = url.lastPathComponent
+                if let stem = Self.stem(fromFileName: name) {
+                    insertLocked(stem: stem, fileName: name)
+                }
+            }
+        }
+
+        private func insertLocked(stem: String, fileName: String) {
+            var set = cachedFilesByStem[stem] ?? []
+            set.insert(fileName)
+            cachedFilesByStem[stem] = set
+            stemByFileName[fileName] = stem
+        }
+
+        private static func stem(fromFileName fileName: String) -> String? {
+            guard !fileName.isEmpty, !fileName.hasPrefix(".") else { return nil }
+            let ext = (fileName as NSString).pathExtension.lowercased()
+            guard CloudAudioCache.supportedExtensionsSet.contains(ext) else { return nil }
+            let base = (fileName as NSString).deletingPathExtension
+            guard !base.isEmpty else { return nil }
+            if let sep = base.range(of: "__") {
+                let prefix = String(base[..<sep.lowerBound])
+                return prefix.isEmpty ? base : prefix
+            }
+            return base
+        }
+    }
 
     private final class InFlightEntry {
         let id = UUID()
@@ -147,6 +243,7 @@ actor CloudAudioCache {
     let usesCustomDownloader: Bool
     private let resolver: any CloudStreamResolving
     private let downloader: (@Sendable (URL, [String: String]) async throws -> (tempFile: URL, statusCode: Int, contentType: String?))?
+    private let stemIndex: CachedStemIndex
     private var inFlight: [String: InFlightEntry] = [:]
 
     init(
@@ -160,6 +257,7 @@ actor CloudAudioCache {
         self.resolver = resolver
         self.downloader = downloader
         self.usesCustomDownloader = downloader != nil
+        self.stemIndex = CachedStemIndex(directory: directory)
     }
 
     // MARK: Public API
@@ -191,6 +289,7 @@ actor CloudAudioCache {
         for ext in Self.supportedExtensions {
             let candidate = fileURL(trackID: trackID, qualityID: qualityID, ext: ext)
             if FileManager.default.fileExists(atPath: candidate.path) {
+                stemIndex.record(stem: Track.safeCacheStem(for: trackID), fileName: candidate.lastPathComponent)
                 touch(candidate)
                 return candidate
             }
@@ -199,24 +298,7 @@ actor CloudAudioCache {
     }
 
     nonisolated func hasCachedFileSync(for trackID: String) -> Bool {
-        if Self.supportedExtensions.contains(where: { ext in
-            FileManager.default.fileExists(atPath: fileURL(trackID: trackID, qualityID: nil, ext: ext).path)
-        }) {
-            return true
-        }
-        let prefix = Track.safeCacheStem(for: trackID) + "__"
-        guard let urls = try? FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else {
-            return false
-        }
-        return urls.contains { url in
-            let name = url.lastPathComponent
-            let ext = url.pathExtension.lowercased()
-            return name.hasPrefix(prefix) && Self.supportedExtensions.contains(ext)
-        }
+        stemIndex.hasCachedFile(forStem: Track.safeCacheStem(for: trackID))
     }
 
     func resolveStream(
@@ -320,18 +402,15 @@ actor CloudAudioCache {
     }
 
     func remove(trackID: String) {
+        let stem = Track.safeCacheStem(for: trackID)
+        let indexedFiles = stemIndex.removeAll(forStem: stem)
+        for name in indexedFiles {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+        }
         for ext in Self.supportedExtensions {
             let candidate = fileURL(trackID: trackID, qualityID: nil, ext: ext)
-            try? FileManager.default.removeItem(at: candidate)
-        }
-        let prefix = Track.safeCacheStem(for: trackID) + "__"
-        if let urls = try? FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) {
-            for url in urls where url.lastPathComponent.hasPrefix(prefix) {
-                try? FileManager.default.removeItem(at: url)
+            if !indexedFiles.contains(candidate.lastPathComponent) {
+                try? FileManager.default.removeItem(at: candidate)
             }
         }
     }
@@ -346,6 +425,7 @@ actor CloudAudioCache {
         let temp = directory.appendingPathComponent(".tmp-\(UUID().uuidString).\(ext)")
         try data.write(to: temp, options: .atomic)
         try FileManager.default.moveItem(at: temp, to: destination)
+        stemIndex.record(stem: Track.safeCacheStem(for: trackID), fileName: destination.lastPathComponent)
         touch(destination)
         evictIfNeeded(protecting: destination)
         return destination
@@ -487,6 +567,7 @@ actor CloudAudioCache {
             try? FileManager.default.removeItem(at: staged)
             throw error
         }
+        stemIndex.record(stem: Track.safeCacheStem(for: trackID), fileName: destination.lastPathComponent)
         touch(destination)
         evictIfNeeded(protecting: destination)
         return destination
@@ -545,6 +626,7 @@ actor CloudAudioCache {
             if let protectedPath, entry.url.standardizedFileURL.path == protectedPath { continue }
             if (try? FileManager.default.removeItem(at: entry.url)) != nil {
                 total -= entry.size
+                stemIndex.removeFile(named: entry.url.lastPathComponent)
             }
         }
     }
@@ -576,7 +658,6 @@ actor CloudAudioCache {
                     url: url,
                     headers: headers,
                     totalLength: contentLength,
-                    initialChunk: nil,
                     meter: meter
                 )
                 meter.finish()
@@ -602,7 +683,6 @@ actor CloudAudioCache {
         url: URL,
         headers: [String: String],
         totalLength: Int64,
-        initialChunk: (data: Data, contentType: String?)?,
         meter: DownloadProgressMeter
     ) async throws -> (tempFile: URL, statusCode: Int, contentType: String?) {
         let persistentTemp = FileManager.default.temporaryDirectory
@@ -626,18 +706,9 @@ actor CloudAudioCache {
                 throw CloudSourceError.networkError(String(cString: strerror(errno)))
             }
 
-            var startOffset: Int64 = 0
-            var resolvedContentType: String? = initialChunk?.contentType
-            if let initialChunk {
-                let bytes = [UInt8](initialChunk.data)
-                if !bytes.isEmpty {
-                    try pwriteAll(fd: fd, bytes: bytes, offset: 0)
-                }
-                startOffset = Int64(bytes.count)
-            }
-
+            var resolvedContentType: String?
             var ranges: [(start: Int64, end: Int64)] = []
-            var cursor = startOffset
+            var cursor: Int64 = 0
             while cursor < totalLength {
                 let end = min(cursor + chunkSizeBytes - 1, totalLength - 1)
                 ranges.append((cursor, end))
@@ -699,6 +770,12 @@ actor CloudAudioCache {
         }
     }
 
+    private final class ChunkWriteState: @unchecked Sendable {
+        var statusCode: Int = 0
+        var contentType: String?
+        var localWritten: Int64 = 0
+    }
+
     private nonisolated static func downloadChunkWithRetry(
         session: URLSession,
         url: URL,
@@ -708,9 +785,11 @@ actor CloudAudioCache {
         fd: Int32,
         meter: DownloadProgressMeter
     ) async throws -> String? {
+        let expectedCount = end - start + 1
+
         for attempt in 0..<2 {
             try Task.checkCancellation()
-            var localWritten: Int64 = 0
+            let state = ChunkWriteState()
             do {
                 var req = URLRequest(url: url)
                 for (key, value) in headers {
@@ -718,72 +797,55 @@ actor CloudAudioCache {
                 }
                 req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
 
-                let (asyncBytes, response): (URLSession.AsyncBytes, URLResponse)
-                do {
-                    (asyncBytes, response) = try await session.bytes(for: req)
-                } catch {
-                    if Task.isCancelled || (error as? URLError)?.code == .cancelled {
-                        throw CancellationError()
-                    }
-                    throw error
-                }
-
-                guard let http = response as? HTTPURLResponse else {
-                    throw CloudSourceError.networkError(L10n.trNonisolated("Invalid download response."))
-                }
-                let contentType = http.value(forHTTPHeaderField: "Content-Type")
-                if let ct = contentType?.lowercased(), ct.contains("text/html") {
-                    throw CloudSourceError.noPlayableStream
-                }
-                guard http.statusCode == 206 || (http.statusCode == 200 && start == 0) else {
-                    if http.statusCode == 200 && start > 0 {
-                        throw CloudSourceError.networkError("Server ignored Range header.")
-                    }
-                    throw CloudSourceError.networkError(L10n.trNonisolated("Stream returned HTTP %@.", String(http.statusCode)))
-                }
-
-                let expectedCount = end - start + 1
-                var buffer: [UInt8] = []
-                buffer.reserveCapacity(streamBufferBytes)
-
-                do {
-                    for try await byte in asyncBytes {
+                _ = try await ChunkedURLSessionStream.stream(
+                    request: req,
+                    session: session,
+                    onResponse: { http in
+                        let contentType = http.value(forHTTPHeaderField: "Content-Type")
+                        if let ct = contentType?.lowercased(), ct.contains("text/html") {
+                            throw CloudSourceError.noPlayableStream
+                        }
+                        guard http.statusCode == 206 || (http.statusCode == 200 && start == 0) else {
+                            if http.statusCode == 200 && start > 0 {
+                                throw CloudSourceError.networkError("Server ignored Range header.")
+                            }
+                            throw CloudSourceError.networkError(L10n.trNonisolated("Stream returned HTTP %@.", String(http.statusCode)))
+                        }
+                        state.statusCode = http.statusCode
+                        state.contentType = contentType
+                        return true
+                    },
+                    onChunk: { chunk in
                         if Task.isCancelled { throw CancellationError() }
-                        if http.statusCode == 200 && localWritten + Int64(buffer.count) >= expectedCount {
-                            break
-                        }
-                        buffer.append(byte)
-                        if buffer.count >= streamBufferBytes {
-                            try pwriteAll(fd: fd, bytes: buffer, offset: start + localWritten)
-                            let delta = Int64(buffer.count)
-                            localWritten += delta
+                        if state.statusCode == 200 {
+                            let remaining = expectedCount - state.localWritten
+                            if remaining <= 0 {
+                                return false
+                            }
+                            let slice = Int64(chunk.count) > remaining ? chunk.prefix(Int(remaining)) : chunk
+                            try pwriteAll(fd: fd, data: slice, offset: start + state.localWritten)
+                            let delta = Int64(slice.count)
+                            state.localWritten += delta
                             meter.add(bytes: delta)
-                            buffer.removeAll(keepingCapacity: true)
+                            return state.localWritten < expectedCount
+                        } else {
+                            try pwriteAll(fd: fd, data: chunk, offset: start + state.localWritten)
+                            let delta = Int64(chunk.count)
+                            state.localWritten += delta
+                            meter.add(bytes: delta)
+                            return true
                         }
                     }
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    if Task.isCancelled || (error as? URLError)?.code == .cancelled {
-                        throw CancellationError()
-                    }
-                    throw error
-                }
-
-                if !buffer.isEmpty {
-                    try Task.checkCancellation()
-                    try pwriteAll(fd: fd, bytes: buffer, offset: start + localWritten)
-                    let delta = Int64(buffer.count)
-                    localWritten += delta
-                    meter.add(bytes: delta)
-                }
-                return contentType
+                )
+                return state.contentType
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                if Task.isCancelled { throw CancellationError() }
-                if localWritten > 0 {
-                    meter.add(bytes: -localWritten)
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                    throw CancellationError()
+                }
+                if state.localWritten > 0 {
+                    meter.add(bytes: -state.localWritten)
                 }
                 if attempt == 0 {
                     continue
@@ -794,74 +856,22 @@ actor CloudAudioCache {
         throw CloudSourceError.noPlayableStream
     }
 
-    private nonisolated static func fetchRangeBytes(
-        session: URLSession,
-        url: URL,
-        headers: [String: String],
-        range: String,
-        meter: DownloadProgressMeter
-    ) async throws -> (data: Data, statusCode: Int, contentType: String?, contentRange: String?) {
-        var req = URLRequest(url: url)
-        for (key, value) in headers {
-            req.setValue(value, forHTTPHeaderField: key)
-        }
-        req.setValue(range, forHTTPHeaderField: "Range")
+    private final class StreamingFileState: @unchecked Sendable {
+        var statusCode: Int = 0
+        var contentType: String?
+        var tempURL: URL?
+        var handle: FileHandle?
 
-        let (asyncBytes, response): (URLSession.AsyncBytes, URLResponse)
-        do {
-            (asyncBytes, response) = try await session.bytes(for: req)
-        } catch {
-            if Task.isCancelled || (error as? URLError)?.code == .cancelled {
-                throw CancellationError()
+        func closeAndCleanup(deleteFile: Bool) {
+            if let handle {
+                try? handle.close()
+                self.handle = nil
             }
-            throw error
-        }
-
-        guard let http = response as? HTTPURLResponse else {
-            throw CloudSourceError.networkError(L10n.trNonisolated("Invalid download response."))
-        }
-        let contentType = http.value(forHTTPHeaderField: "Content-Type")
-        if let ct = contentType?.lowercased(), ct.contains("text/html") {
-            throw CloudSourceError.noPlayableStream
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            throw CloudSourceError.networkError(L10n.trNonisolated("Stream returned HTTP %@.", String(http.statusCode)))
-        }
-
-        let contentRange = http.value(forHTTPHeaderField: "Content-Range")
-        if let total = parseContentRangeTotal(contentRange) {
-            meter.setTotalBytes(total)
-        } else if http.expectedContentLength > 0 {
-            meter.setTotalBytes(http.expectedContentLength)
-        }
-
-        var data = Data()
-        var buffer: [UInt8] = []
-        buffer.reserveCapacity(streamBufferBytes)
-        do {
-            for try await byte in asyncBytes {
-                if Task.isCancelled { throw CancellationError() }
-                buffer.append(byte)
-                if buffer.count >= streamBufferBytes {
-                    data.append(contentsOf: buffer)
-                    meter.add(bytes: Int64(buffer.count))
-                    buffer.removeAll(keepingCapacity: true)
-                }
+            if deleteFile, let tempURL {
+                try? FileManager.default.removeItem(at: tempURL)
+                self.tempURL = nil
             }
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            if Task.isCancelled || (error as? URLError)?.code == .cancelled {
-                throw CancellationError()
-            }
-            throw error
         }
-        if !buffer.isEmpty {
-            try Task.checkCancellation()
-            data.append(contentsOf: buffer)
-            meter.add(bytes: Int64(buffer.count))
-        }
-        return (data, http.statusCode, contentType, contentRange)
     }
 
     private nonisolated static func downloadStreaming(
@@ -876,103 +886,82 @@ actor CloudAudioCache {
             req.setValue(value, forHTTPHeaderField: key)
         }
 
-        let (asyncBytes, response): (URLSession.AsyncBytes, URLResponse)
+        let state = StreamingFileState()
         do {
-            (asyncBytes, response) = try await session.bytes(for: req)
-        } catch {
-            if Task.isCancelled || (error as? URLError)?.code == .cancelled {
-                throw CancellationError()
-            }
-            throw error
-        }
+            _ = try await ChunkedURLSessionStream.stream(
+                request: req,
+                session: session,
+                onResponse: { http in
+                    let contentType = http.value(forHTTPHeaderField: "Content-Type")
+                    if let ct = contentType?.lowercased(), ct.contains("text/html") {
+                        throw CloudSourceError.noPlayableStream
+                    }
+                    guard (200..<300).contains(http.statusCode) else {
+                        throw CloudSourceError.networkError(L10n.trNonisolated("Stream returned HTTP %@.", String(http.statusCode)))
+                    }
+                    if let total = parseContentRangeTotal(http.value(forHTTPHeaderField: "Content-Range")) {
+                        meter.setTotalBytes(total)
+                    } else if knownTotal == nil, http.expectedContentLength > 0 {
+                        meter.setTotalBytes(http.expectedContentLength)
+                    }
 
-        guard let http = response as? HTTPURLResponse else {
-            throw CloudSourceError.networkError(L10n.trNonisolated("Invalid download response."))
-        }
-        let contentType = http.value(forHTTPHeaderField: "Content-Type")
-        if let ct = contentType?.lowercased(), ct.contains("text/html") {
-            throw CloudSourceError.noPlayableStream
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            throw CloudSourceError.networkError(L10n.trNonisolated("Stream returned HTTP %@.", String(http.statusCode)))
-        }
-
-        if let total = parseContentRangeTotal(http.value(forHTTPHeaderField: "Content-Range")) {
-            meter.setTotalBytes(total)
-        } else if knownTotal == nil, http.expectedContentLength > 0 {
-            meter.setTotalBytes(http.expectedContentLength)
-        }
-
-        let persistentTemp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("musico-dl-\(UUID().uuidString)")
-        guard FileManager.default.createFile(atPath: persistentTemp.path, contents: nil) else {
-            throw CloudSourceError.networkError("Could not create temporary download file.")
-        }
-
-        let handle: FileHandle
-        do {
-            handle = try FileHandle(forWritingTo: persistentTemp)
-        } catch {
-            try? FileManager.default.removeItem(at: persistentTemp)
-            throw error
-        }
-
-        var didClose = false
-        func closeHandle() {
-            if !didClose {
-                try? handle.close()
-                didClose = true
-            }
-        }
-
-        do {
-            var buffer: [UInt8] = []
-            buffer.reserveCapacity(streamBufferBytes)
-            for try await byte in asyncBytes {
-                if Task.isCancelled { throw CancellationError() }
-                buffer.append(byte)
-                if buffer.count >= streamBufferBytes {
-                    try handle.write(contentsOf: buffer)
-                    meter.add(bytes: Int64(buffer.count))
-                    buffer.removeAll(keepingCapacity: true)
+                    let persistentTemp = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("musico-dl-\(UUID().uuidString)")
+                    guard FileManager.default.createFile(atPath: persistentTemp.path, contents: nil) else {
+                        throw CloudSourceError.networkError("Could not create temporary download file.")
+                    }
+                    state.tempURL = persistentTemp
+                    state.handle = try FileHandle(forWritingTo: persistentTemp)
+                    state.statusCode = http.statusCode
+                    state.contentType = contentType
+                    return true
+                },
+                onChunk: { chunk in
+                    if Task.isCancelled { throw CancellationError() }
+                    guard let handle = state.handle else {
+                        throw CloudSourceError.networkError("Temporary download file is not open.")
+                    }
+                    try handle.write(contentsOf: chunk)
+                    meter.add(bytes: Int64(chunk.count))
+                    return true
                 }
+            )
+
+            guard let tempURL = state.tempURL else {
+                throw CloudSourceError.networkError(L10n.trNonisolated("Invalid download response."))
             }
-            if !buffer.isEmpty {
-                try Task.checkCancellation()
-                try handle.write(contentsOf: buffer)
-                meter.add(bytes: Int64(buffer.count))
-            }
-            closeHandle()
-            return (persistentTemp, http.statusCode, contentType)
+            state.closeAndCleanup(deleteFile: false)
+            return (tempURL, state.statusCode, state.contentType)
         } catch {
-            closeHandle()
-            try? FileManager.default.removeItem(at: persistentTemp)
-            if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+            state.closeAndCleanup(deleteFile: true)
+            if error is CancellationError || Task.isCancelled || (error as? URLError)?.code == .cancelled {
                 throw CancellationError()
             }
             throw error
         }
     }
 
-    private nonisolated static func pwriteAll(fd: Int32, bytes: [UInt8], offset: Int64) throws {
-        var written = 0
-        while written < bytes.count {
-            let result = bytes.withUnsafeBytes { raw in
-                Darwin.pwrite(
+    private nonisolated static func pwriteAll(fd: Int32, data: Data, offset: Int64) throws {
+        guard !data.isEmpty else { return }
+        try data.withUnsafeBytes { raw in
+            guard let baseAddress = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let result = Darwin.pwrite(
                     fd,
-                    raw.baseAddress!.advanced(by: written),
-                    bytes.count - written,
+                    baseAddress.advanced(by: written),
+                    raw.count - written,
                     off_t(offset) + off_t(written)
                 )
+                if result < 0 {
+                    if errno == EINTR { continue }
+                    throw CloudSourceError.networkError(String(cString: strerror(errno)))
+                }
+                if result == 0 {
+                    throw CloudSourceError.networkError("Short write to temporary file.")
+                }
+                written += result
             }
-            if result < 0 {
-                if errno == EINTR { continue }
-                throw CloudSourceError.networkError(String(cString: strerror(errno)))
-            }
-            if result == 0 {
-                throw CloudSourceError.networkError("Short write to temporary file.")
-            }
-            written += result
         }
     }
 

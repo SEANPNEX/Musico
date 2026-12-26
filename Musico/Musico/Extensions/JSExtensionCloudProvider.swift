@@ -84,7 +84,7 @@ final class JSExtensionCloudProvider: CloudProgressiveTreeProvider, @unchecked S
         }
     }
 
-    func canHandle(rawText: String, extractedURL: String) -> CloudMatchResult? {
+    func matchesURLPattern(rawText: String, extractedURL: String) -> CloudMatchResult? {
         guard supportsCollection else { return nil }
         let candidates = [extractedURL, rawText]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -99,7 +99,31 @@ final class JSExtensionCloudProvider: CloudProgressiveTreeProvider, @unchecked S
         }
         guard patternMatched else { return nil }
 
-        let outcome = runtime.canHandle(rawText: rawText, extractedURL: extractedURL)
+        let fallbackURL = extractedURL.isEmpty ? rawText : extractedURL
+        return CloudMatchResult(
+            providerID: id,
+            kind: .cloudExtension,
+            extractedURL: fallbackURL,
+            normalizedURL: fallbackURL,
+            remoteID: nil,
+            itemKind: nil
+        )
+    }
+
+    func canHandle(rawText: String, extractedURL: String) -> CloudMatchResult? {
+        matchesURLPattern(rawText: rawText, extractedURL: extractedURL)
+    }
+
+    func canHandleAsync(rawText: String, extractedURL: String) async -> CloudMatchResult? {
+        guard matchesURLPattern(rawText: rawText, extractedURL: extractedURL) != nil else {
+            return nil
+        }
+
+        let outcome = await runtime.canHandleAsync(
+            rawText: rawText,
+            extractedURL: extractedURL,
+            timeoutMs: 2_000
+        )
         guard outcome.matched else { return nil }
 
         let fallbackURL = extractedURL.isEmpty ? rawText : extractedURL

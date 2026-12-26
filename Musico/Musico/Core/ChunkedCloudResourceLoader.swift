@@ -8,7 +8,6 @@ import UniformTypeIdentifiers
 final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
     static let chunkSize: Int64 = 2 * 1024 * 1024
     static let maxCacheBytes = 16 * 1024 * 1024
-    private static let streamBatchBytes = 65_536
 
     private struct CachedChunk {
         let data: Data
@@ -177,11 +176,20 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
                 return
             }
 
-            var cursor = dataRequest.currentOffset
+            final class StreamCursorState: @unchecked Sendable {
+                var cursor: Int64
+                var populatedInfo: Bool = false
+
+                init(cursor: Int64) {
+                    self.cursor = cursor
+                }
+            }
+
+            let streamState = StreamCursorState(cursor: dataRequest.currentOffset)
             let requestsAllToEnd = dataRequest.requestsAllDataToEndOfResource
             let targetEnd = requestsAllToEnd ? Int64.max : (dataRequest.requestedOffset + Int64(dataRequest.requestedLength))
 
-            if !requestsAllToEnd && cursor >= targetEnd {
+            if !requestsAllToEnd && streamState.cursor >= targetEnd {
                 if let infoRequest = loadingRequest.contentInformationRequest {
                     populateContentInfo(infoRequest, mimeType: nil, totalLength: getKnownTotal())
                 }
@@ -189,24 +197,23 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
                 return
             }
 
-            var populatedInfo = false
             while !Task.isCancelled {
-                if !requestsAllToEnd && cursor >= targetEnd {
+                if !requestsAllToEnd && streamState.cursor >= targetEnd {
                     break
                 }
-                if requestsAllToEnd, let knownTotal = getKnownTotal(), cursor >= knownTotal {
+                if requestsAllToEnd, let knownTotal = getKnownTotal(), streamState.cursor >= knownTotal {
                     break
                 }
 
-                let chunkIndex = cursor / Self.chunkSize
+                let chunkIndex = streamState.cursor / Self.chunkSize
                 let chunkStart = chunkIndex * Self.chunkSize
 
                 if let cached = cachedChunk(for: chunkIndex) {
-                    if !populatedInfo, let infoRequest = loadingRequest.contentInformationRequest {
+                    if !streamState.populatedInfo, let infoRequest = loadingRequest.contentInformationRequest {
                         populateContentInfo(infoRequest, mimeType: nil, totalLength: getKnownTotal() ?? Int64(cached.count))
-                        populatedInfo = true
+                        streamState.populatedInfo = true
                     }
-                    let offsetInChunk = Int(cursor - chunkStart)
+                    let offsetInChunk = Int(streamState.cursor - chunkStart)
                     if offsetInChunk >= cached.count {
                         break
                     }
@@ -219,7 +226,7 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
                     if maxEndInChunk > offsetInChunk {
                         let slice = cached.subdata(in: offsetInChunk..<maxEndInChunk)
                         dataRequest.respond(with: slice)
-                        cursor += Int64(slice.count)
+                        streamState.cursor += Int64(slice.count)
                     }
                     if Int64(cached.count) < Self.chunkSize && maxEndInChunk >= cached.count {
                         break
@@ -227,16 +234,16 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
                     continue
                 }
 
-                let infoToPopulate = populatedInfo ? nil : loadingRequest.contentInformationRequest
+                let infoToPopulate = streamState.populatedInfo ? nil : loadingRequest.contentInformationRequest
                 let chunkData = try await fetchAndCacheChunk(
                     chunkIndex: chunkIndex,
                     sourceURL: sourceURL,
                     infoRequest: infoToPopulate,
                     onBytes: { chunkBytes, startOffsetInChunk in
                         if infoToPopulate != nil {
-                            populatedInfo = true
+                            streamState.populatedInfo = true
                         }
-                        let currentChunkOffset = Int(cursor - chunkStart)
+                        let currentChunkOffset = Int(streamState.cursor - chunkStart)
                         let availableEnd = startOffsetInChunk + chunkBytes.count
                         guard availableEnd > currentChunkOffset else { return }
 
@@ -251,15 +258,21 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
                             let localStart = max(0, currentChunkOffset - startOffsetInChunk)
                             let localEnd = sliceEnd - startOffsetInChunk
                             if localEnd > localStart {
-                                let slice = Data(chunkBytes[localStart..<localEnd])
+                                let slice: Data
+                                if localStart == 0 && localEnd == chunkBytes.count {
+                                    slice = chunkBytes
+                                } else {
+                                    let base = chunkBytes.startIndex
+                                    slice = Data(chunkBytes[(base + localStart)..<(base + localEnd)])
+                                }
                                 dataRequest.respond(with: slice)
-                                cursor += Int64(slice.count)
+                                streamState.cursor += Int64(slice.count)
                             }
                         }
                     }
                 )
                 if infoToPopulate != nil {
-                    populatedInfo = true
+                    streamState.populatedInfo = true
                 }
                 if Int64(chunkData.count) < Self.chunkSize {
                     break
@@ -303,11 +316,17 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         return indices.map { (index: $0, url: all[$0]) }
     }
 
+    private final class ChunkFetchAccumulator: @unchecked Sendable {
+        var fullChunk = Data()
+        var chunkOffset = 0
+        var didPopulateInfo = false
+    }
+
     func fetchAndCacheChunk(
         chunkIndex: Int64,
         sourceURL: URL,
         infoRequest: AVAssetResourceLoadingContentInformationRequest?,
-        onBytes: (([UInt8], Int) -> Void)?
+        onBytes: (@Sendable (Data, Int) -> Void)?
     ) async throws -> Data {
         try Task.checkCancellation()
         let chunkStart = chunkIndex * Self.chunkSize
@@ -325,14 +344,12 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             throw CloudSourceError.noPlayableStream
         }
 
-        var fullChunk = Data()
-        var chunkOffset = 0
-        var didPopulateInfo = false
+        let accumulator = ChunkFetchAccumulator()
         var lastError: Error?
 
         for candidate in candidates {
             try Task.checkCancellation()
-            let reqStart = chunkStart + Int64(chunkOffset)
+            let reqStart = chunkStart + Int64(accumulator.chunkOffset)
             if let currentTotal = getKnownTotal(), reqStart >= currentTotal {
                 break
             }
@@ -349,56 +366,45 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             }
             req.setValue("bytes=\(reqStart)-\(effectiveEnd)", forHTTPHeaderField: "Range")
 
-            var batch: [UInt8] = []
-            batch.reserveCapacity(Self.streamBatchBytes)
             do {
-                let (asyncBytes, response) = try await session.bytes(for: req)
-                guard let http = response as? HTTPURLResponse else {
-                    throw CloudSourceError.networkError(L10n.trNonisolated("Invalid server response."))
-                }
-                let contentTypeHeader = http.value(forHTTPHeaderField: "Content-Type")
-                if let ct = contentTypeHeader?.lowercased(), ct.contains("text/html") {
-                    throw CloudSourceError.noPlayableStream
-                }
-                guard http.statusCode == 206 || (http.statusCode == 200 && reqStart == 0) else {
-                    if http.statusCode == 200 && reqStart > 0 {
-                        throw CloudSourceError.networkError("Server ignored Range header.")
+                let http = try await ChunkedURLSessionStream.stream(
+                    request: req,
+                    session: session,
+                    onResponse: { [self] http in
+                        let contentTypeHeader = http.value(forHTTPHeaderField: "Content-Type")
+                        if let ct = contentTypeHeader?.lowercased(), ct.contains("text/html") {
+                            throw CloudSourceError.noPlayableStream
+                        }
+                        guard http.statusCode == 206 || (http.statusCode == 200 && reqStart == 0) else {
+                            if http.statusCode == 200 && reqStart > 0 {
+                                throw CloudSourceError.networkError("Server ignored Range header.")
+                            }
+                            throw CloudSourceError.networkError(L10n.trNonisolated("Stream returned HTTP %@.", String(http.statusCode)))
+                        }
+
+                        if let rangeTotal = Self.parseContentRangeTotal(http.value(forHTTPHeaderField: "Content-Range")) {
+                            self.setKnownTotal(rangeTotal)
+                        } else if http.statusCode == 200, http.expectedContentLength > 0 {
+                            self.setKnownTotal(http.expectedContentLength)
+                        }
+
+                        if !accumulator.didPopulateInfo, let infoRequest {
+                            self.populateContentInfo(infoRequest, mimeType: contentTypeHeader, totalLength: self.getKnownTotal())
+                            accumulator.didPopulateInfo = true
+                        }
+                        return true
+                    },
+                    onChunk: { chunk in
+                        if Task.isCancelled { throw CancellationError() }
+                        onBytes?(chunk, accumulator.chunkOffset)
+                        accumulator.fullChunk.append(chunk)
+                        accumulator.chunkOffset += chunk.count
+                        return true
                     }
-                    throw CloudSourceError.networkError(L10n.trNonisolated("Stream returned HTTP %@.", String(http.statusCode)))
-                }
+                )
 
-                if let rangeTotal = Self.parseContentRangeTotal(http.value(forHTTPHeaderField: "Content-Range")) {
-                    setKnownTotal(rangeTotal)
-                } else if http.statusCode == 200, http.expectedContentLength > 0 {
-                    setKnownTotal(http.expectedContentLength)
-                }
-
-                if !didPopulateInfo, let infoRequest {
-                    populateContentInfo(infoRequest, mimeType: contentTypeHeader, totalLength: getKnownTotal())
-                    didPopulateInfo = true
-                }
-
-                for try await byte in asyncBytes {
-                    if Task.isCancelled { throw CancellationError() }
-                    batch.append(byte)
-                    if batch.count >= Self.streamBatchBytes {
-                        onBytes?(batch, chunkOffset)
-                        fullChunk.append(contentsOf: batch)
-                        chunkOffset += batch.count
-                        batch.removeAll(keepingCapacity: true)
-                    }
-                }
-
-                if !batch.isEmpty {
-                    try Task.checkCancellation()
-                    onBytes?(batch, chunkOffset)
-                    fullChunk.append(contentsOf: batch)
-                    chunkOffset += batch.count
-                    batch.removeAll(keepingCapacity: true)
-                }
-
-                if http.statusCode == 200, reqStart == 0, getKnownTotal() == nil, !fullChunk.isEmpty {
-                    setKnownTotal(Int64(fullChunk.count))
+                if http.statusCode == 200, reqStart == 0, getKnownTotal() == nil, !accumulator.fullChunk.isEmpty {
+                    setKnownTotal(Int64(accumulator.fullChunk.count))
                 }
 
                 lock.withLock {
@@ -421,10 +427,10 @@ final class ChunkedCloudResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             throw lastError
         }
 
-        if !fullChunk.isEmpty && !Task.isCancelled {
-            storeChunk(fullChunk, for: chunkIndex)
+        if !accumulator.fullChunk.isEmpty && !Task.isCancelled {
+            storeChunk(accumulator.fullChunk, for: chunkIndex)
         }
-        return fullChunk
+        return accumulator.fullChunk
     }
 
     private func populateContentInfo(

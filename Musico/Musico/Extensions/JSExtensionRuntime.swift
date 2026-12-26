@@ -290,7 +290,7 @@ final class JSExtensionRuntime: @unchecked Sendable {
     init(
         manifest: ExtensionManifest,
         scriptSource: String,
-        transport: any CloudHTTPTransport = URLSessionCloudTransport(),
+        transport: any CloudHTTPTransport = URLSessionCloudTransport.ephemeral(),
         hostDelegate: (any ExtensionRuntimeHostDelegate)? = nil,
         shortTimeoutMs: Int = JSExtensionRuntime.defaultShortTimeoutMs,
         longTimeoutMs: Int = JSExtensionRuntime.defaultLongTimeoutMs,
@@ -446,10 +446,10 @@ final class JSExtensionRuntime: @unchecked Sendable {
 
     // MARK: - Extension Hooks
 
-    func canHandle(rawText: String, extractedURL: String) -> JSMatchOutcome {
-        let queue = DispatchQueue(label: "com.musico.jsext.canHandle.\(manifest.id).\(UUID().uuidString)", qos: .userInitiated)
-        let semaphore = DispatchSemaphore(value: 0)
-        let box = LockedResultBox<JSMatchOutcome>()
+    func canHandleAsync(rawText: String, extractedURL: String, timeoutMs: Int = 2_000) async -> JSMatchOutcome {
+        if Task.isCancelled {
+            return JSMatchOutcome(matched: false)
+        }
 
         let inputDict: [String: String] = [
             "rawText": rawText,
@@ -460,82 +460,110 @@ final class JSExtensionRuntime: @unchecked Sendable {
             return JSMatchOutcome(matched: false)
         }
 
+        let effectiveTimeoutMs = max(20, timeoutMs)
+        let queue = DispatchQueue(label: "com.musico.jsext.canHandle.\(manifest.id).\(UUID().uuidString)", qos: .userInitiated)
+        let gate = CanHandleGate()
         let source = scriptSource
         let id = manifest.id
         let envPlatform = Self.currentPlatform
+        let appVer = appVersion
+        let host = hostDelegate
 
-        queue.async {
-            let vm = JSVirtualMachine()!
-            let context = JSContext(virtualMachine: vm)!
-            var jsException: String?
-            context.exceptionHandler = { _, exc in
-                jsException = exc?.toString()
-            }
-            _ = context.evaluateScript(Self.minimalGlobalsBootstrap)
-            Self.installURLBridge(in: context)
-            Self.installEnv(in: context, platform: envPlatform, appVersion: self.appVersion)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.setContinuation(continuation)
 
-            let mod = JSValue(newObjectIn: context)!
-            let exports = JSValue(newObjectIn: context)!
-            mod.setObject(exports, forKeyedSubscript: "exports" as NSString)
-
-            let wrapped = "(function(exports, module) {\n\(source)\n})"
-            guard let factory = context.evaluateScript(wrapped), jsException == nil else {
-                box.set(JSMatchOutcome(matched: false))
-                semaphore.signal()
-                return
-            }
-            _ = factory.call(withArguments: [exports, mod])
-            if jsException != nil {
-                box.set(JSMatchOutcome(matched: false))
-                semaphore.signal()
-                return
-            }
-
-            context.setObject(mod, forKeyedSubscript: "__musicoModule" as NSString)
-            _ = context.evaluateScript("var __musicoExports = __musicoModule.exports || {};")
-            guard let invokeFn = context.evaluateScript("""
-                (function(inputJson) {
-                  try {
-                    if (typeof __musicoExports.canHandle !== 'function') {
-                      return JSON.stringify({ matched: false });
+                let timeoutItem = DispatchWorkItem { [weak host] in
+                    if gate.finish(with: JSMatchOutcome(matched: false)) {
+                        host?.appendLog(
+                            extensionID: id,
+                            level: .warn,
+                            message: "canHandle timed out after \(effectiveTimeoutMs)ms"
+                        )
                     }
-                    var res = __musicoExports.canHandle(JSON.parse(inputJson));
-                    if (!res || typeof res !== 'object') {
-                      return JSON.stringify({ matched: false });
-                    }
-                    return JSON.stringify({
-                      matched: Boolean(res.matched),
-                      normalizedUrl: res.normalizedUrl ? String(res.normalizedUrl) : null,
-                      remoteId: res.remoteId ? String(res.remoteId) : null,
-                      kind: res.kind ? String(res.kind) : null
-                    });
-                  } catch (e) {
-                    return JSON.stringify({ matched: false });
-                  }
-                })
-            """), jsException == nil else {
-                box.set(JSMatchOutcome(matched: false))
-                semaphore.signal()
-                return
-            }
+                }
+                gate.setTimeoutItem(timeoutItem)
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                    deadline: .now() + .milliseconds(effectiveTimeoutMs),
+                    execute: timeoutItem
+                )
 
-            let rawResult = invokeFn.call(withArguments: [inputJSON])?.toString()
-            if let rawResult,
-               let decoded = try? JSONDecoder().decode(JSMatchOutcome.self, from: Data(rawResult.utf8)) {
-                box.set(decoded)
-            } else {
-                box.set(JSMatchOutcome(matched: false))
+                queue.async {
+                    guard !gate.isFinished else { return }
+                    let outcome = Self.evaluateCanHandle(
+                        scriptSource: source,
+                        inputJSON: inputJSON,
+                        platform: envPlatform,
+                        appVersion: appVer
+                    )
+                    gate.finish(with: outcome)
+                }
             }
-            semaphore.signal()
+        } onCancel: {
+            gate.finish(with: JSMatchOutcome(matched: false))
         }
+    }
 
-        let waitResult = semaphore.wait(timeout: .now() + .milliseconds(shortTimeoutMs))
-        if waitResult == .timedOut {
-            hostDelegate?.appendLog(extensionID: id, level: .warn, message: "canHandle timed out after \(shortTimeoutMs)ms")
+    private static func evaluateCanHandle(
+        scriptSource: String,
+        inputJSON: String,
+        platform: String,
+        appVersion: String
+    ) -> JSMatchOutcome {
+        let vm = JSVirtualMachine()!
+        let context = JSContext(virtualMachine: vm)!
+        var jsException: String?
+        context.exceptionHandler = { _, exc in
+            jsException = exc?.toString()
+        }
+        _ = context.evaluateScript(minimalGlobalsBootstrap)
+        installURLBridge(in: context)
+        installEnv(in: context, platform: platform, appVersion: appVersion)
+
+        let mod = JSValue(newObjectIn: context)!
+        let exports = JSValue(newObjectIn: context)!
+        mod.setObject(exports, forKeyedSubscript: "exports" as NSString)
+
+        let wrapped = "(function(exports, module) {\n\(scriptSource)\n})"
+        guard let factory = context.evaluateScript(wrapped), jsException == nil else {
             return JSMatchOutcome(matched: false)
         }
-        return box.get() ?? JSMatchOutcome(matched: false)
+        _ = factory.call(withArguments: [exports, mod])
+        if jsException != nil {
+            return JSMatchOutcome(matched: false)
+        }
+
+        context.setObject(mod, forKeyedSubscript: "__musicoModule" as NSString)
+        _ = context.evaluateScript("var __musicoExports = __musicoModule.exports || {};")
+        guard let invokeFn = context.evaluateScript("""
+            (function(inputJson) {
+              try {
+                if (typeof __musicoExports.canHandle !== 'function') {
+                  return JSON.stringify({ matched: false });
+                }
+                var res = __musicoExports.canHandle(JSON.parse(inputJson));
+                if (!res || typeof res !== 'object') {
+                  return JSON.stringify({ matched: false });
+                }
+                return JSON.stringify({
+                  matched: Boolean(res.matched),
+                  normalizedUrl: res.normalizedUrl ? String(res.normalizedUrl) : null,
+                  remoteId: res.remoteId ? String(res.remoteId) : null,
+                  kind: res.kind ? String(res.kind) : null
+                });
+              } catch (e) {
+                return JSON.stringify({ matched: false });
+              }
+            })
+        """), jsException == nil else {
+            return JSMatchOutcome(matched: false)
+        }
+
+        if let rawResult = invokeFn.call(withArguments: [inputJSON])?.toString(),
+           let decoded = try? JSONDecoder().decode(JSMatchOutcome.self, from: Data(rawResult.utf8)) {
+            return decoded
+        }
+        return JSMatchOutcome(matched: false)
     }
 
     func fetchCollection(url: String, cookie: String?, cursor: String?) async throws -> JSCollectionPage {
@@ -1499,7 +1527,10 @@ private final class AsyncInvocationSession: @unchecked Sendable {
             }
             urlRequest.httpBody = currentBody
 
-            let response = try await transport.rawRequest(urlRequest)
+            let response = try await transport.rawRequest(
+                urlRequest,
+                maxBytes: JSExtensionRuntime.maxHTTPBodyBytes
+            )
             try Task.checkCancellation()
 
             var lowerHeaders: [String: String] = [:]
@@ -1757,15 +1788,50 @@ private final class SyncExtractionGate: @unchecked Sendable {
     }
 }
 
-private final class LockedResultBox<T>: @unchecked Sendable {
+private final class CanHandleGate: @unchecked Sendable {
     private let lock = NSLock()
-    private var value: T?
+    private var finished = false
+    private var continuation: CheckedContinuation<JSMatchOutcome, Never>?
+    private var timeoutItem: DispatchWorkItem?
 
-    func set(_ value: T) {
-        lock.withLock { self.value = value }
+    var isFinished: Bool { lock.withLock { finished } }
+
+    func setContinuation(_ continuation: CheckedContinuation<JSMatchOutcome, Never>) {
+        let alreadyFinished: Bool = lock.withLock {
+            if finished {
+                return true
+            }
+            self.continuation = continuation
+            return false
+        }
+        if alreadyFinished {
+            continuation.resume(returning: JSMatchOutcome(matched: false))
+        }
     }
 
-    func get() -> T? {
-        lock.withLock { value }
+    func setTimeoutItem(_ item: DispatchWorkItem) {
+        lock.withLock {
+            if finished {
+                item.cancel()
+            } else {
+                self.timeoutItem = item
+            }
+        }
+    }
+
+    @discardableResult
+    func finish(with outcome: JSMatchOutcome) -> Bool {
+        let cont: CheckedContinuation<JSMatchOutcome, Never>? = lock.withLock {
+            guard !finished else { return nil }
+            finished = true
+            timeoutItem?.cancel()
+            timeoutItem = nil
+            let c = continuation
+            continuation = nil
+            return c
+        }
+        guard let cont else { return false }
+        cont.resume(returning: outcome)
+        return true
     }
 }

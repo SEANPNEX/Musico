@@ -243,10 +243,17 @@ final class ExtensionRuntimeTests: XCTestCase {
         extStore.updateSetting(extensionID: staged.id, key: "region", value: .string("jp"))
 
         let provider = try XCTUnwrap(registry.provider(forID: "ext.com.musico.fixture.basic") as? JSExtensionCloudProvider)
-        let match = try XCTUnwrap(provider.canHandle(
+        let fastMatch = try XCTUnwrap(provider.matchesURLPattern(
             rawText: "Check this: https://www.fixture.test/playlist/conformance?foo=bar",
             extractedURL: "https://www.fixture.test/playlist/conformance?foo=bar"
         ))
+        XCTAssertEqual(fastMatch.providerID, "ext.com.musico.fixture.basic")
+
+        let rawMatch = await provider.canHandleAsync(
+            rawText: "Check this: https://www.fixture.test/playlist/conformance?foo=bar",
+            extractedURL: "https://www.fixture.test/playlist/conformance?foo=bar"
+        )
+        let match = try XCTUnwrap(rawMatch)
         XCTAssertEqual(match.normalizedURL, "https://fixture.test/playlist/conformance")
         XCTAssertEqual(match.remoteID, "conformance")
 

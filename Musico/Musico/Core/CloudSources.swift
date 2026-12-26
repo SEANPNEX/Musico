@@ -109,6 +109,10 @@ struct HTTPResponseData: Sendable {
 
 protocol CloudHTTPTransport: Sendable {
     func send(_ request: URLRequest) async throws -> HTTPResponseData
+    /// Performs `request` without automatically following HTTP redirects when supported by the transport.
+    func rawRequest(_ request: URLRequest) async throws -> HTTPResponseData
+    /// Performs `request` without following HTTP redirects and caps buffered response bytes at `maxBytes`.
+    func rawRequest(_ request: URLRequest, maxBytes: Int?) async throws -> HTTPResponseData
 }
 
 extension CloudHTTPTransport {
@@ -116,23 +120,31 @@ extension CloudHTTPTransport {
     func rawRequest(_ request: URLRequest) async throws -> HTTPResponseData {
         try await send(request)
     }
-}
 
-private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-    static let shared = NoRedirectSessionDelegate()
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
+    /// Performs `request` without following HTTP redirects and caps buffered response bytes at `maxBytes`.
+    func rawRequest(_ request: URLRequest, maxBytes: Int?) async throws -> HTTPResponseData {
+        let response = try await rawRequest(request)
+        if let maxBytes, maxBytes >= 0, response.data.count > maxBytes {
+            var capped = response
+            capped.data = Data(response.data.prefix(maxBytes))
+            return capped
+        }
+        return response
     }
 }
 
 struct URLSessionCloudTransport: CloudHTTPTransport {
+    private static let sharedEphemeralSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 60
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        return URLSession(configuration: config)
+    }()
+
     private let session: URLSession
 
     init(session: URLSession? = nil) {
@@ -147,17 +159,38 @@ struct URLSessionCloudTransport: CloudHTTPTransport {
         }
     }
 
+    static func ephemeral() -> URLSessionCloudTransport {
+        URLSessionCloudTransport(session: sharedEphemeralSession)
+    }
+
     func send(_ request: URLRequest) async throws -> HTTPResponseData {
-        try await performRequest(request, delegate: nil)
+        try await performRequest(request)
     }
 
     func rawRequest(_ request: URLRequest) async throws -> HTTPResponseData {
-        try await performRequest(request, delegate: NoRedirectSessionDelegate.shared)
+        try await rawRequest(request, maxBytes: nil)
     }
 
-    private func performRequest(_ request: URLRequest, delegate: (any URLSessionTaskDelegate)?) async throws -> HTTPResponseData {
+    func rawRequest(_ request: URLRequest, maxBytes: Int?) async throws -> HTTPResponseData {
         do {
-            let (data, response) = try await session.data(for: request, delegate: delegate)
+            return try await ChunkedURLSessionStream.fetchData(
+                request: request,
+                session: session,
+                allowRedirects: false,
+                maxBytes: maxBytes
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as CloudSourceError {
+            throw error
+        } catch {
+            throw CloudSourceError.networkError(error.localizedDescription)
+        }
+    }
+
+    private func performRequest(_ request: URLRequest) async throws -> HTTPResponseData {
+        do {
+            let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 throw CloudSourceError.networkError(L10n.trNonisolated("Invalid server response."))
             }
@@ -171,6 +204,8 @@ struct URLSessionCloudTransport: CloudHTTPTransport {
                 data: data,
                 finalURL: http.url
             )
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let error as CloudSourceError {
             throw error
         } catch {
@@ -238,24 +273,6 @@ final class DriveCrawlPriorityState: @unchecked Sendable {
     }
 }
 
-protocol GoogleDriveProgressiveFetching: CloudPlaylistFetching {
-    func discoverGoogleDriveRoot(sourceURL: String, cookie: String?) async throws -> DriveFolderDiscovery
-    func crawlGoogleDriveTree(
-        discovery: DriveFolderDiscovery,
-        cookie: String?,
-        priorityState: DriveCrawlPriorityState?,
-        onBatch: @escaping @Sendable (DriveFolderBatch) async -> Void
-    ) async throws -> DriveCrawlSummary
-    func fetchGoogleDriveSingleFolder(
-        folderID: String,
-        resourceKey: String?,
-        pathSegments: [String],
-        depth: Int,
-        rootTitle: String?,
-        cookie: String?
-    ) async throws -> DriveFolderBatch
-}
-
 protocol CloudStreamResolving: Sendable {
     func resolveStream(track: Track, root: LibraryRoot?, forceRefresh: Bool) async throws -> CloudStreamResult
     func resolveStream(
@@ -312,6 +329,7 @@ enum CloudSourceInput {
         ")", "]", "】", "」", "》", "。", ",", ".", "'", "\""
     ]
     private static let urlPattern = #"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+"#
+    private static let urlRegex = try! NSRegularExpression(pattern: urlPattern, options: [.caseInsensitive])
 
     /// Extracts an `http(s)://` URL from pasted share text while stripping surrounding copy and
     /// trailing punctuation, or falls back to a trimmed bare ID / schemeless link.
@@ -319,25 +337,23 @@ enum CloudSourceInput {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
 
-        if let regex = try? NSRegularExpression(pattern: urlPattern, options: [.caseInsensitive]) {
-            let fullRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
-            let matches = regex.matches(in: trimmed, range: fullRange)
-            var candidates: [String] = []
-            for match in matches {
-                guard let range = Range(match.range, in: trimmed) else { continue }
-                let cleaned = cleanMatchedURL(String(trimmed[range]))
-                if !cleaned.isEmpty {
-                    candidates.append(cleaned)
-                }
+        let fullRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        let matches = urlRegex.matches(in: trimmed, range: fullRange)
+        var candidates: [String] = []
+        for match in matches {
+            guard let range = Range(match.range, in: trimmed) else { continue }
+            let cleaned = cleanMatchedURL(String(trimmed[range]))
+            if !cleaned.isEmpty {
+                candidates.append(cleaned)
             }
-            if let supported = candidates.first(where: { candidate in
-                registry.match(rawText: trimmed, extractedURL: candidate) != nil
-            }) {
-                return supported
-            }
-            if let first = candidates.first {
-                return first
-            }
+        }
+        if let supported = candidates.first(where: { candidate in
+            registry.match(rawText: trimmed, extractedURL: candidate) != nil
+        }) {
+            return supported
+        }
+        if let first = candidates.first {
+            return first
         }
 
         return stripTrailingPunctuation(from: trimmed)
@@ -349,25 +365,23 @@ enum CloudSourceInput {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
 
-        if let regex = try? NSRegularExpression(pattern: urlPattern, options: [.caseInsensitive]) {
-            let fullRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
-            let matches = regex.matches(in: trimmed, range: fullRange)
-            var candidates: [String] = []
-            for match in matches {
-                guard let range = Range(match.range, in: trimmed) else { continue }
-                let cleaned = cleanMatchedURL(String(trimmed[range]))
-                if !cleaned.isEmpty {
-                    candidates.append(cleaned)
-                }
+        let fullRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        let matches = urlRegex.matches(in: trimmed, range: fullRange)
+        var candidates: [String] = []
+        for match in matches {
+            guard let range = Range(match.range, in: trimmed) else { continue }
+            let cleaned = cleanMatchedURL(String(trimmed[range]))
+            if !cleaned.isEmpty {
+                candidates.append(cleaned)
             }
-            if let supported = candidates.first(where: { candidate in
-                registry.matchFast(rawText: trimmed, extractedURL: candidate) != nil
-            }) {
-                return supported
-            }
-            if let first = candidates.first {
-                return first
-            }
+        }
+        if let supported = candidates.first(where: { candidate in
+            registry.matchFast(rawText: trimmed, extractedURL: candidate) != nil
+        }) {
+            return supported
+        }
+        if let first = candidates.first {
+            return first
         }
 
         return stripTrailingPunctuation(from: trimmed)
@@ -400,7 +414,7 @@ enum CloudSourceInput {
 
 // MARK: - Live Service Facade
 
-final class LiveCloudService: CloudPlaylistFetching, CloudProviderPlaylistFetching, GoogleDriveProgressiveFetching, CloudTreeProgressiveFetching, CloudStreamResolving, @unchecked Sendable {
+final class LiveCloudService: CloudPlaylistFetching, CloudProviderPlaylistFetching, CloudTreeProgressiveFetching, CloudStreamResolving, @unchecked Sendable {
     static let shared = LiveCloudService(registry: .shared)
 
     let registry: CloudProviderRegistry
@@ -500,7 +514,7 @@ final class LiveCloudService: CloudPlaylistFetching, CloudProviderPlaylistFetchi
         kindHint: LibraryRoot.Kind?,
         providerIDHint: String?
     ) async throws -> CloudPlaylistResult {
-        let extracted = CloudSourceInput.extract(from: sourceURL, registry: registry)
+        let extracted = CloudSourceInput.extractFast(from: sourceURL, registry: registry)
         guard !extracted.isEmpty else { throw CloudSourceError.invalidURL }
 
         let targetProvider: any CloudSourceProvider
@@ -522,7 +536,7 @@ final class LiveCloudService: CloudPlaylistFetching, CloudProviderPlaylistFetchi
                 throw CloudSourceError.extensionUnavailable(name: "Extension")
             }
             targetProvider = resolved
-        } else if let match = registry.match(rawText: sourceURL, extractedURL: extracted),
+        } else if let match = await registry.matchAsync(rawText: sourceURL, extractedURL: extracted),
                   let resolved = registry.provider(forID: match.providerID) {
             let fetchURL = match.kind == .cloudExtension ? match.normalizedURL : extracted
             return try await resolved.fetchCollection(sourceURL: fetchURL, cookie: cookie)
@@ -534,7 +548,7 @@ final class LiveCloudService: CloudPlaylistFetching, CloudProviderPlaylistFetchi
             guard targetProvider.supportsCollection else {
                 throw CloudSourceError.unsupportedSource
             }
-            if let matched = targetProvider.canHandle(rawText: sourceURL, extractedURL: extracted) {
+            if let matched = await targetProvider.canHandleAsync(rawText: sourceURL, extractedURL: extracted) {
                 return try await targetProvider.fetchCollection(sourceURL: matched.normalizedURL, cookie: cookie)
             }
         }
@@ -546,17 +560,26 @@ final class LiveCloudService: CloudPlaylistFetching, CloudProviderPlaylistFetchi
     }
 
     func discoverTreeRoot(sourceURL: String, cookie: String?, providerID: String?) async throws -> DriveFolderDiscovery {
-        let extracted = CloudSourceInput.extract(from: sourceURL, registry: registry)
+        let extracted = CloudSourceInput.extractFast(from: sourceURL, registry: registry)
         guard !extracted.isEmpty else { throw CloudSourceError.invalidURL }
 
         let resolvedProvider: (any CloudProgressiveTreeProvider)?
+        var fetchURL = extracted
         if let providerID, !providerID.isEmpty {
             resolvedProvider = registry.provider(forID: providerID) as? any CloudProgressiveTreeProvider
             if resolvedProvider == nil, providerID.hasPrefix("ext.") {
                 throw CloudSourceError.extensionUnavailable(name: providerID)
             }
-        } else if let match = registry.match(rawText: sourceURL, extractedURL: extracted) {
+            if let treeProvider = resolvedProvider,
+               treeProvider.rootKind == .cloudExtension,
+               let matched = await treeProvider.canHandleAsync(rawText: sourceURL, extractedURL: extracted) {
+                fetchURL = matched.normalizedURL
+            }
+        } else if let match = await registry.matchAsync(rawText: sourceURL, extractedURL: extracted) {
             resolvedProvider = registry.provider(forID: match.providerID) as? any CloudProgressiveTreeProvider
+            if match.kind == .cloudExtension {
+                fetchURL = match.normalizedURL
+            }
         } else {
             resolvedProvider = nil
         }
@@ -564,7 +587,7 @@ final class LiveCloudService: CloudPlaylistFetching, CloudProviderPlaylistFetchi
         guard let treeProvider = resolvedProvider else {
             throw CloudSourceError.unsupportedSource
         }
-        return try await treeProvider.discoverRoot(sourceURL: extracted, cookie: cookie)
+        return try await treeProvider.discoverRoot(sourceURL: fetchURL, cookie: cookie)
     }
 
     func crawlTree(
@@ -608,45 +631,6 @@ final class LiveCloudService: CloudPlaylistFetching, CloudProviderPlaylistFetchi
             rootTitle: rootTitle,
             cookie: cookie,
             extraJSON: extraJSON
-        )
-    }
-
-    func discoverGoogleDriveRoot(sourceURL: String, cookie: String?) async throws -> DriveFolderDiscovery {
-        try await discoverTreeRoot(sourceURL: sourceURL, cookie: cookie, providerID: BuiltInProviderID.googleDrive)
-    }
-
-    func crawlGoogleDriveTree(
-        discovery: DriveFolderDiscovery,
-        cookie: String?,
-        priorityState: DriveCrawlPriorityState?,
-        onBatch: @escaping @Sendable (DriveFolderBatch) async -> Void
-    ) async throws -> DriveCrawlSummary {
-        try await crawlTree(
-            discovery: discovery,
-            providerID: BuiltInProviderID.googleDrive,
-            cookie: cookie,
-            priorityState: priorityState,
-            onBatch: onBatch
-        )
-    }
-
-    func fetchGoogleDriveSingleFolder(
-        folderID: String,
-        resourceKey: String?,
-        pathSegments: [String],
-        depth: Int,
-        rootTitle: String?,
-        cookie: String?
-    ) async throws -> DriveFolderBatch {
-        try await fetchSingleTreeFolder(
-            providerID: BuiltInProviderID.googleDrive,
-            folderID: folderID,
-            resourceKey: resourceKey,
-            pathSegments: pathSegments,
-            depth: depth,
-            rootTitle: rootTitle,
-            cookie: cookie,
-            extraJSON: nil
         )
     }
 
@@ -717,19 +701,83 @@ actor GoogleDriveClient {
 
     private struct CachedStream: Sendable {
         let result: CloudStreamResult
+        var accessOrder: UInt64
     }
 
     private let transport: any CloudHTTPTransport
     private let retryDelaysNanoseconds: [UInt64]
     private let oauthTokenProvider: (@Sendable (Bool) async throws -> String?)?
     private var streamCache: [String: CachedStream] = [:]
+    private var streamCacheAccessCounter: UInt64 = 0
     private var cachedWorkingApiKey: String?
 
     static let userAgent = CloudProviderRegistry.defaultUserAgent
     static let maxDepth = 12
     static let maxFolders = 2000
+    static let maxStreamCacheEntries = 512
     static let ivdTruncationThreshold = 50
     static let supportedAudioExtensions: Set<String> = FolderScanner.audioExtensions.union(["mp4", "ogg", "opus", "webm", "wma"])
+
+    private static let ogTitleRegex = try! NSRegularExpression(
+        pattern: #"<meta\b[^>]*property=["']og:title["'][^>]*content=["']([^"']*)["']|<meta\b[^>]*content=["']([^"']*)["'][^>]*property=["']og:title["']"#,
+        options: [.caseInsensitive]
+    )
+    private static let titleTagRegex = try! NSRegularExpression(
+        pattern: #"<title\b[^>]*>([\s\S]*?)</title>"#,
+        options: [.caseInsensitive]
+    )
+    private static let htmlMimeTypeRegex = try! NSRegularExpression(
+        pattern: #""mimeType"\s*:\s*"([^"]+)""#,
+        options: [.caseInsensitive]
+    )
+    private static let driveApiKeyRegex = try! NSRegularExpression(
+        pattern: #"AIzaSy[0-9A-Za-z_-]{33}"#,
+        options: []
+    )
+    private static let flipEntryRegex = try! NSRegularExpression(
+        pattern: #"class\s*=\s*["'](?:[^"']*\s)?flip-entry(?:\s[^"']*)?["']"#,
+        options: [.caseInsensitive]
+    )
+    private static let driveAnchorRegex = try! NSRegularExpression(
+        pattern: #"<a\b[^>]*href=["']([^"']*(?:/drive/(?:u/\d+/)?folders/|/file/d/)[^"']*)["'][^>]*>([\s\S]*?)</a>"#,
+        options: [.caseInsensitive]
+    )
+    private static let driveHrefRegex = try! NSRegularExpression(
+        pattern: #"href=["']([^"']*(?:/drive/(?:u/\d+/)?folders/|/file/d/)[^"']*)["']"#,
+        options: [.caseInsensitive]
+    )
+    private static let flipEntryTitleRegex = try! NSRegularExpression(
+        pattern: #"class=["'][^"']*flip-entry-title[^"']*["'][^>]*>([\s\S]*?)</(?:div|span|a)>"#,
+        options: [.caseInsensitive]
+    )
+    private static let anchorTextRegex = try! NSRegularExpression(
+        pattern: #"<a\b[^>]*>([\s\S]*?)</a>"#,
+        options: [.caseInsensitive]
+    )
+    private static let formTagRegex = try! NSRegularExpression(
+        pattern: #"<form\b([^>]*)>([\s\S]*?)</form>"#,
+        options: [.caseInsensitive]
+    )
+    private static let inputTagRegex = try! NSRegularExpression(
+        pattern: #"<input\b([^>]*)>"#,
+        options: [.caseInsensitive]
+    )
+    private static let htmlAttributeRegex = try! NSRegularExpression(
+        pattern: #"([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#,
+        options: []
+    )
+    private static let numericEntityRegex = try! NSRegularExpression(
+        pattern: #"&#(x[0-9A-Fa-f]+|\d+);"#,
+        options: []
+    )
+    private static let contentDispositionStarRegex = try! NSRegularExpression(
+        pattern: #"filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)"#,
+        options: []
+    )
+    private static let contentDispositionPlainRegex = try! NSRegularExpression(
+        pattern: #"filename\s*=\s*(?:"([^"]+)"|([^;\r\n]+))"#,
+        options: [.caseInsensitive]
+    )
 
     struct IVDParseResult: Equatable, Sendable {
         var items: [DriveItem]
@@ -1522,14 +1570,56 @@ actor GoogleDriveClient {
 
     // MARK: Stream Resolution
 
+    var streamCacheCount: Int {
+        streamCache.count
+    }
+
+    func cachedStream(for trackID: String, now: Date = Date()) -> CloudStreamResult? {
+        pruneStreamCache(now: now)
+        guard var cached = streamCache[trackID] else { return nil }
+        streamCacheAccessCounter &+= 1
+        cached.accessOrder = streamCacheAccessCounter
+        streamCache[trackID] = cached
+        return cached.result
+    }
+
+    func cacheStream(_ result: CloudStreamResult, for trackID: String, now: Date = Date()) {
+        pruneStreamCache(now: now)
+        guard result.expiresAt > now.addingTimeInterval(30) else {
+            streamCache.removeValue(forKey: trackID)
+            return
+        }
+        streamCacheAccessCounter &+= 1
+        streamCache[trackID] = CachedStream(result: result, accessOrder: streamCacheAccessCounter)
+        enforceStreamCacheCap()
+    }
+
+    func pruneStreamCache(now: Date = Date()) {
+        let cutoff = now.addingTimeInterval(30)
+        streamCache = streamCache.filter { $0.value.result.expiresAt > cutoff }
+        enforceStreamCacheCap()
+    }
+
+    private func enforceStreamCacheCap() {
+        guard streamCache.count > Self.maxStreamCacheEntries else { return }
+        let excess = streamCache.count - Self.maxStreamCacheEntries
+        let oldestKeys = streamCache
+            .sorted { $0.value.accessOrder < $1.value.accessOrder }
+            .prefix(excess)
+            .map(\.key)
+        for key in oldestKeys {
+            streamCache.removeValue(forKey: key)
+        }
+    }
+
     func resolveStream(
         trackID: String,
         cookie: String?,
         fallbackExtension: String? = nil,
         forceRefresh: Bool = false
     ) async throws -> CloudStreamResult {
-        if !forceRefresh, let cached = streamCache[trackID], cached.result.expiresAt > Date().addingTimeInterval(30) {
-            return cached.result
+        if !forceRefresh, let cached = cachedStream(for: trackID) {
+            return cached
         }
 
         let (fileID, resourceKey) = Self.decodeTrackID(trackID)
@@ -1593,7 +1683,7 @@ actor GoogleDriveClient {
                                 expiresAt: Date().addingTimeInterval(1800),
                                 contentLength: contentLength
                             )
-                            streamCache[trackID] = CachedStream(result: result)
+                            cacheStream(result, for: trackID)
                             return result
                         }
                     }
@@ -1614,7 +1704,7 @@ actor GoogleDriveClient {
                         expiresAt: Date().addingTimeInterval(1800),
                         contentLength: contentLength
                     )
-                    streamCache[trackID] = CachedStream(result: result)
+                    cacheStream(result, for: trackID)
                     return result
                 }
             } catch let error as CloudSourceError {
@@ -1827,7 +1917,7 @@ actor GoogleDriveClient {
             expiresAt: Date().addingTimeInterval(1800),
             contentLength: contentLength
         )
-        streamCache[trackID] = CachedStream(result: result)
+        cacheStream(result, for: trackID)
         return result
     }
 
@@ -2001,30 +2091,23 @@ actor GoogleDriveClient {
     // MARK: HTML & JS Parsing (Static & Testable)
 
     nonisolated static func extractTitle(from html: String) -> String? {
+        let range = NSRange(html.startIndex..<html.endIndex, in: html)
+
         // 1. <meta property="og:title" content="...">
-        if let ogRegex = try? NSRegularExpression(
-            pattern: #"<meta\b[^>]*property=["']og:title["'][^>]*content=["']([^"']*)["']|<meta\b[^>]*content=["']([^"']*)["'][^>]*property=["']og:title["']"#,
-            options: [.caseInsensitive]
-        ) {
-            let range = NSRange(html.startIndex..<html.endIndex, in: html)
-            if let match = ogRegex.firstMatch(in: html, range: range) {
-                for g in 1...2 {
-                    if let r = Range(match.range(at: g), in: html) {
-                        let cleaned = cleanDriveTitle(decodeHTMLEntities(String(html[r])))
-                        if !cleaned.isEmpty { return cleaned }
-                    }
+        if let match = ogTitleRegex.firstMatch(in: html, range: range) {
+            for g in 1...2 {
+                if let r = Range(match.range(at: g), in: html) {
+                    let cleaned = cleanDriveTitle(decodeHTMLEntities(String(html[r])))
+                    if !cleaned.isEmpty { return cleaned }
                 }
             }
         }
 
         // 2. <title>...</title>
-        if let titleRegex = try? NSRegularExpression(pattern: #"<title\b[^>]*>([\s\S]*?)</title>"#, options: [.caseInsensitive]) {
-            let range = NSRange(html.startIndex..<html.endIndex, in: html)
-            if let match = titleRegex.firstMatch(in: html, range: range),
-               let r = Range(match.range(at: 1), in: html) {
-                let cleaned = cleanDriveTitle(decodeHTMLEntities(String(html[r])))
-                if !cleaned.isEmpty { return cleaned }
-            }
+        if let match = titleTagRegex.firstMatch(in: html, range: range),
+           let r = Range(match.range(at: 1), in: html) {
+            let cleaned = cleanDriveTitle(decodeHTMLEntities(String(html[r])))
+            if !cleaned.isEmpty { return cleaned }
         }
 
         return nil
@@ -2045,12 +2128,8 @@ actor GoogleDriveClient {
     }
 
     nonisolated private static func extractHTMLMimeType(from html: String) -> String? {
-        guard let regex = try? NSRegularExpression(
-            pattern: #""mimeType"\s*:\s*"([^"]+)""#,
-            options: [.caseInsensitive]
-        ) else { return nil }
         let range = NSRange(html.startIndex..<html.endIndex, in: html)
-        guard let match = regex.firstMatch(in: html, range: range),
+        guard let match = htmlMimeTypeRegex.firstMatch(in: html, range: range),
               let r = Range(match.range(at: 1), in: html) else { return nil }
         return String(html[r])
     }
@@ -2060,13 +2139,10 @@ actor GoogleDriveClient {
     }
 
     nonisolated static func extractDriveApiKeys(from html: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: #"AIzaSy[0-9A-Za-z_-]{33}"#, options: []) else {
-            return []
-        }
         let range = NSRange(html.startIndex..<html.endIndex, in: html)
         var result: [String] = []
         var seen = Set<String>()
-        for match in regex.matches(in: html, range: range) {
+        for match in driveApiKeyRegex.matches(in: html, range: range) {
             guard let r = Range(match.range, in: html) else { continue }
             let key = String(html[r])
             if seen.insert(key).inserted {
@@ -2074,10 +2150,6 @@ actor GoogleDriveClient {
             }
         }
         return result
-    }
-
-    nonisolated static func parseDriveIVD(from html: String) -> [DriveItem] {
-        parseDriveIVDWithPagination(from: html)?.items ?? []
     }
 
     nonisolated static func parseDriveIVDWithPagination(from html: String) -> IVDParseResult? {
@@ -2286,38 +2358,28 @@ actor GoogleDriveClient {
         var seen = Set<String>()
 
         // Match flip-entry blocks when present (either single or double quoted class).
-        if let entryRegex = try? NSRegularExpression(
-            pattern: #"class\s*=\s*["'](?:[^"']*\s)?flip-entry(?:\s[^"']*)?["']"#,
-            options: [.caseInsensitive]
-        ) {
-            let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
-            let matches = entryRegex.matches(in: html, range: nsRange)
-            for (index, match) in matches.enumerated() {
-                guard let startRange = Range(match.range, in: html) else { continue }
-                let nextStart: String.Index
-                if index + 1 < matches.count, let nextRange = Range(matches[index + 1].range, in: html) {
-                    nextStart = nextRange.lowerBound
-                } else {
-                    nextStart = html.endIndex
-                }
-                let block = String(html[startRange.lowerBound..<nextStart])
-                guard let entry = parseEmbeddedEntryBlock(block) else { continue }
-                if seen.insert(entry.id).inserted {
-                    items.append(entry)
-                }
+        let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
+        let matches = flipEntryRegex.matches(in: html, range: nsRange)
+        for (index, match) in matches.enumerated() {
+            guard let startRange = Range(match.range, in: html) else { continue }
+            let nextStart: String.Index
+            if index + 1 < matches.count, let nextRange = Range(matches[index + 1].range, in: html) {
+                nextStart = nextRange.lowerBound
+            } else {
+                nextStart = html.endIndex
+            }
+            let block = String(html[startRange.lowerBound..<nextStart])
+            guard let entry = parseEmbeddedEntryBlock(block) else { continue }
+            if seen.insert(entry.id).inserted {
+                items.append(entry)
             }
         }
 
         if !items.isEmpty { return items }
 
         // Fallback: scan anchor tags pointing to /drive/folders/<ID> or /file/d/<ID>
-        guard let anchorRegex = try? NSRegularExpression(
-            pattern: #"<a\b[^>]*href=["']([^"']*(?:/drive/(?:u/\d+/)?folders/|/file/d/)[^"']*)["'][^>]*>([\s\S]*?)</a>"#,
-            options: [.caseInsensitive]
-        ) else { return items }
-
         let range = NSRange(html.startIndex..<html.endIndex, in: html)
-        for match in anchorRegex.matches(in: html, range: range) {
+        for match in driveAnchorRegex.matches(in: html, range: range) {
             guard let hrefRange = Range(match.range(at: 1), in: html),
                   let textRange = Range(match.range(at: 2), in: html) else { continue }
             let href = decodeHTMLEntities(String(html[hrefRange]))
@@ -2331,27 +2393,18 @@ actor GoogleDriveClient {
     }
 
     nonisolated private static func parseEmbeddedEntryBlock(_ block: String) -> DriveItem? {
-        guard let hrefRegex = try? NSRegularExpression(
-            pattern: #"href=["']([^"']*(?:/drive/(?:u/\d+/)?folders/|/file/d/)[^"']*)["']"#,
-            options: [.caseInsensitive]
-        ) else { return nil }
         let range = NSRange(block.startIndex..<block.endIndex, in: block)
-        guard let hrefMatch = hrefRegex.firstMatch(in: block, range: range),
+        guard let hrefMatch = driveHrefRegex.firstMatch(in: block, range: range),
               let hrefRange = Range(hrefMatch.range(at: 1), in: block) else { return nil }
         let href = decodeHTMLEntities(String(block[hrefRange]))
 
         var title = ""
-        if let titleRegex = try? NSRegularExpression(
-            pattern: #"class=["'][^"']*flip-entry-title[^"']*["'][^>]*>([\s\S]*?)</(?:div|span|a)>"#,
-            options: [.caseInsensitive]
-        ),
-           let titleMatch = titleRegex.firstMatch(in: block, range: range),
+        if let titleMatch = flipEntryTitleRegex.firstMatch(in: block, range: range),
            let titleRange = Range(titleMatch.range(at: 1), in: block) {
             title = stripHTMLTags(decodeHTMLEntities(String(block[titleRange]))).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         if title.isEmpty,
-           let anchorRegex = try? NSRegularExpression(pattern: #"<a\b[^>]*>([\s\S]*?)</a>"#, options: [.caseInsensitive]),
-           let anchorMatch = anchorRegex.firstMatch(in: block, range: range),
+           let anchorMatch = anchorTextRegex.firstMatch(in: block, range: range),
            let textRange = Range(anchorMatch.range(at: 1), in: block) {
             title = stripHTMLTags(decodeHTMLEntities(String(block[textRange]))).trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -2377,13 +2430,8 @@ actor GoogleDriveClient {
     }
 
     nonisolated static func parseDownloadConfirmForm(html: String, baseURL: URL) -> URL? {
-        guard let formRegex = try? NSRegularExpression(
-            pattern: #"<form\b([^>]*)>([\s\S]*?)</form>"#,
-            options: [.caseInsensitive]
-        ) else { return nil }
-
         let range = NSRange(html.startIndex..<html.endIndex, in: html)
-        for match in formRegex.matches(in: html, range: range) {
+        for match in formTagRegex.matches(in: html, range: range) {
             guard let attrsRange = Range(match.range(at: 1), in: html),
                   let bodyRange = Range(match.range(at: 2), in: html) else { continue }
             let formAttrs = parseHTMLAttributes(String(html[attrsRange]))
@@ -2398,14 +2446,11 @@ actor GoogleDriveClient {
             }
 
             let body = String(html[bodyRange])
-            guard let inputRegex = try? NSRegularExpression(pattern: #"<input\b([^>]*)>"#, options: [.caseInsensitive]) else {
-                continue
-            }
             let bodyNSRange = NSRange(body.startIndex..<body.endIndex, in: body)
             var queryItems = components.queryItems ?? []
             var existingKeys = Set(queryItems.map { $0.name.lowercased() })
 
-            for inputMatch in inputRegex.matches(in: body, range: bodyNSRange) {
+            for inputMatch in inputTagRegex.matches(in: body, range: bodyNSRange) {
                 guard let inputAttrRange = Range(inputMatch.range(at: 1), in: body) else { continue }
                 let attrs = parseHTMLAttributes(String(body[inputAttrRange]))
                 let inputType = attrs["type"]?.lowercased() ?? "text"
@@ -2430,12 +2475,8 @@ actor GoogleDriveClient {
 
     nonisolated private static func parseHTMLAttributes(_ raw: String) -> [String: String] {
         var result: [String: String] = [:]
-        guard let regex = try? NSRegularExpression(
-            pattern: #"([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#,
-            options: []
-        ) else { return result }
         let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
-        for match in regex.matches(in: raw, range: range) {
+        for match in htmlAttributeRegex.matches(in: raw, range: range) {
             guard let nameRange = Range(match.range(at: 1), in: raw) else { continue }
             let name = String(raw[nameRange]).lowercased()
             var value = ""
@@ -2461,18 +2502,16 @@ actor GoogleDriveClient {
             .replacingOccurrences(of: "&apos;", with: "'")
             .replacingOccurrences(of: "&nbsp;", with: " ")
 
-        if let numRegex = try? NSRegularExpression(pattern: #"&#(x[0-9A-Fa-f]+|\d+);"#, options: []) {
-            let matches = numRegex.matches(in: result, range: NSRange(result.startIndex..<result.endIndex, in: result))
-            for match in matches.reversed() {
-                guard let fullRange = Range(match.range(at: 0), in: result),
-                      let codeRange = Range(match.range(at: 1), in: result) else { continue }
-                let token = String(result[codeRange])
-                let codePoint: UInt32? = token.hasPrefix("x") || token.hasPrefix("X")
-                    ? UInt32(token.dropFirst(), radix: 16)
-                    : UInt32(token, radix: 10)
-                if let codePoint, let scalar = UnicodeScalar(codePoint) {
-                    result.replaceSubrange(fullRange, with: String(Character(scalar)))
-                }
+        let matches = numericEntityRegex.matches(in: result, range: NSRange(result.startIndex..<result.endIndex, in: result))
+        for match in matches.reversed() {
+            guard let fullRange = Range(match.range(at: 0), in: result),
+                  let codeRange = Range(match.range(at: 1), in: result) else { continue }
+            let token = String(result[codeRange])
+            let codePoint: UInt32? = token.hasPrefix("x") || token.hasPrefix("X")
+                ? UInt32(token.dropFirst(), radix: 16)
+                : UInt32(token, radix: 10)
+            if let codePoint, let scalar = UnicodeScalar(codePoint) {
+                result.replaceSubrange(fullRange, with: String(Character(scalar)))
             }
         }
         return result
@@ -2619,33 +2658,23 @@ actor GoogleDriveClient {
     }
 
     nonisolated static func parseContentDispositionFilename(_ header: String) -> String? {
+        let range = NSRange(header.startIndex..<header.endIndex, in: header)
+
         // Prefer RFC 5987 filename*=UTF-8''...
-        if let starRegex = try? NSRegularExpression(
-            pattern: #"filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)"#,
-            options: []
-        ) {
-            let range = NSRange(header.startIndex..<header.endIndex, in: header)
-            if let match = starRegex.firstMatch(in: header, range: range),
-               let r = Range(match.range(at: 1), in: header) {
-                let raw = String(header[r]).trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
-                if let decoded = raw.removingPercentEncoding, !decoded.isEmpty {
-                    return decoded
-                }
-                if !raw.isEmpty { return raw }
+        if let match = contentDispositionStarRegex.firstMatch(in: header, range: range),
+           let r = Range(match.range(at: 1), in: header) {
+            let raw = String(header[r]).trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
+            if let decoded = raw.removingPercentEncoding, !decoded.isEmpty {
+                return decoded
             }
+            if !raw.isEmpty { return raw }
         }
         // Fallback: filename="..." or filename=...
-        if let plainRegex = try? NSRegularExpression(
-            pattern: #"filename\s*=\s*(?:"([^"]+)"|([^;\r\n]+))"#,
-            options: [.caseInsensitive]
-        ) {
-            let range = NSRange(header.startIndex..<header.endIndex, in: header)
-            if let match = plainRegex.firstMatch(in: header, range: range) {
-                for g in 1...2 {
-                    if let r = Range(match.range(at: g), in: header) {
-                        let name = String(header[r]).trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
-                        if !name.isEmpty { return name }
-                    }
+        if let match = contentDispositionPlainRegex.firstMatch(in: header, range: range) {
+            for g in 1...2 {
+                if let r = Range(match.range(at: g), in: header) {
+                    let name = String(header[r]).trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
+                    if !name.isEmpty { return name }
                 }
             }
         }
